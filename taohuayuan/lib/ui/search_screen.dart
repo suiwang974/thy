@@ -8,6 +8,7 @@ import '../services/search_service.dart';
 import '../services/search_status.dart';
 import '../services/store.dart';
 import '../services/web_search.dart';
+import 'content_translation.dart';
 import 'player_screen.dart';
 import 'web_source_browser.dart';
 import 'widgets.dart';
@@ -305,8 +306,9 @@ class _SearchScreenState extends State<SearchScreen> {
         backgroundColor: const Color(0xFF141419),
         title: const Text('搜索', style: TextStyle(color: Colors.white)),
         iconTheme: const IconThemeData(color: Colors.white),
+        actions: const [TranslationControls()],
       ),
-      body: CustomScrollView(
+      body: TranslationPage(enabled: widget.store.translateEnabled, child: CustomScrollView(
         slivers: [
           // 第 41 条：WebView 内搜索用的隐藏 WebView（1x1 藏着，不占地方不挡手）。
           SliverToBoxAdapter(
@@ -676,7 +678,10 @@ class _SearchScreenState extends State<SearchScreen> {
                   crossAxisCount: 2, crossAxisSpacing: 12, mainAxisSpacing: 14, childAspectRatio: 16 / 13,
                 ),
                 delegate: SliverChildBuilderDelegate(
-                  (_, i) => VideoCard(item: _items[i], onTap: () => _open(_items[i])),
+                  (_, i) => VideoCard(
+                      item: _items[i],
+                      store: widget.store,
+                      onTap: () => _open(_items[i])),
                   childCount: _items.length,
                 ),
               ),
@@ -697,6 +702,7 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
           const SliverToBoxAdapter(child: SizedBox(height: 16)),
         ],
+      ),
       ),
     );
   }

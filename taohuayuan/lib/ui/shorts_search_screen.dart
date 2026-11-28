@@ -38,7 +38,9 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
   final _scrollController = ScrollController();
   // 翻页也走开关：_loadMore 用的就是这个 service，之前没过开关，
   // 搜完翻页会把已关掉的源又翻回来（搜索页同款做法）。
-  late final _service = SearchService(disabledSources: widget.store.disabledSources);
+  late final _service = SearchService(
+    disabledSources: widget.store.disabledSources,
+  );
   // 第 41 条同款：WebView 内搜索用的隐藏 WebView（1x1 藏在页里，不占地方）：
   // niacg/lianzu11/hanime 的纯 HTTP 请求会被 WAF/Cloudflare 拦，
   // 只有真浏览器指纹能过验证，所以搜索页挂一个隐藏 WebView 替它们搜。
@@ -86,18 +88,30 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
     // 先读缓存：搜过的词立刻显示，后台再刷新。
     final cached = widget.store.loadSearchCache(q);
     if (cached.isNotEmpty && mounted) {
-      final visible = cached.where((v) => !widget.store.disabledSources.contains(v.source)).toList();
+      final visible = cached
+          .where((v) => !widget.store.disabledSources.contains(v.source))
+          .toList();
       setState(() => _items = visible);
     }
-    final svc = SearchService(disabledSources: widget.store.disabledSources, webSearch: _webRunner);
-    final results = await svc.searchAll(q, onResult: (partial) {
-      if (!mounted || gen != _searchGen) return;
-      setState(() {
-        _items = SearchService.dedupeById(partial.expand((r) => r.items).toList());
-      });
-    });
+    final svc = SearchService(
+      disabledSources: widget.store.disabledSources,
+      webSearch: _webRunner,
+    );
+    final results = await svc.searchAll(
+      q,
+      onResult: (partial) {
+        if (!mounted || gen != _searchGen) return;
+        setState(() {
+          _items = SearchService.dedupeById(
+            partial.expand((r) => r.items).toList(),
+          );
+        });
+      },
+    );
     if (!mounted || gen != _searchGen) return;
-    final merged = SearchService.dedupeById(results.expand((r) => r.items).toList());
+    final merged = SearchService.dedupeById(
+      results.expand((r) => r.items).toList(),
+    );
     if (merged.isNotEmpty) await widget.store.saveSearchCache(q, merged);
     setState(() {
       _items = merged;
@@ -131,20 +145,25 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
     final start = shortsSearchStartIndex(_items, index);
     if (start < 0) {
       // 点中的是超半小时的长片：不进竖滑流（第 16 条），进详情页看。
-      Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => PlayerScreen(item: item, playlist: _items, store: widget.store),
-      ));
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) =>
+              PlayerScreen(item: item, playlist: _items, store: widget.store),
+        ),
+      );
       return;
     }
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => ShortsScreen(
-        store: widget.store,
-        searchQuery: _lastQuery,
-        searchItems: _items,
-        searchStartIndex: start,
-        webSearch: _webRunner,
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ShortsScreen(
+          store: widget.store,
+          searchQuery: _lastQuery,
+          searchItems: _items,
+          searchStartIndex: start,
+          webSearch: _webRunner,
+        ),
       ),
-    ));
+    );
   }
 
   @override
@@ -188,9 +207,14 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
           if (_mappedQuery.isNotEmpty && _mappedQuery != _lastQuery)
             SliverToBoxAdapter(
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                child: Text('已按“$_lastQuery → $_mappedQuery”去各源搜',
-                    style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 4,
+                ),
+                child: Text(
+                  '已按“$_lastQuery → $_mappedQuery”去各源搜',
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                ),
               ),
             ),
           if (_searching)
@@ -199,9 +223,19 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
                 padding: EdgeInsets.all(16),
                 child: Row(
                   children: [
-                    SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.pinkAccent)),
+                    SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.pinkAccent,
+                      ),
+                    ),
                     SizedBox(width: 10),
-                    Text('正在查全部源…先回来的先显示', style: TextStyle(color: Colors.white70)),
+                    Text(
+                      '正在查全部源…先回来的先显示',
+                      style: TextStyle(color: Colors.white70),
+                    ),
                   ],
                 ),
               ),
@@ -209,8 +243,14 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
           if (!_searching && _items.isNotEmpty)
             SliverToBoxAdapter(
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                child: Text('共 ${_items.length} 条', style: const TextStyle(color: Colors.white70, fontSize: 13)),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 4,
+                ),
+                child: Text(
+                  '共 ${_items.length} 条',
+                  style: const TextStyle(color: Colors.white70, fontSize: 13),
+                ),
               ),
             ),
           if (_items.isEmpty && !_searching)
@@ -218,8 +258,9 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
               hasScrollBody: false,
               child: Center(
                 child: Text(
-                    _lastQuery == null ? '输入关键词，搜全部源的短视频' : '没搜到结果，换个词试试',
-                    style: const TextStyle(color: Colors.white38)),
+                  _lastQuery == null ? '输入关键词，搜全部源的短视频' : '没搜到结果，换个词试试',
+                  style: const TextStyle(color: Colors.white38),
+                ),
               ),
             )
           else
@@ -227,10 +268,14 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 16),
               sliver: SliverGrid(
                 gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 2, crossAxisSpacing: 12, mainAxisSpacing: 14, childAspectRatio: 16 / 13,
+                  crossAxisCount: 2,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 14,
+                  childAspectRatio: 16 / 13,
                 ),
                 delegate: SliverChildBuilderDelegate(
-                  (_, i) => _ShortsSearchCard(item: _items[i], onTap: () => _open(i)),
+                  (_, i) =>
+                      _ShortsSearchCard(item: _items[i], onTap: () => _open(i)),
                   childCount: _items.length,
                 ),
               ),
@@ -241,7 +286,9 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
                 padding: const EdgeInsets.symmetric(vertical: 16),
                 child: Center(
                   child: _loadingMore
-                      ? const CircularProgressIndicator(color: Colors.pinkAccent)
+                      ? const CircularProgressIndicator(
+                          color: Colors.pinkAccent,
+                        )
                       : OutlinedButton(
                           onPressed: _loadMore,
                           child: const Text('加载更多'),
@@ -274,7 +321,9 @@ class _ShortsSearchCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           AspectRatio(
-            aspectRatio: 16 / 9,
+            aspectRatio: item.coverAspect.isFinite && item.coverAspect > 0
+                ? item.coverAspect
+                : 16 / 9,
             child: Stack(
               children: [
                 Positioned.fill(child: PosterThumb(item: item)),
@@ -282,10 +331,18 @@ class _ShortsSearchCard extends StatelessWidget {
                   left: 6,
                   bottom: 6,
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(color: Colors.black87, borderRadius: BorderRadius.circular(4)),
-                    child: Text(item.durationText.isEmpty ? '时长未知' : item.durationText,
-                        style: const TextStyle(color: Colors.white, fontSize: 11)),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black87,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      item.durationText.isEmpty ? '时长未知' : item.durationText,
+                      style: const TextStyle(color: Colors.white, fontSize: 11),
+                    ),
                   ),
                 ),
                 if (isLong)
@@ -293,32 +350,57 @@ class _ShortsSearchCard extends StatelessWidget {
                     right: 6,
                     top: 6,
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(color: Colors.black87, borderRadius: BorderRadius.circular(4)),
-                      child: const Text('长片', style: TextStyle(color: Colors.orange, fontSize: 11)),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black87,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: const Text(
+                        '长片',
+                        style: TextStyle(color: Colors.orange, fontSize: 11),
+                      ),
                     ),
                   ),
               ],
             ),
           ),
           const SizedBox(height: 6),
-          Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w600)),
+          Text(
+            item.title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
           const SizedBox(height: 3),
           Row(
             children: [
               Expanded(
                 child: Text(
-                    item.author.isEmpty ? item.source : '👤 ${item.author}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                  item.author.isEmpty ? item.source : '👤 ${item.author}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                ),
               ),
               if (views.isNotEmpty) ...[
                 const SizedBox(width: 6),
-                const Icon(Icons.remove_red_eye, color: Colors.white54, size: 13),
+                const Icon(
+                  Icons.remove_red_eye,
+                  color: Colors.white54,
+                  size: 13,
+                ),
                 const SizedBox(width: 2),
-                Text(views, style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                Text(
+                  views,
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                ),
               ],
             ],
           ),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import '../data/search_map.dart';
 import '../data/sources.dart';
@@ -23,7 +24,8 @@ class SearchFilters {
   static const noneMarker = '__none__';
 
   /// 当前是不是“一个源都没选”。
-  bool get selectsNone => sourceIds.length == 1 && sourceIds.contains(noneMarker);
+  bool get selectsNone =>
+      sourceIds.length == 1 && sourceIds.contains(noneMarker);
   final String category;
   final int minDurationSec;
   final int maxDurationSec;
@@ -42,13 +44,23 @@ class SearchFilters {
   bool matches(VideoItem v) {
     if (category.isNotEmpty) {
       final terms = kCategories[category] ?? const [];
-      final hay = '${v.title.toLowerCase()} ${v.keywords.join(' ').toLowerCase()}';
-      final hit = hay.contains(category.toLowerCase()) ||
+      final hay =
+          '${v.title.toLowerCase()} ${v.keywords.join(' ').toLowerCase()}';
+      final hit =
+          hay.contains(category.toLowerCase()) ||
           terms.any((t) => hay.contains(t));
       if (!hit) return false;
     }
-    if (minDurationSec > 0 && v.durationSec > 0 && v.durationSec < minDurationSec) return false;
-    if (maxDurationSec > 0 && v.durationSec > 0 && v.durationSec > maxDurationSec) return false;
+    if (minDurationSec > 0 &&
+        v.durationSec > 0 &&
+        v.durationSec < minDurationSec) {
+      return false;
+    }
+    if (maxDurationSec > 0 &&
+        v.durationSec > 0 &&
+        v.durationSec > maxDurationSec) {
+      return false;
+    }
     if (hdOnly && v.resolution.isNotEmpty && !v.isHd) return false;
     return true;
   }
@@ -76,15 +88,14 @@ class SearchFilters {
     int? maxDurationSec,
     bool? hdOnly,
     SortOrder? sort,
-  }) =>
-      SearchFilters(
-        sourceIds: sourceIds ?? this.sourceIds,
-        category: category ?? this.category,
-        minDurationSec: minDurationSec ?? this.minDurationSec,
-        maxDurationSec: maxDurationSec ?? this.maxDurationSec,
-        hdOnly: hdOnly ?? this.hdOnly,
-        sort: sort ?? this.sort,
-      );
+  }) => SearchFilters(
+    sourceIds: sourceIds ?? this.sourceIds,
+    category: category ?? this.category,
+    minDurationSec: minDurationSec ?? this.minDurationSec,
+    maxDurationSec: maxDurationSec ?? this.maxDurationSec,
+    hdOnly: hdOnly ?? this.hdOnly,
+    sort: sort ?? this.sort,
+  );
 }
 
 /// 多源搜索：默认查全部已启用的源，并行发出，结果随到随回。
@@ -144,6 +155,200 @@ class SearchService {
   /// runner 还没挂上，`sources` 必须是 getter 才能晚点再算，第 41 条）。
   final List<Source> _baseSources;
 
+  /// Network policy shared by recommendations and the shorts feed.
+  static List<Source> networkAllowedSources(
+    Iterable<Source> sources, {
+    required bool proxyEnabled,
+  }) =>
+      // Unknown source IDs inherit domestic/direct defaults from Source.
+      sources
+          .where((s) => proxyEnabled || (s.isDomestic && !s.requiresProxy))
+          .toList();
+
+  /// 批次 E：SWAG / Shorties 在短视频流里的默认上限（各 ≤5%），可调。
+  /// 两者份额都小于 RedGifs（批次 B 的约束），不能和 RedGifs 抢量。
+  static const swagSharePercent = 5;
+  static const shortiesSharePercent = 5;
+
+  static List<VideoItem> composeQuotaPage({
+    required Map<String, List<VideoItem>> bySource,
+    required Iterable<Source> sources,
+    required int pageSize,
+    required int domesticPercent,
+    required int foreignPercent,
+    required int rule34ForeignSharePercent,
+    int swagMaxPercent = swagSharePercent,
+    int shortiesMaxPercent = shortiesSharePercent,
+  }) {
+    final sourceById = {for (final source in sources) source.id: source};
+    final available = dedupeById([
+      for (final entry in bySource.entries)
+        if (sourceById.containsKey(entry.key)) ...entry.value,
+    ]);
+    if (available.any(
+      (v) => const {'swag', 'shorties', 'redgifs'}.contains(v.source),
+    )) {
+      return _composeShortSources(
+        available,
+        sourceById,
+        pageSize,
+        domesticPercent,
+        foreignPercent,
+        rule34ForeignSharePercent,
+        swagMaxPercent,
+        shortiesMaxPercent,
+      );
+    }
+    // Quotas shape a complete feed page. If the fetched batch cannot fill one,
+    // retain its available results instead of dropping sources to meet ratios
+    // that would round to zero (notably rule34 in small test/fallback batches).
+    if (available.length <= pageSize) {
+      return available;
+    }
+
+    final domestic = <VideoItem>[];
+    final rule34 = <VideoItem>[];
+    final foreign = <VideoItem>[];
+    for (final entry in bySource.entries) {
+      final source = sourceById[entry.key];
+      if (source == null) continue;
+      if (source.isDomestic) {
+        domestic.addAll(entry.value);
+      } else if (source.id == 'rule34videos') {
+        rule34.addAll(entry.value);
+      } else {
+        foreign.addAll(entry.value);
+      }
+    }
+    final foreignTarget = (pageSize * foreignPercent / 100).floor();
+    final domesticCapacity = domestic.length < pageSize
+        ? domestic.length
+        : pageSize;
+    final foreignCapacityByDomestic =
+        (domesticCapacity * (100 - domesticPercent) / domesticPercent).floor();
+    final allowedForeign = foreignTarget < foreignCapacityByDomestic
+        ? foreignTarget
+        : foreignCapacityByDomestic;
+    final rule34Target = (allowedForeign * rule34ForeignSharePercent / 100)
+        .round();
+    final selectedRule34 = rule34.take(rule34Target).toList();
+    final selectedForeign = foreign
+        .take(allowedForeign - selectedRule34.length)
+        .toList();
+    final foreignCount = selectedRule34.length + selectedForeign.length;
+    final domesticCount = domestic.length < pageSize - foreignCount
+        ? domestic.length
+        : pageSize - foreignCount;
+    final selectedDomestic = domestic.take(domesticCount).toList();
+    return dedupeById([
+      ...selectedDomestic,
+      ...selectedRule34,
+      ...selectedForeign,
+    ]);
+  }
+
+  /// Apply E's caps after taste/history/duration filtering and page dedupe.
+  /// The denominator is always the displayed list, never the requested size.
+  static List<VideoItem> limitShortSourceShares(List<VideoItem> items, {
+    int swagMaxPercent = swagSharePercent,
+    int shortiesMaxPercent = shortiesSharePercent,
+  }) {
+    var output = items;
+    while (true) {
+      final reds = output.where((v) => v.source == 'redgifs').length;
+      final counts = <String, int>{};
+      final next = output.where((v) {
+        final percent = switch (v.source) {
+          'swag' => swagMaxPercent,
+          'shorties' => shortiesMaxPercent,
+          _ => null,
+        };
+        if (percent == null) return true;
+        final count = (counts[v.source] ?? 0) + 1;
+        counts[v.source] = count;
+        return count <= (output.length * percent.clamp(0, 100) / 100).floor() && count < reds;
+      }).toList();
+      if (next.length == output.length) return next;
+      output = next;
+    }
+  }
+
+  // Preserve A's composer for ordinary sources. E's new sources need strict
+  // caps against the actual output length, including partial/loading pages.
+  static List<VideoItem> _composeShortSources(
+    List<VideoItem> available, Map<String, Source> sources, int pageSize,
+    int domesticPercent,
+    int foreignPercent,
+    int rule34Share,
+    int swagPercent,
+    int shortiesPercent,
+  ) {
+    if (pageSize <= 0) return [];
+    final domestic = available
+        .where(
+      (v) => sources[v.source]?.isDomestic ?? false,
+    ).toList();
+    final foreign = available
+        .where(
+      (v) => !(sources[v.source]?.isDomestic ?? false),
+    ).toList();
+    final domesticFloor = domesticPercent.clamp(70, 100);
+    final foreignLimit = foreignPercent.clamp(0, 100 - domesticFloor);
+    final capacity = (domestic.length * foreignLimit / (100 - foreignLimit)).floor();
+    final target = ((pageSize * foreignLimit / 100).floor()).clamp(0, capacity);
+    final small = <VideoItem>[];
+    for (final (source, percent) in [
+      ('swag', swagPercent),
+      ('shorties', shortiesPercent),
+    ]) {
+      small.addAll(
+        foreign
+            .where((v) => v.source == source)
+            .take((pageSize * percent.clamp(0, 100) / 100).floor()),
+      );
+    }
+    final rule = foreign
+        .where((v) => v.source == 'rule34videos')
+        .take((target * rule34Share.clamp(0, 100) / 100).round());
+    final rest = foreign.where(
+      (v) => !const {'swag', 'shorties', 'rule34videos'}.contains(v.source),
+    ).toList();
+    // Give the larger RedGifs share a slot before the two small sources;
+    // upstream completion order must not make their required anchor disappear.
+    final red = rest.where((v) => v.source == 'redgifs').toList();
+    final maxSmall = max(small.where((v) => v.source == 'swag').length,
+        small.where((v) => v.source == 'shorties').length);
+    final reservedRed = red.take(maxSmall + 1).toList();
+    final reservedIds = reservedRed.map((v) => v.id).toSet();
+    var selected = <VideoItem>[
+      ...rule, ...reservedRed, ...small,
+      ...rest.where((v) => !reservedIds.contains(v.id)),
+    ].take(target).toList();
+    var output = <VideoItem>[];
+    // Removing a capped source changes the denominator. Iterate until every
+    // cap holds on the final page; spare domestic items fill released slots.
+    for (var pass = 0; pass <= pageSize; pass++) {
+      output = [...domestic.take(pageSize - selected.length), ...selected];
+      final reds = selected.where((v) => v.source == 'redgifs').length;
+      final counters = <String, int>{};
+      final next = selected.where((v) {
+        final percent = switch (v.source) {
+          'swag' => swagPercent,
+          'shorties' => shortiesPercent,
+          _ => null,
+        };
+        if (percent == null) return true;
+        final cap = (output.length * percent.clamp(0, 100) / 100).floor();
+        final count = (counters[v.source] ?? 0) + 1;
+        counters[v.source] = count;
+        return count <= cap && count < reds;
+    }).toList();
+      if (next.length == selected.length) break;
+      selected = next;
+    }
+    return output;
+  }
+
   /// 能参与搜索的源：没设 webSearch 时只有 HTTP 源（webViewOnly 的源会被 WAF
   /// 拦，搜了也是误导人的“0 条”）；设了 webSearch，webViewOnly 的源也进来
   /// 走 WebView 搜索。hanime 两个镜像只留首选的 hanimeone.me（另一个由
@@ -160,11 +365,14 @@ class SearchService {
   /// Cloudflare 按 TLS 指纹拦，纯 HTTP 请求永远拿不到真结果，只会产出
   /// 误导人的“0 条”——所以没设 webSearch 时 HTTP 搜索/热门根本不查它们
   /// （2026-11-09 定），它们只走内置浏览器（见 webSources）。
-  SearchService({List<Source>? sources, Set<String> disabledSources = const {}, this.webSearch})
-      : disabledSources = disabledSources,
-        _baseSources = (sources ?? allSources())
-            .where((s) => !disabledSources.contains(s.id))
-            .toList();
+  SearchService({
+    List<Source>? sources,
+    Set<String> disabledSources = const {},
+    this.webSearch,
+  }) : disabledSources = disabledSources,
+       _baseSources = (sources ?? allSources())
+           .where((s) => !disabledSources.contains(s.id))
+           .toList();
 
   /// 单个源怎么查（第 41 条）：webViewOnly 的源走 WebView 搜索，
   /// 其他源走原来的 HTTP 搜索/翻页。
@@ -199,39 +407,61 @@ class SearchService {
     // 第 36 条：跨源/跨页合并时去重（同一视频在多源/多页出现，id 现在
     // 是归一化的视频 key，dedupeById 能认出来；不去重总数会对不上）。
     final seenIds = <String>{};
-    await Future.wait(active.map((s) async {
-      final sw = Stopwatch()..start();
-      SourceResult r;
-      try {
-        r = await _searchSource(s, query).timeout(_timeoutFor(s));
-      } on TimeoutException {
-        r = SourceResult(
+    await Future.wait(
+      active.map((s) async {
+        final sw = Stopwatch()..start();
+        SourceResult r;
+        try {
+          r = await _searchSource(s, query).timeout(_timeoutFor(s));
+        } on TimeoutException {
+          r = SourceResult(
             sourceId: s.id,
             sourceName: s.name,
-            error: '超时（${_timeoutFor(s).inSeconds}秒）');
-      } catch (e) {
-        r = SourceResult(sourceId: s.id, sourceName: s.name, error: e.toString());
-      }
-      sw.stop();
-      lastLatencies[s.id] = sw.elapsedMilliseconds;
-      final filtered = filters != null ? filters.apply(r.items) : r.items;
-      final items = filtered.where((v) => seenIds.add(v.id)).toList();
-      r = SourceResult(sourceId: r.sourceId, sourceName: r.sourceName, items: items, error: r.error, elapsedMs: sw.elapsedMilliseconds, rawItemCount: filtered.length);
-      done.add(r);
-      onResult?.call(List.of(done));
-    }));
+            error: '超时（${_timeoutFor(s).inSeconds}秒）',
+          );
+        } catch (e) {
+          r = SourceResult(
+            sourceId: s.id,
+            sourceName: s.name,
+            error: e.toString(),
+          );
+        }
+        sw.stop();
+        lastLatencies[s.id] = sw.elapsedMilliseconds;
+        final filtered = filters != null ? filters.apply(r.items) : r.items;
+        final items = filtered.where((v) => seenIds.add(v.id)).toList();
+        r = SourceResult(
+          sourceId: r.sourceId,
+          sourceName: r.sourceName,
+          items: items,
+          error: r.error,
+          elapsedMs: sw.elapsedMilliseconds,
+          rawItemCount: filtered.length,
+        );
+        done.add(r);
+        onResult?.call(List.of(done));
+      }),
+    );
     if (onRetried != null || onRetryFailed != null) {
       for (final r in done.where((r) => r.error != null)) {
         final s = active.firstWhere((e) => e.id == r.sourceId);
-        unawaited(_retrySearch(s, query, filters, onRetried, onRetryFailed));
+        if (s.webViewOnly) {
+          onRetryFailed?.call(r); // Runner already performed its two retries.
+        } else {
+          unawaited(_retrySearch(s, query, filters, onRetried, onRetryFailed));
+        }
       }
     }
     return done;
   }
 
-  Future<void> _retrySearch(Source s, String query, SearchFilters? filters,
-      void Function(SourceResult)? onRetried,
-      void Function(SourceResult)? onRetryFailed) async {
+  Future<void> _retrySearch(
+    Source s,
+    String query,
+    SearchFilters? filters,
+    void Function(SourceResult)? onRetried,
+    void Function(SourceResult)? onRetryFailed,
+  ) async {
     String lastError = '失败';
     for (var attempt = 0; attempt < maxRetries; attempt++) {
       await Future.delayed(_retryDelays[attempt]);
@@ -242,20 +472,23 @@ class SearchService {
         lastLatencies[s.id] = sw.elapsedMilliseconds;
         if (r.items.isEmpty && r.error == null) {
           // 空结果不是失败：确实没结果，不继续试了。
-          onRetryFailed?.call(SourceResult(
-              sourceId: s.id, sourceName: s.name, error: '没结果'));
+          onRetryFailed?.call(
+            SourceResult(sourceId: s.id, sourceName: s.name, error: '没结果'),
+          );
           return;
         }
         if (r.items.isEmpty) {
           lastError = r.error ?? '失败';
           continue;
         }
-        onRetried?.call(SourceResult(
-          sourceId: r.sourceId,
-          sourceName: r.sourceName,
-          items: filters != null ? filters.apply(r.items) : r.items,
-          elapsedMs: sw.elapsedMilliseconds,
-        ));
+        onRetried?.call(
+          SourceResult(
+            sourceId: r.sourceId,
+            sourceName: r.sourceName,
+            items: filters != null ? filters.apply(r.items) : r.items,
+            elapsedMs: sw.elapsedMilliseconds,
+          ),
+        );
         return;
       } on TimeoutException {
         lastError = '超时（${_timeoutFor(s).inSeconds}秒）';
@@ -264,10 +497,13 @@ class SearchService {
       }
     }
     // 3 次都失败：把最终原因告诉界面，状态从“后台再试”改成“已试 3 次”。
-    onRetryFailed?.call(SourceResult(
+    onRetryFailed?.call(
+      SourceResult(
         sourceId: s.id,
         sourceName: s.name,
-        error: '$lastError，已试 ${maxRetries + 1} 次'));
+        error: '$lastError，已试 ${maxRetries + 1} 次',
+      ),
+    );
   }
 
   /// 分页搜第 page 页（搜索页“加载更多”用）：每个源只抓这一页，并行返回合并后的条目。
@@ -275,20 +511,48 @@ class SearchService {
     String rawQuery,
     int page, {
     SearchFilters? filters,
+    bool proxyEnabled = true,
+    int domesticQuotaPercent = 70,
+    int foreignQuotaPercent = 30,
+    int rule34ForeignSharePercent = 40,
+    int pageSize = 30,
+    bool applyFeedQuotas = false,
+    int swagMaxPercent = swagSharePercent,
+    int shortiesMaxPercent = shortiesSharePercent,
   }) async {
     final query = mapSearchQuery(rawQuery);
-    final active = _activeSources(filters);
-    final results = await Future.wait(active.map((s) async {
-      try {
-        return await _searchSource(s, query, page: page).timeout(_timeoutFor(s));
-      } catch (_) {
-        return SourceResult(sourceId: s.id, sourceName: s.name);
-      }
-    }));
-    var items = results.expand((r) => r.items).toList();
-    if (filters != null) items = filters.apply(items);
-    // 第 36 条：翻页合并也去重（同一视频可能在第 1 页和第 2 页都出现）。
-    return dedupeById(items);
+    final active = networkAllowedSources(
+      _activeSources(filters),
+      proxyEnabled: proxyEnabled,
+    );
+    final results = await Future.wait(
+      active.map((s) async {
+        try {
+          return await _searchSource(
+            s,
+            query,
+            page: page,
+          ).timeout(_timeoutFor(s));
+        } catch (_) {
+          return SourceResult(sourceId: s.id, sourceName: s.name);
+        }
+      }),
+    );
+    final items = applyFeedQuotas
+        ? composeQuotaPage(
+            bySource: {
+              for (final result in results) result.sourceId: result.items,
+            },
+            sources: active,
+            pageSize: pageSize,
+            domesticPercent: domesticQuotaPercent,
+            foreignPercent: foreignQuotaPercent,
+            rule34ForeignSharePercent: rule34ForeignSharePercent,
+            swagMaxPercent: swagMaxPercent,
+            shortiesMaxPercent: shortiesMaxPercent,
+          )
+        : dedupeById(results.expand((result) => result.items).toList());
+    return filters == null ? items : filters.apply(items);
   }
 
   /// 首页推荐流：各源并行取热门。
@@ -314,21 +578,40 @@ class SearchService {
   /// 某个源的一次推荐取数：rotation 0 走老路（home + 默认词兜底）；
   /// rotation > 0 走轮换（换词翻页搜，空了回落 home(page)，再空回落默认词）。
   Future<SourceResult> _fetchHome(Source s, int rotation) async {
+    if (s.webViewOnly && webSearch != null) {
+      final query = rotation <= 0
+          ? _defaultQueryFor(s.id)
+          : _rotationQuery(rotation);
+      return webSearch!
+          .search(
+            s,
+            mapSearchQuery(query),
+            page: rotation <= 0 ? 1 : _rotationPage(rotation),
+          )
+          .timeout(_timeoutFor(s));
+    }
     if (rotation <= 0) {
       var r = await s.home().timeout(_timeoutFor(s));
       if (r.items.isEmpty) {
-        r = await s.search(mapSearchQuery(_defaultQueryFor(s.id))).timeout(_timeoutFor(s));
+        r = await s
+            .search(mapSearchQuery(_defaultQueryFor(s.id)))
+            .timeout(_timeoutFor(s));
       }
       return r;
     }
     var r = await s
-        .searchPage(mapSearchQuery(_rotationQuery(rotation)), _rotationPage(rotation))
+        .searchPage(
+          mapSearchQuery(_rotationQuery(rotation)),
+          _rotationPage(rotation),
+        )
         .timeout(_timeoutFor(s));
     if (r.items.isEmpty) {
       r = await s.home(page: _rotationPage(rotation)).timeout(_timeoutFor(s));
     }
     if (r.items.isEmpty) {
-      r = await s.search(mapSearchQuery(_defaultQueryFor(s.id))).timeout(_timeoutFor(s));
+      r = await s
+          .search(mapSearchQuery(_defaultQueryFor(s.id)))
+          .timeout(_timeoutFor(s));
     }
     return r;
   }
@@ -338,35 +621,99 @@ class SearchService {
     void Function(List<VideoItem> extra)? onRetried,
     int rotation = 0,
     String? firstSourceId,
+    bool proxyEnabled = true,
+    int domesticQuotaPercent = 70,
+    int foreignQuotaPercent = 30,
+    int rule34ForeignSharePercent = 40,
+    int pageSize = 30,
+    int swagMaxPercent = swagSharePercent,
+    int shortiesMaxPercent = shortiesSharePercent,
+    void Function(String sourceId, String reason)? onSourceSkipped,
   }) async {
-    final items = <VideoItem>[];
+    final bySource = <String, List<VideoItem>>{};
     final failed = <Source>[];
-    // 第 41 条：热门流只走 HTTP 源——webViewOnly 的源没有 WebView 搜索入口
-    // （homeFeed 不挂隐藏 WebView），HTTP 搜它们只会产误导人的“0 条”。
-    final httpSources = sources.where((s) => !s.webViewOnly).toList();
-    await Future.wait(httpSources.map((s) async {
-      final sw = Stopwatch()..start();
-      SourceResult r;
-      try {
-        r = await _fetchHome(s, rotation);
-      } catch (_) {
-        r = SourceResult(sourceId: s.id, sourceName: s.name);
-      }
-      sw.stop();
-      lastLatencies[s.id] = sw.elapsedMilliseconds;
-      if (r.items.isNotEmpty) {
-        items.addAll(r.items);
-        onResult?.call(dedupeById(List.of(items)));
-      } else {
-        failed.add(s);
-      }
-    }));
+    // 批次 E：webViewOnly 的源走隐藏 WebView 供片管线；其余源走 HTTP 热门/搜索。
+    final eligibleSources = networkAllowedSources(
+      sources,
+      proxyEnabled: proxyEnabled,
+    );
+    await Future.wait(
+      eligibleSources.map((s) async {
+        final sw = Stopwatch()..start();
+        SourceResult r;
+        try {
+          if (s.webViewOnly) {
+            final handler = webSearch!;
+            r = handler is WebSearchRunner && rotation <= 0
+                ? await handler.fetchFeed(s)
+                : await handler.search(
+                    s,
+                    mapSearchQuery(
+                      rotation <= 0
+                          ? _defaultQueryFor(s.id)
+                          : _rotationQuery(rotation),
+                    ),
+                  );
+          } else {
+            r = await _fetchHome(s, rotation);
+        }
+        } catch (e) {
+          r = SourceResult(sourceId: s.id, sourceName: s.name, error: '$e');
+        }
+        sw.stop();
+        lastLatencies[s.id] = sw.elapsedMilliseconds;
+        if (r.items.isNotEmpty) {
+          bySource[s.id] = r.items;
+          onResult?.call(
+            composeQuotaPage(
+              bySource: bySource,
+              sources: eligibleSources,
+              pageSize: pageSize,
+              domesticPercent: domesticQuotaPercent,
+              foreignPercent: foreignQuotaPercent,
+              rule34ForeignSharePercent: rule34ForeignSharePercent,
+              swagMaxPercent: swagMaxPercent,
+              shortiesMaxPercent: shortiesMaxPercent,
+            ),
+          );
+        } else if (s.webViewOnly) {
+          onSourceSkipped?.call(s.id, r.error ?? '该源没搜到：没有匹配条目');
+        } else {
+          failed.add(s);
+        }
+      }),
+    );
     if (onRetried != null) {
       for (final s in failed) {
-        unawaited(_retryHome(s, onRetried, rotation));
+        unawaited(
+          _retryHome(s, (extra) {
+            bySource[s.id] = extra;
+            onRetried(
+              composeQuotaPage(
+                bySource: bySource,
+                sources: eligibleSources,
+                pageSize: pageSize,
+                domesticPercent: domesticQuotaPercent,
+                foreignPercent: foreignQuotaPercent,
+                rule34ForeignSharePercent: rule34ForeignSharePercent,
+                swagMaxPercent: swagMaxPercent,
+                shortiesMaxPercent: shortiesMaxPercent,
+              ),
+            );
+          }, rotation),
+        );
       }
     }
-    final result = dedupeById(items);
+    final result = composeQuotaPage(
+      bySource: bySource,
+      sources: eligibleSources,
+      pageSize: pageSize,
+      domesticPercent: domesticQuotaPercent,
+      foreignPercent: foreignQuotaPercent,
+      rule34ForeignSharePercent: rule34ForeignSharePercent,
+      swagMaxPercent: swagMaxPercent,
+      shortiesMaxPercent: shortiesMaxPercent,
+    );
     if (firstSourceId == null || firstSourceId.isEmpty) return result;
     // 稳定分区：只按来源排，条目之间的相对顺序不变。
     final first = <VideoItem>[];
@@ -382,7 +729,10 @@ class SearchService {
   }
 
   Future<void> _retryHome(
-      Source s, void Function(List<VideoItem>) onRetried, int rotation) async {
+    Source s,
+    void Function(List<VideoItem>) onRetried,
+    int rotation,
+  ) async {
     for (var attempt = 0; attempt < maxRetries; attempt++) {
       await Future.delayed(_retryDelays[attempt]);
       try {

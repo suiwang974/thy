@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:taohuayuan/models/video_item.dart';
+import 'package:taohuayuan/services/store.dart';
 import 'package:taohuayuan/ui/download_button.dart';
 import 'package:taohuayuan/ui/widgets.dart';
 
@@ -11,6 +13,8 @@ import 'package:taohuayuan/ui/widgets.dart';
 /// 时长 chip 让位到左下角。本测试断言修好后的尺寸与位置）。
 void main() {
   testWidgets('VideoCard download button size and position', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await Store.load();
     const item = VideoItem(
       id: 'xvideos-1',
       title: 'test video',
@@ -19,12 +23,12 @@ void main() {
       durationSec: 600,
     );
     await tester.pumpWidget(
-      const MaterialApp(
+      MaterialApp(
         home: Scaffold(
           body: Center(
             child: SizedBox(
               width: 360,
-              child: VideoCard(item: item, onTap: _noop),
+              child: VideoCard(item: item, store: store, onTap: _noop),
             ),
           ),
         ),

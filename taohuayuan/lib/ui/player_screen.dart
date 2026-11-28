@@ -9,15 +9,20 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../models/video_item.dart';
 import '../services/adblock_service.dart';
 import '../services/downloader.dart';
+import '../services/browser_page_translator.dart';
+import '../services/external_browser.dart';
 import '../services/fullscreen_controls.dart';
+import '../services/page_translator.dart';
 import '../services/sniffer.dart';
 import '../services/store.dart';
 import '../services/stream_resolver.dart';
 import 'author_screen.dart';
+import 'content_translation.dart';
 import 'download_button.dart';
 import 'search_screen.dart' deferred as search_screen;
 import 'sniff_sheet.dart';
 import 'web_source_browser.dart';
+import 'web_selection_menu.dart';
 
 /// 播放页：点开直接在线播。
 /// - 播放一律走直链、原生播（ExoPlayer，HLS/mp4 都行；niacg 的链带 Referer 头）；
@@ -56,6 +61,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // 点了图标不亮、再点也不会恢复，用户以为按钮坏了。
   bool _disliked = false;
   WebViewController? _webController;
+  // 任务 10：官方播放器内嵌 WebView 的页内翻译（和内置浏览器共用 PageTranslator）。
+  bool _webTranslateOn = true;
+  bool _webTranslating = false;
+  final TranslationAttemptTracker _webTranslationTracker = TranslationAttemptTracker();
+  WebSelectionMenu? _webSelectionMenu;
+  String? _webTranslationNote;
   // 画质档位（全屏分辨率菜单用）：当前在播的是哪一档。
   List<StreamVariant> _variants = [];
   String? _variantLabel;
@@ -335,15 +346,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
     _webBarDismissed = false;
     _webError = null;
+    _webTranslationNote = null;
+    _webTranslationTracker.clearAll();
     _embedSniffed = [];
     // 控制器先声明出来，再挂回调：回调里要调 _injectAdblock(wc)，
     // 写成级联 (..setNavigationDelegate) 会在声明完成前引用 wc，编译不过。
     final wc = WebViewController();
     wc.setJavaScriptMode(JavaScriptMode.unrestricted);
+    _webTranslateOn = widget.store.translateEnabled;
+    _webSelectionMenu = WebSelectionMenu(
+      wc,
+      onTranslate: () async {
+        _webTranslationTracker.clearAll();
+        await _translateEmbed(wc);
+      },
+    );
     wc.setNavigationDelegate(NavigationDelegate(
       onPageFinished: (_) async {
+        await _webSelectionMenu?.attach();
         await _injectAdblock(wc);
         await _sniffEmbed(wc);
+        // 任务 10：官方播放器内嵌页面也要翻中文（rule34 那页的根因）。
+        await _translateEmbed(wc);
       },
       onWebResourceError: (error) {
         // 第 32 条：主框加载失败别拿空白页充数——写明原因，给重试/去浏览器看。
@@ -377,6 +401,55 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _loading = false;
       _error = reason;
     });
+  }
+
+  /// 任务 10：官方播放器内嵌 WebView 页内翻译——复用内置浏览器的
+  /// BrowserPageTranslator（googleapis 优先 + 6 接口兜底链），不开第二套。
+  /// 失败要在提示条写明“翻译失败，已保留原文”+原因，不一声不吭留英文。
+  Future<void> _translateEmbed(WebViewController wc) async {
+    if (!_webTranslateOn || _webTranslating) return;
+    final url = (await wc.currentUrl()).toString();
+    if (url.isEmpty || !RegExp(r'^https?://').hasMatch(url)) return;
+    if (!_webTranslationTracker.shouldAttempt(url)) return;
+    _webTranslating = true;
+    try {
+      final translator = BrowserPageTranslator(
+        runJs: (js) => wc.runJavaScriptReturningResult(js),
+        applyJs: (js) => wc.runJavaScript(js),
+      );
+      final written = await translator.translatePage();
+      if (!mounted) return;
+      setState(() {
+        _webTranslationNote = written == 0
+            ? '本页没找到可翻译文字，已保留原文'
+            : '已翻译 $written 处文字';
+      });
+      _webTranslationTracker.markDone(url);
+    } on BrowserTranslationFailure catch (e) {
+      _webTranslationTracker.markFailed(url);
+      if (mounted) {
+        setState(() => _webTranslationNote = '翻译失败：${e.message}，已保留原文');
+      }
+    } catch (e) {
+      _webTranslationTracker.markFailed(url);
+      if (mounted) {
+        setState(() => _webTranslationNote = '翻译失败：$e，已保留原文');
+      }
+    } finally {
+      _webTranslating = false;
+    }
+  }
+
+  /// 任务 11：用系统默认浏览器（1DM）打开当前页，失败写明原因。
+  Future<void> _openExternal(String url) async {
+    try {
+      await openInDefaultBrowser(url);
+    } on ExternalBrowserFailure catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('无法用默认浏览器打开：${e.message}')),
+      );
+    }
   }
 
   /// 官方播放器 WebView 里嗅视频（第 34 条）：和内置浏览器同一套嗅探，
@@ -683,6 +756,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
               title: Text(_current.title, maxLines: 2, overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white, fontSize: 15)),
               actions: [
+                // 任务 12：显示层翻译控制（显示原文 / 重试），只改显示不动 model。
+                const TranslationControls(),
                 // 下载入口（第 27 条）：详情页点一下就开始下；播本地文件时没有。
                 if (widget.localFilePath == null) DownloadButton(item: _current),
                 // 第 52 条：在内置浏览器打开源站页面（点一下直接进这条视频的源站页，
@@ -702,6 +777,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ),
                       ));
                     },
+                  ),
+                // 任务 11：用系统默认浏览器（1DM）打开当前页；只加入口，不强制跳出。
+                if (widget.localFilePath == null &&
+                    (_current.pageUrl ?? '').isNotEmpty)
+                  IconButton(
+                    icon: const Icon(Icons.launch, color: Colors.white),
+                    tooltip: '用默认浏览器打开',
+                    onPressed: () => _openExternal(_current.pageUrl ?? ''),
                   ),
                 IconButton(
                   icon: Icon(_liked ? Icons.favorite : Icons.favorite_border, color: _liked ? Colors.red : Colors.white),
@@ -760,7 +843,68 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (_webController != null) {
       final content = Column(
         children: [
-          Expanded(child: WebViewWidget(controller: _webController!)),
+          GestureDetector(
+            onLongPress: () async {
+              final action = await _webSelectionMenu?.show(context);
+              if (action == null || !mounted) return;
+              final selection = _webSelectionMenu?.lastSelection;
+              switch (action) {
+                case 'copy':
+                case 'copy-link':
+                  final value = action == 'copy-link'
+                      ? selection?.link
+                      : selection?.text;
+                  if (value != null && value.isNotEmpty) {
+                    await Clipboard.setData(ClipboardData(text: value));
+                  }
+                case 'external':
+                  if (selection?.link case final link?) {
+                    await _openExternal(link);
+                  }
+                case 'translate':
+                  _webTranslationTracker.clearAll();
+                  if (_webController != null) {
+                    await _translateEmbed(_webController!);
+                  }
+              }
+            },
+            child: Expanded(child: WebViewWidget(controller: _webController!)),
+          ),
+          // 任务 10：翻译状态/失败原因在这条里写明，关了就是关了。
+          if (_webTranslationNote != null || !_webTranslateOn)
+            Container(
+              width: double.infinity,
+              color: const Color(0xFF3A2A20),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _webTranslationNote ?? '内嵌页翻译已关（点右侧按钮打开）',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.amber, fontSize: 11),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.translate,
+                        color: _webTranslateOn ? Colors.pinkAccent : Colors.white70,
+                        size: 18),
+                    tooltip: _webTranslateOn ? '内嵌页翻译已开（点一下关）' : '内嵌页翻译已关（点一下开）',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: () async {
+                      setState(() => _webTranslateOn = !_webTranslateOn);
+                      await widget.store.setTranslateEnabled(_webTranslateOn);
+                      if (_webTranslateOn && _webController != null) {
+                        _webTranslationTracker.clearAll();
+                        await _translateEmbed(_webController!);
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
           // 第 33 条：提示条改成一行瘦条（原因一行省略 + [重试直链] 小按钮 + ✕），
           // 可关闭；关掉后留一个小 ⓘ 按钮可 reopen，不挡视频。
           if (!_webBarDismissed)
@@ -1185,12 +1329,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget _buildInfo() {
     final list = widget.playlist;
     final idx = list == null ? -1 : list.indexWhere((v) => v.id == _current.id);
-    return SingleChildScrollView(
+    return TranslationPage(
+      enabled: widget.store.translateEnabled,
+      child: SingleChildScrollView(
       padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(_current.title, style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold)),
+          // 任务 12：标题/标签直接显示译文，原文仍在 _current（搜索/收藏全用原文）。
+          TranslatedText(_current.title, style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold)),
           const SizedBox(height: 8),
           // 第 42 条：作者行（TikTok 那样：头像 + 名字 + 关注，点头像/名字进作者页）。
           if (_current.author.isNotEmpty) ...[
@@ -1218,7 +1365,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               runSpacing: 8,
               children: _detailTags()
                   .map((t) => ActionChip(
-                        label: Text(t, style: const TextStyle(fontSize: 12)),
+                        label: TranslatedText(t, style: const TextStyle(fontSize: 12)),
                         backgroundColor: const Color(0xFF2A2A35),
                         labelStyle: const TextStyle(color: Colors.white70),
                         onPressed: () => _openTag(t),
@@ -1291,6 +1438,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ..._extras!.related.map(_relatedRow),
           ],
         ],
+      ),
       ),
     );
   }

@@ -6,6 +6,7 @@ class VideoItem {
   final String id;
   final String title;
   final String author;
+
   /// 作者头像（视频页 JSON 里有才填，如 xhamster 的 thumbUrl、pornhub 的 userAvatar；
   /// 没有就画首字母圆圈——第 58 条补正：显示层先用 avatarOrCover 兜底作品封面）。
   final String authorAvatar;
@@ -13,6 +14,8 @@ class VideoItem {
   final int durationSec;
   final String resolution; // 如 '1080p'；在线源多数不提供，空 = 未知。
   final String poster; // 网络 URL，或 ''（无封面也收，显示文字卡）。
+  /// 源站返回的封面宽高比；未提供时沿用列表的 16:9。
+  final double coverAspect;
   final String? streamUrl; // 能直接播的 mp4/m3u8 直链（可能为 null：要先解析详情页）。
   final String? referer; // 播直链时要带的 Referer（niacg 的 xunge 链需要）。
   final String source; // 来源标识：eporner / rule34videos / niacg / lianzu11 / xvideos / xhamster / pornhub / spankbang
@@ -24,6 +27,7 @@ class VideoItem {
   /// 点赞率 0–100（第 54 条：详情页相关视频/主视频的点赞率；0 = 源站没给，
   /// 显示时写“未知”，不要编一个）。
   final int likeRate;
+
   /// 作者的视频总数（第 54 条：Hanime 详情页作者卡片写“90 个视频”；
   /// 0 = 视频页/作者页没给这个数，显示时写“视频数未知”，不要编。
   /// 2026-11-09 实测：xvideos 视频页只有订阅数（58k）、作者主页也没有
@@ -39,6 +43,7 @@ class VideoItem {
     this.durationSec = 0,
     this.resolution = '',
     this.poster = '',
+    this.coverAspect = 16 / 9,
     this.streamUrl,
     this.referer,
     required this.source,
@@ -114,6 +119,7 @@ class VideoItem {
     int? durationSec,
     String? resolution,
     String? poster,
+    double? coverAspect,
     String? streamUrl,
     String? referer,
     String? pageUrl,
@@ -122,33 +128,36 @@ class VideoItem {
     int? publishedAtMs,
     int? likeRate,
     int? authorVideoCount,
-  }) =>
-      VideoItem(
-        id: id,
-        title: title ?? this.title,
-        author: author ?? this.author,
-        authorAvatar: authorAvatar ?? this.authorAvatar,
-        batch: batch,
-        durationSec: durationSec ?? this.durationSec,
-        resolution: resolution ?? this.resolution,
-        poster: poster ?? this.poster,
-        streamUrl: streamUrl ?? this.streamUrl,
-        referer: referer ?? this.referer,
-        source: source,
-        pageUrl: pageUrl ?? this.pageUrl,
-        keywords: keywords ?? this.keywords,
-        needsRelink: needsRelink,
-        views: views ?? this.views,
-        publishedAtMs: publishedAtMs ?? this.publishedAtMs,
-        likeRate: likeRate ?? this.likeRate,
-        authorVideoCount: authorVideoCount ?? this.authorVideoCount,
-      );
+  }) => VideoItem(
+    id: id,
+    title: title ?? this.title,
+    author: author ?? this.author,
+    authorAvatar: authorAvatar ?? this.authorAvatar,
+    batch: batch,
+    durationSec: durationSec ?? this.durationSec,
+    resolution: resolution ?? this.resolution,
+    poster: poster ?? this.poster,
+    coverAspect: coverAspect ?? this.coverAspect,
+    streamUrl: streamUrl ?? this.streamUrl,
+    referer: referer ?? this.referer,
+    source: source,
+    pageUrl: pageUrl ?? this.pageUrl,
+    keywords: keywords ?? this.keywords,
+    needsRelink: needsRelink,
+    views: views ?? this.views,
+    publishedAtMs: publishedAtMs ?? this.publishedAtMs,
+    likeRate: likeRate ?? this.likeRate,
+    authorVideoCount: authorVideoCount ?? this.authorVideoCount,
+  );
 
   /// 是不是 1080p 或以上（画质过滤用；分辨率未知时返回 false，
   /// 过滤逻辑里“未知”当作通过——因为源站没给数据，不能直接丢掉）。
   bool get isHd {
     final r = resolution.toLowerCase();
-    return r.contains('1080') || r.contains('2160') || r.contains('4k') || r.contains('1440');
+    return r.contains('1080') ||
+        r.contains('2160') ||
+        r.contains('4k') ||
+        r.contains('1440');
   }
 
   /// 乱码修复：UTF-8 字节被当成 latin1 解出来的标题（比如 "Iâ€™m" 其实是 "I'm"、
@@ -160,12 +169,33 @@ class VideoItem {
   static String repairMojibake(String s) {
     if (!s.contains('â') && !s.contains('Ã')) return s;
     const cp1252 = <int, int>{
-      0x20AC: 0x80, 0x201A: 0x82, 0x0192: 0x83, 0x201E: 0x84, 0x2026: 0x85,
-      0x2020: 0x86, 0x2021: 0x87, 0x02C6: 0x88, 0x2030: 0x89, 0x0160: 0x8A,
-      0x2039: 0x8B, 0x0152: 0x8C, 0x017D: 0x8E, 0x2018: 0x91, 0x2019: 0x92,
-      0x201C: 0x93, 0x201D: 0x94, 0x2022: 0x95, 0x2013: 0x96, 0x2014: 0x97,
-      0x02DC: 0x98, 0x2122: 0x99, 0x0161: 0x9A, 0x203A: 0x9B, 0x0153: 0x9C,
-      0x017E: 0x9E, 0x0178: 0x9F,
+      0x20AC: 0x80,
+      0x201A: 0x82,
+      0x0192: 0x83,
+      0x201E: 0x84,
+      0x2026: 0x85,
+      0x2020: 0x86,
+      0x2021: 0x87,
+      0x02C6: 0x88,
+      0x2030: 0x89,
+      0x0160: 0x8A,
+      0x2039: 0x8B,
+      0x0152: 0x8C,
+      0x017D: 0x8E,
+      0x2018: 0x91,
+      0x2019: 0x92,
+      0x201C: 0x93,
+      0x201D: 0x94,
+      0x2022: 0x95,
+      0x2013: 0x96,
+      0x2014: 0x97,
+      0x02DC: 0x98,
+      0x2122: 0x99,
+      0x0161: 0x9A,
+      0x203A: 0x9B,
+      0x0153: 0x9C,
+      0x017E: 0x9E,
+      0x0178: 0x9F,
     };
     try {
       final bytes = <int>[];
@@ -191,50 +221,54 @@ class VideoItem {
     if (durationSec <= 0) return '';
     final m = durationSec ~/ 60;
     final s = durationSec % 60;
-    return m > 0 ? '$m:${s.toString().padLeft(2, '0')}' : '0:${s.toString().padLeft(2, '0')}';
+    return m > 0
+        ? '$m:${s.toString().padLeft(2, '0')}'
+        : '0:${s.toString().padLeft(2, '0')}';
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'title': title,
-        'author': author,
-        'authorAvatar': authorAvatar,
-        'batch': batch,
-        'durationSec': durationSec,
-        'resolution': resolution,
-        'poster': poster,
-        'streamUrl': streamUrl,
-        'referer': referer,
-        'source': source,
-        'pageUrl': pageUrl,
-        'keywords': keywords,
-        'needsRelink': needsRelink,
-        'views': views,
-        'publishedAtMs': publishedAtMs,
-        'likeRate': likeRate,
-        'authorVideoCount': authorVideoCount,
-      };
+    'id': id,
+    'title': title,
+    'author': author,
+    'authorAvatar': authorAvatar,
+    'batch': batch,
+    'durationSec': durationSec,
+    'resolution': resolution,
+    'poster': poster,
+    'coverAspect': coverAspect,
+    'streamUrl': streamUrl,
+    'referer': referer,
+    'source': source,
+    'pageUrl': pageUrl,
+    'keywords': keywords,
+    'needsRelink': needsRelink,
+    'views': views,
+    'publishedAtMs': publishedAtMs,
+    'likeRate': likeRate,
+    'authorVideoCount': authorVideoCount,
+  };
 
   factory VideoItem.fromJson(Map<String, dynamic> j) => VideoItem(
-        id: (j['id'] ?? '') as String,
-        // 缓存/记录里可能存着旧的乱码标题（latin1 误解 UTF-8 的产物），
-        // 读出来时顺手修掉，乱码标题不许再上屏。
-        title: repairMojibake((j['title'] ?? '') as String),
-        author: repairMojibake((j['author'] ?? '') as String),
-        authorAvatar: (j['authorAvatar'] ?? '') as String,
-        batch: (j['batch'] ?? '') as String,
-        durationSec: ((j['durationSec'] ?? 0) as num).toInt(),
-        resolution: (j['resolution'] ?? '') as String,
-        poster: (j['poster'] ?? '') as String,
-        streamUrl: j['streamUrl'] as String?,
-        referer: j['referer'] as String?,
-        source: (j['source'] ?? '') as String,
-        pageUrl: j['pageUrl'] as String?,
-        keywords: ((j['keywords'] ?? []) as List).map((e) => e.toString()).toList(),
-        needsRelink: (j['needsRelink'] ?? false) as bool,
-        views: ((j['views'] ?? 0) as num).toInt(),
-        publishedAtMs: ((j['publishedAtMs'] ?? 0) as num).toInt(),
-        likeRate: ((j['likeRate'] ?? 0) as num).toInt(),
-        authorVideoCount: ((j['authorVideoCount'] ?? 0) as num).toInt(),
-      );
+    id: (j['id'] ?? '') as String,
+    // 缓存/记录里可能存着旧的乱码标题（latin1 误解 UTF-8 的产物），
+    // 读出来时顺手修掉，乱码标题不许再上屏。
+    title: repairMojibake((j['title'] ?? '') as String),
+    author: repairMojibake((j['author'] ?? '') as String),
+    authorAvatar: (j['authorAvatar'] ?? '') as String,
+    batch: (j['batch'] ?? '') as String,
+    durationSec: ((j['durationSec'] ?? 0) as num).toInt(),
+    resolution: (j['resolution'] ?? '') as String,
+    poster: (j['poster'] ?? '') as String,
+    coverAspect: (j['coverAspect'] as num?)?.toDouble() ?? 16 / 9,
+    streamUrl: j['streamUrl'] as String?,
+    referer: j['referer'] as String?,
+    source: (j['source'] ?? '') as String,
+    pageUrl: j['pageUrl'] as String?,
+    keywords: ((j['keywords'] ?? []) as List).map((e) => e.toString()).toList(),
+    needsRelink: (j['needsRelink'] ?? false) as bool,
+    views: ((j['views'] ?? 0) as num).toInt(),
+    publishedAtMs: ((j['publishedAtMs'] ?? 0) as num).toInt(),
+    likeRate: ((j['likeRate'] ?? 0) as num).toInt(),
+    authorVideoCount: ((j['authorVideoCount'] ?? 0) as num).toInt(),
+  );
 }

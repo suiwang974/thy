@@ -1,10 +1,15 @@
 import 'package:flutter/material.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
+import '../data/sources.dart';
 import '../models/video_item.dart';
 import '../services/recommend.dart';
 import '../services/search_service.dart';
 import '../services/store.dart';
+import '../services/stream_resolver.dart';
+import '../services/web_search.dart';
 import 'player_screen.dart';
+import 'gallery_screen.dart';
 import 'search_screen.dart';
 import 'widgets.dart';
 
@@ -28,11 +33,39 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _loading = true;
   bool _refreshing = false;
   String? _error;
+  late final WebViewController _webController;
+  late final WebSearchRunner _webRunner;
+  int _loadGeneration = 0;
 
   @override
   void initState() {
     super.initState();
+    _webController = WebViewController();
+    _webRunner = WebSearchRunner(_webController);
+    StreamResolver.attachHiddenRunner(_webRunner);
+    widget.store.proxyEnabledListenable.addListener(_onProxyChanged);
     _load();
+  }
+
+  void _onProxyChanged() {
+    final allowed = SearchService.networkAllowedSources(
+      allSources(),
+      proxyEnabled: widget.store.proxyEnabled,
+    ).map((source) => source.id).toSet();
+    setState(() {
+      _ranked = _ranked
+          .where((entry) => allowed.contains(entry.item.source))
+          .toList();
+    });
+    _load(forceRefresh: true);
+  }
+
+  @override
+  void dispose() {
+    StreamResolver.detachHiddenRunner(_webRunner);
+    _webRunner.close();
+    widget.store.proxyEnabledListenable.removeListener(_onProxyChanged);
+    super.dispose();
   }
 
   List<ScoredItem> _rank(List<VideoItem> items) {
@@ -40,11 +73,22 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _load({bool forceRefresh = false}) async {
+    final generation = ++_loadGeneration;
     // 先读缓存：有就立刻显示，不用等网络。缓存里可能有已关掉的源的旧条目，
     // 显示前先按开关过滤掉，关掉的源一条都不许出现。
     if (!forceRefresh) {
       final (cached, _) = widget.store.loadFeedCache();
-      final visible = cached.where((v) => !widget.store.disabledSources.contains(v.source)).toList();
+      final allowed = SearchService.networkAllowedSources(
+        allSources(),
+        proxyEnabled: widget.store.proxyEnabled,
+      ).map((s) => s.id).toSet();
+      final visible = cached
+          .where(
+            (v) =>
+                !widget.store.disabledSources.contains(v.source) &&
+                allowed.contains(v.source),
+          )
+          .toList();
       if (visible.isNotEmpty) {
         setState(() {
           _ranked = _rank(visible);
@@ -61,12 +105,19 @@ class _HomeScreenState extends State<HomeScreen> {
     if (forceRefresh) {
       await widget.store.setFeedRotation(rotation);
     }
-    final svc = SearchService(disabledSources: widget.store.disabledSources);
+    final svc = SearchService(
+      disabledSources: widget.store.disabledSources,
+      webSearch: _webRunner,
+    );
     var gotAny = false;
     final feed = await svc.homeFeed(
       rotation: rotation,
+      proxyEnabled: widget.store.proxyEnabled,
+      domesticQuotaPercent: widget.store.domesticQuotaPercent,
+      foreignQuotaPercent: widget.store.foreignQuotaPercent,
+      rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
       onResult: (partial) {
-        if (!mounted) return;
+        if (!mounted || generation != _loadGeneration) return;
         gotAny = true;
         setState(() {
           _ranked = _rank(partial);
@@ -74,16 +125,12 @@ class _HomeScreenState extends State<HomeScreen> {
         });
       },
       // 慢的源后台再试回来：去重后并进推荐流，重新排。
-      onRetried: (extra) {
-        if (!mounted || extra.isEmpty) return;
-        final seen = _ranked.map((s) => s.item.id).toSet();
-        final fresh = extra.where((v) => !seen.contains(v.id)).toList();
-        if (fresh.isEmpty) return;
-        final all = [..._ranked.map((s) => s.item), ...fresh];
-        setState(() => _ranked = _rank(all));
+      onRetried: (completePage) {
+        if (!mounted || generation != _loadGeneration || completePage.isEmpty) return;
+        setState(() => _ranked = _rank(completePage));
       },
     );
-    if (!mounted) return;
+    if (!mounted || generation != _loadGeneration) return;
     if (feed.isNotEmpty) {
       await widget.store.saveFeedCache(feed);
     }
@@ -95,18 +142,39 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _open(VideoItem item, {List<VideoItem>? playlist}) {
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => PlayerScreen(item: item, playlist: playlist, store: widget.store),
-    ));
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) =>
+            PlayerScreen(item: item, playlist: playlist, store: widget.store),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     if (_loading && _ranked.isEmpty) {
-      return const Center(child: CircularProgressIndicator(color: Colors.pinkAccent));
+      return Stack(
+        children: [
+          const Center(
+            child: CircularProgressIndicator(color: Colors.pinkAccent),
+          ),
+          Offstage(
+            offstage: true,
+            child: SizedBox(
+              width: 1,
+              height: 1,
+              child: WebViewWidget(controller: _webController),
+            ),
+          ),
+        ],
+      );
     }
     final follows = widget.store.followedAuthors;
-    final likedAuthors = _ranked.where((s) => s.item.author.isNotEmpty && follows.contains(s.item.author)).toList();
+    final likedAuthors = _ranked
+        .where(
+          (s) => s.item.author.isNotEmpty && follows.contains(s.item.author),
+        )
+        .toList();
     final likedIds = likedAuthors.map((s) => s.item.id).toSet();
     final rest = _ranked.where((s) => !likedIds.contains(s.item.id)).toList();
     final playlist = _ranked.map((s) => s.item).toList();
@@ -114,19 +182,39 @@ class _HomeScreenState extends State<HomeScreen> {
       onRefresh: () => _load(forceRefresh: true),
       child: ListView(
         children: [
+          Offstage(
+            offstage: true,
+            child: SizedBox(
+              width: 1,
+              height: 1,
+              child: WebViewWidget(controller: _webController),
+            ),
+          ),
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
-            child: Text('桃花源', style: TextStyle(color: Colors.white, fontSize: 26, fontWeight: FontWeight.bold)),
+            child: Text(
+              '桃花源',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 26,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
           ),
           // 搜索放推荐页顶部：点一下进搜索页。
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
             child: GestureDetector(
-              onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => SearchScreen(store: widget.store),
-              )),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => SearchScreen(store: widget.store),
+                ),
+              ),
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
                 decoration: BoxDecoration(
                   color: const Color(0xFF2A2A35),
                   borderRadius: BorderRadius.circular(999),
@@ -135,8 +223,59 @@ class _HomeScreenState extends State<HomeScreen> {
                   children: [
                     Icon(Icons.search, color: Colors.white54, size: 20),
                     SizedBox(width: 8),
-                    Text('搜作者名 / 足、足交、八重神子…',
-                        style: TextStyle(color: Colors.white38, fontSize: 14)),
+                    Text(
+                      '搜作者名 / 足、足交、八重神子…',
+                      style: TextStyle(color: Colors.white38, fontSize: 14),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          // 图集入口（批次 C 任务 6）：本子 / 美图 / CG 三个分区在一个入口里，
+          // 点进去再选源；放在搜索框下方，不占底栏。
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+            child: GestureDetector(
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => const GalleryHomeScreen(),
+                ),
+              ),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF2A2A35),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(Icons.photo_library,
+                        color: Colors.pinkAccent, size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '图集',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 15,
+                                fontWeight: FontWeight.bold),
+                          ),
+                          Text(
+                            '本子 · 美图 · CG（nhentai / 绅士漫画 / 秀人网…）',
+                            style: TextStyle(
+                                color: Colors.white54, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Icon(Icons.chevron_right, color: Colors.white54),
                   ],
                 ),
               ),
@@ -144,17 +283,26 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           const Padding(
             padding: EdgeInsets.symmetric(horizontal: 16),
-            child: Text('猜你喜欢 · 按你的口味挑的', style: TextStyle(color: Colors.white54, fontSize: 13)),
+            child: Text(
+              '猜你喜欢 · 按你的口味挑的',
+              style: TextStyle(color: Colors.white54, fontSize: 13),
+            ),
           ),
           if (_refreshing)
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Text('正在刷新热门…', style: TextStyle(color: Colors.white38, fontSize: 12)),
+              child: Text(
+                '正在刷新热门…',
+                style: TextStyle(color: Colors.white38, fontSize: 12),
+              ),
             ),
           if (_error != null)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Text(_error!, style: const TextStyle(color: Colors.orange, fontSize: 13)),
+              child: Text(
+                _error!,
+                style: const TextStyle(color: Colors.orange, fontSize: 13),
+              ),
             ),
           if (likedAuthors.isNotEmpty) ...[
             const SectionTitle('关注的作者', subtitle: '你关注的作者排在最前面'),
@@ -179,14 +327,20 @@ class _HomeScreenState extends State<HomeScreen> {
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
         gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2, crossAxisSpacing: 12, mainAxisSpacing: 14, childAspectRatio: 16 / 13,
+          crossAxisCount: 2,
+          crossAxisSpacing: 12,
+          mainAxisSpacing: 14,
+          childAspectRatio: 16 / 13,
         ),
         itemCount: items.length,
         itemBuilder: (_, i) => VideoCard(
           item: items[i].item,
           reason: items[i].reason,
+          store: widget.store,
           onTap: () => _open(items[i].item, playlist: playlist),
-          onAuthorTap: items[i].item.author.isEmpty ? null : () => widget.onAuthorTap(items[i].item.author),
+          onAuthorTap: items[i].item.author.isEmpty
+              ? null
+              : () => widget.onAuthorTap(items[i].item.author),
         ),
       ),
     );
@@ -205,6 +359,7 @@ class _HomeScreenState extends State<HomeScreen> {
           child: VideoCard(
             item: items[i].item,
             reason: items[i].reason,
+            store: widget.store,
             onTap: () => _open(items[i].item, playlist: playlist),
           ),
         ),

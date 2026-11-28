@@ -9,6 +9,7 @@ import '../data/sources.dart';
 import '../models/video_item.dart';
 import '../services/adblock_service.dart';
 import '../services/fullscreen_controls.dart';
+import '../services/recommend.dart';
 import '../services/search_service.dart';
 import '../services/shorts_preload.dart';
 import '../services/store.dart';
@@ -21,6 +22,10 @@ import 'web_source_browser.dart';
 /// 短视频顶上的三个标签（第 48 条）：推荐 / 最新 / 最热门。
 /// 各记各的位置，切过去再切回来接着刷，互不干扰。
 enum ShortsTab { rec, newest, hottest }
+
+double clampShortsZoom(double value) => value.clamp(1.0, 3.0).toDouble();
+
+double toggleShortsZoom(double value) => value >= 1.5 ? 1.0 : 2.0;
 
 const _shortsTabLabels = {
   ShortsTab.rec: '推荐',
@@ -71,8 +76,7 @@ bool shouldRefreshShortsOnTabTap({
   required int tappedIndex,
   required int currentIndex,
   required int shortsIndex,
-}) =>
-    tappedIndex == shortsIndex && currentIndex == shortsIndex;
+}) => tappedIndex == shortsIndex && currentIndex == shortsIndex;
 
 /// 短视频页：竖屏上下滑，滑到哪段就真播哪段的视频（不是只放封面图）。
 /// 数据走已启用源的实时热门（没有本地目录）；滑到下一段前先预探它的直链。
@@ -117,7 +121,28 @@ class ShortsScreen extends StatefulWidget {
 
 /// 短片才进短视频流：时长超过 30 分钟（1800 秒）的不要；
 /// 时长未知的留着（没数据不能直接丢）。
-bool isShortForShorts(VideoItem v) => v.durationSec <= 0 || v.durationSec <= 1800;
+bool isShortForShorts(VideoItem v) =>
+    v.durationSec <= 0 || v.durationSec <= 1800;
+
+/// Sort shorts by the existing taste score while keeping rule34 first stably.
+/// rule34 置顶要“稳定”：按输入时的先后排，不跟 ranked 里被“试新”打乱的顺序走。
+List<VideoItem> rankShortsForTaste(List<VideoItem> items, Store store) {
+  final ranked = rankRecommendations(items, TasteProfile.fromStore(store));
+  final byId = {for (final s in ranked) s.item.id: s.item};
+  final rule34 = <VideoItem>[];
+  final seenRule34 = <String>{};
+  for (final v in items) {
+    if (v.source != 'rule34videos') continue;
+    if (!seenRule34.add(v.id)) continue; // 去重，和 rankRecommendations 一致
+    final rankedItem = byId[v.id];
+    if (rankedItem != null) rule34.add(rankedItem);
+  }
+  final others = ranked
+      .where((s) => s.item.source != 'rule34videos')
+      .map((s) => s.item)
+      .toList();
+  return SearchService.limitShortSourceShares([...rule34, ...others]);
+}
 
 /// 第 64 条：滑回来接着播——存过的进度只有同时满足下面两条才恢复：
 /// 看过 3 秒以上（刚点开的不算）、且还没看到尾（剩 5 秒以上）。
@@ -151,22 +176,32 @@ class _ShortsScreenState extends State<ShortsScreen> {
   List<VideoItem> _recItems = [];
   List<VideoItem> _newItems = [];
   List<VideoItem> _hotItems = [];
+
   /// 第 55 条：搜索流模式的列表——只刷该搜索词的结果，不混进推荐流；
   /// 超半小时的长片不进（第 16 条），只留能竖滑的。
   List<VideoItem> _searchItems = [];
+
   /// 第 55 条：搜索流翻页——第 1 页就是搜索页已出的结果，滑到底从第 2 页开始翻。
   int _searchPage = 2;
+
   /// 第 55 条：是不是搜索流模式（searchQuery 非空）。
-  bool get _searchMode => widget.searchQuery != null && widget.searchQuery!.isNotEmpty;
+  bool get _searchMode =>
+      widget.searchQuery != null && widget.searchQuery!.isNotEmpty;
+
   /// “最新”标签额外的新片：eporner API order=latest 真拉的，只进最新，
   /// 不污染推荐。
   List<VideoItem> _latestExtra = [];
   int _latestPage = 1;
   bool _latestLoaded = false;
+
+  /// 批次 E：隐藏 WebView 管线失败的源 + 原因（“这个源没搜到，为什么”）。
+  final Map<String, String> _sourceSkips = {};
   ShortsTab _tab = ShortsTab.rec;
   bool _loading = true;
   bool _loadingMore = false;
   bool _noMore = false;
+  late final WebViewController _feedWebController;
+  late final WebSearchRunner _feedWebRunner;
   int _morePage = 1;
   int _moreQueryIdx = 0;
   int _emptyBatches = 0;
@@ -183,18 +218,57 @@ class _ShortsScreenState extends State<ShortsScreen> {
   // _loadLatestExtra 回来时发现代际变了就丢弃，别把旧批次追加进新流里。
   int _feedGen = 0;
   bool _refreshing = false;
+  bool _proxyRefreshPending = false;
 
   @override
   void initState() {
     super.initState();
+    _feedWebController = WebViewController();
+    _feedWebRunner = WebSearchRunner(_feedWebController);
+    if (!_searchMode) StreamResolver.attachHiddenRunner(_feedWebRunner);
+    widget.store.proxyEnabledListenable.addListener(_onProxyChanged);
     _muted = ValueNotifier<bool>(widget.store.shortsMuted);
     // 第 55 条：搜索流模式不绑点栏刷新（它不在底部栏里，刷新走搜索页重搜）。
     if (!_searchMode) widget.refreshController?.bind(_refresh);
     _load();
   }
 
+  void _onProxyChanged() {
+    final allowed = SearchService.networkAllowedSources(
+      allSources(),
+      proxyEnabled: widget.store.proxyEnabled,
+    ).map((source) => source.id).toSet();
+    if (_searchMode) {
+      setState(
+        () => _searchItems = _searchItems
+            .where((item) => allowed.contains(item.source))
+            .toList(),
+      );
+    } else {
+      setState(() {
+        _recItems = _recItems
+            .where((item) => allowed.contains(item.source))
+            .toList();
+        _newItems = _newItems
+            .where((item) => allowed.contains(item.source))
+            .toList();
+        _hotItems = _hotItems
+            .where((item) => allowed.contains(item.source))
+            .toList();
+        _latestExtra = _latestExtra
+            .where((item) => allowed.contains(item.source))
+            .toList();
+        if (_loading) _proxyRefreshPending = true;
+      });
+      unawaited(_refresh());
+    }
+  }
+
   @override
   void dispose() {
+    StreamResolver.detachHiddenRunner(_feedWebRunner);
+    _feedWebRunner.close();
+    widget.store.proxyEnabledListenable.removeListener(_onProxyChanged);
     _preloader.dispose();
     _pageController?.dispose();
     _currentPage.dispose();
@@ -224,10 +298,17 @@ class _ShortsScreenState extends State<ShortsScreen> {
   /// App 启动时跑一次）轮换计数 +1，homeFeed 按它换词、换页取新一批；
   /// 位置从上次刷到的地方继续，不再每次从第 1 条开始。
   Future<void> _load() async {
+    final proxyAtStart = widget.store.proxyEnabled;
     // 第 55 条：搜索流模式——直接用搜索页传过来的结果（只留能竖滑的），
     // 不轮换、不碰续播位置（推荐/最新/最热门的位置不能被搜索流污染）。
     if (_searchMode) {
-      final stream = shortsSearchStream(widget.searchItems ?? const []);
+      final allowed = SearchService.networkAllowedSources(
+        allSources(),
+        proxyEnabled: widget.store.proxyEnabled,
+      ).map((s) => s.id).toSet();
+      final stream = shortsSearchStream(widget.searchItems ?? const [])
+          .where((v) => allowed.contains(v.source))
+          .toList();
       final start = _clampPos(widget.searchStartIndex, stream.length);
       setState(() {
         _searchItems = stream;
@@ -241,14 +322,38 @@ class _ShortsScreenState extends State<ShortsScreen> {
       }
       return;
     }
+    _sourceSkips.clear();
     final rotation = widget.store.shortsRotation + 1;
     await widget.store.setShortsRotation(rotation);
-    final feed = await SearchService(disabledSources: widget.store.disabledSources)
-        .homeFeed(rotation: rotation, firstSourceId: 'rule34videos');
+    final feed =
+        await SearchService(
+          disabledSources: widget.store.disabledSources,
+          webSearch: _feedWebRunner,
+        ).homeFeed(
+          rotation: rotation,
+          firstSourceId: 'rule34videos',
+          proxyEnabled: proxyAtStart,
+          domesticQuotaPercent: widget.store.domesticQuotaPercent,
+          foreignQuotaPercent: widget.store.foreignQuotaPercent,
+          rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
+          onSourceSkipped: (sourceId, reason) {
+            if (!mounted) return;
+            setState(() => _sourceSkips[sourceId] = reason);
+          },
+        );
     if (!mounted) return;
-    final base = feed.where(isShortForShorts).toList();
-    final start =
-        _clampPos(widget.store.shortsPosition(ShortsTab.rec.name), base.length);
+    if (proxyAtStart != widget.store.proxyEnabled) {
+      unawaited(_load());
+      return;
+    }
+    final base = rankShortsForTaste(
+      feed.where(isShortForShorts).toList(),
+      widget.store,
+    );
+    final start = _clampPos(
+      widget.store.shortsPosition(ShortsTab.rec.name),
+      base.length,
+    );
     setState(() {
       _recItems = base;
       _newItems = sortShortsByNewest(base);
@@ -257,6 +362,10 @@ class _ShortsScreenState extends State<ShortsScreen> {
       _currentPage.value = start;
       _pageController = PageController(initialPage: start);
     });
+    if (_proxyRefreshPending) {
+      _proxyRefreshPending = false;
+      unawaited(_refresh());
+    }
     if (base.isNotEmpty) {
       // 第 66 条：真预加载——提前给后两条建播放器并 initialize，滑过去直接播。
       _preloader.precache(base, start);
@@ -273,7 +382,10 @@ class _ShortsScreenState extends State<ShortsScreen> {
       unawaited(_loadLatestExtra());
     }
     final items = _itemsForTab(tab);
-    final start = _clampPos(widget.store.shortsPosition(tab.name), items.length);
+    final start = _clampPos(
+      widget.store.shortsPosition(tab.name),
+      items.length,
+    );
     setState(() {
       _tab = tab;
       _currentPage.value = start;
@@ -289,23 +401,56 @@ class _ShortsScreenState extends State<ShortsScreen> {
   /// 49 是主动点才刷新；刷新后位置从 0 开始，之后随刷随存（下次打开接着续）。
   /// 刷不到新的（断网/源全挂）就留着上一批，不拿空白页充数。
   Future<void> _refresh() async {
-    if (_searchMode || _loading || _refreshing) return;
+    if (_searchMode) return;
+    if (_loading || _refreshing) {
+      _proxyRefreshPending = true;
+      return;
+    }
+    final proxyAtStart = widget.store.proxyEnabled;
     _refreshing = true;
     final gen = ++_feedGen;
+    _sourceSkips.clear();
     final rotation = widget.store.shortsRotation + 1;
     await widget.store.setShortsRotation(rotation);
-    final feed = await SearchService(disabledSources: widget.store.disabledSources)
-        .homeFeed(rotation: rotation, firstSourceId: 'rule34videos');
+    final feed =
+        await SearchService(
+          disabledSources: widget.store.disabledSources,
+          webSearch: _feedWebRunner,
+        ).homeFeed(
+          rotation: rotation,
+          firstSourceId: 'rule34videos',
+          proxyEnabled: proxyAtStart,
+          domesticQuotaPercent: widget.store.domesticQuotaPercent,
+          foreignQuotaPercent: widget.store.foreignQuotaPercent,
+          rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
+          onSourceSkipped: (sourceId, reason) {
+            if (!mounted) return;
+            setState(() => _sourceSkips[sourceId] = reason);
+          },
+        );
     if (!mounted || gen != _feedGen) {
       _refreshing = false;
       return;
     }
-    final base = feed.where(isShortForShorts).toList();
+    if (proxyAtStart != widget.store.proxyEnabled) {
+      _refreshing = false;
+      _proxyRefreshPending = false;
+      unawaited(_refresh());
+      return;
+    }
+    final base = rankShortsForTaste(
+      feed.where(isShortForShorts).toList(),
+      widget.store,
+    );
     if (base.isEmpty) {
       _refreshing = false;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('没刷到新的，还是上一批，检查网络后重试')),
-      );
+      if (_proxyRefreshPending) {
+        _proxyRefreshPending = false;
+        unawaited(_refresh());
+        return;
+      }
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('没刷到新的，还是上一批，检查网络后重试')));
       return;
     }
     // 第 66 条：流换了一批，旧的预加载全废（旧地址别留着）。
@@ -335,6 +480,11 @@ class _ShortsScreenState extends State<ShortsScreen> {
       _pageController?.jumpToPage(0);
     });
     _refreshing = false;
+    if (_proxyRefreshPending) {
+      _proxyRefreshPending = false;
+      unawaited(_refresh());
+      return;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('已换一批新的'), duration: Duration(seconds: 1)),
     );
@@ -347,16 +497,27 @@ class _ShortsScreenState extends State<ShortsScreen> {
   Future<void> _loadLatestExtra() async {
     final gen = _feedGen;
     try {
-      final r = await EpornerSource().latest(page: _latestPage);
+      final feed =
+          await SearchService(
+            disabledSources: widget.store.disabledSources,
+            webSearch: _feedWebRunner,
+          ).homeFeed(
+            rotation: widget.store.shortsRotation + _latestPage,
+            firstSourceId: 'rule34videos',
+            proxyEnabled: widget.store.proxyEnabled,
+            domesticQuotaPercent: widget.store.domesticQuotaPercent,
+            foreignQuotaPercent: widget.store.foreignQuotaPercent,
+            rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
+          );
       if (!mounted || gen != _feedGen) return;
-      final fresh = r.items.where(isShortForShorts).toList();
+      final fresh = sortShortsByNewest(feed.where(isShortForShorts).toList());
       if (fresh.isEmpty) return;
       _latestPage++;
       final seen = <String>{
         ..._recItems.map((v) => v.id),
         ..._latestExtra.map((v) => v.id),
       };
-      final deduped = fresh.where((v) => seen.add(v.id)).toList();
+      final deduped = SearchService.limitShortSourceShares(fresh.where((v) => seen.add(v.id)).toList());
       if (deduped.isEmpty) return;
       setState(() {
         _latestExtra = [..._latestExtra, ...deduped];
@@ -378,15 +539,27 @@ class _ShortsScreenState extends State<ShortsScreen> {
       final gen = _feedGen;
       final page = _searchPage++;
       try {
-        final more = await SearchService(
-                disabledSources: widget.store.disabledSources, webSearch: widget.webSearch)
-            .searchPage(widget.searchQuery!, page);
+        final more =
+            await SearchService(
+              disabledSources: widget.store.disabledSources,
+              webSearch: widget.webSearch,
+            ).searchPage(
+              widget.searchQuery!,
+              page,
+              proxyEnabled: widget.store.proxyEnabled,
+              domesticQuotaPercent: widget.store.domesticQuotaPercent,
+              foreignQuotaPercent: widget.store.foreignQuotaPercent,
+              rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
+              applyFeedQuotas: true,
+            );
         if (!mounted || gen != _feedGen) {
           if (mounted) setState(() => _loadingMore = false);
           return;
         }
         final seen = _searchItems.map((v) => v.id).toSet();
-        final fresh = shortsSearchStream(more).where((v) => !seen.contains(v.id)).toList();
+        final fresh = shortsSearchStream(more)
+            .where((v) => !seen.contains(v.id))
+            .toList();
         setState(() {
           _loadingMore = false;
           if (fresh.isEmpty) {
@@ -408,8 +581,19 @@ class _ShortsScreenState extends State<ShortsScreen> {
     _moreQueryIdx++;
     final page = _morePage++;
     try {
-      final more = await SearchService(disabledSources: widget.store.disabledSources)
-          .searchPage(q, page);
+      final more =
+          await SearchService(
+            disabledSources: widget.store.disabledSources,
+            webSearch: _feedWebRunner,
+          ).searchPage(
+            q,
+            page,
+            proxyEnabled: widget.store.proxyEnabled,
+            domesticQuotaPercent: widget.store.domesticQuotaPercent,
+            foreignQuotaPercent: widget.store.foreignQuotaPercent,
+            rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
+            applyFeedQuotas: true,
+          );
       // 第 49 条：等回来的路上流被刷新换过一批了，旧批次直接丢，别追加进新流。
       if (!mounted || gen != _feedGen) {
         if (mounted) setState(() => _loadingMore = false);
@@ -419,7 +603,15 @@ class _ShortsScreenState extends State<ShortsScreen> {
         ..._recItems.map((v) => v.id),
         ..._latestExtra.map((v) => v.id),
       };
-      final fresh = more.where((v) => isShortForShorts(v) && !seen.contains(v.id)).toList();
+      final fresh = SearchService.limitShortSourceShares(more
+          .where(
+            (v) =>
+                isShortForShorts(v) &&
+                !seen.contains(v.id) &&
+                (widget.store.proxyEnabled ||
+                    const {'niacg', 'lianzu11'}.contains(v.source)),
+          )
+          .toList());
       setState(() {
         _loadingMore = false;
         if (fresh.isEmpty) {
@@ -442,19 +634,46 @@ class _ShortsScreenState extends State<ShortsScreen> {
   @override
   Widget build(BuildContext context) {
     if (_loading) {
-      return const Center(child: CircularProgressIndicator(color: Colors.pinkAccent));
+      return Stack(
+        children: [
+          const Center(
+            child: CircularProgressIndicator(color: Colors.pinkAccent),
+          ),
+          if (!_searchMode)
+            Offstage(
+              offstage: true,
+              child: SizedBox(
+                width: 1,
+                height: 1,
+                child: WebViewWidget(controller: _feedWebController),
+              ),
+            ),
+        ],
+      );
     }
     final items = _searchMode ? _searchItems : _itemsForTab(_tab);
     if (items.isEmpty) {
       return Center(
-          child: Text(
-              _searchMode
-                  ? '这个搜索词没有能刷的短视频，换个词试试'
-                  : '短视频流是空的，检查网络后切到推荐页下拉刷新再试',
-              style: const TextStyle(color: Colors.white70)));
+        child: Text(
+          _searchMode ? '这个搜索词没有能刷的短视频，换个词试试' : [
+                  '短视频流是空的，检查网络后切到推荐页下拉刷新再试',
+                  ..._sourceSkips.entries.map((e) => '${e.key}：${e.value}'),
+                ].join('\n'),
+          style: const TextStyle(color: Colors.white70),
+        ),
+      );
     }
     return Stack(
       children: [
+        if (!_searchMode)
+          Offstage(
+            offstage: true,
+            child: SizedBox(
+              width: 1,
+              height: 1,
+              child: WebViewWidget(controller: _feedWebController),
+            ),
+          ),
         PageView.builder(
           controller: _pageController,
           scrollDirection: Axis.vertical,
@@ -464,7 +683,9 @@ class _ShortsScreenState extends State<ShortsScreen> {
             // 第 46 条：位置随刷随存，退出重进从这里继续。
             // 第 55 条：搜索流不存位置（它不是推荐/最新/最热门任一标签，
             // 退出搜索流再进还是从搜索页点进来，不续播）。
-            if (!_searchMode) unawaited(widget.store.setShortsPosition(_tab.name, i));
+            if (!_searchMode) {
+              unawaited(widget.store.setShortsPosition(_tab.name, i));
+            }
             // 第 66 条：滑到第 i 段，真预加载第 i+1、i+2 段的播放器
             // （建好并 initialize，滑过去直接播，不用等）。
             _preloader.precache(items, i);
@@ -481,6 +702,37 @@ class _ShortsScreenState extends State<ShortsScreen> {
             currentPage: _currentPage,
             muted: _muted,
             preloader: _preloader,
+          ),
+        ),
+        // 批次 E：隐藏 WebView 源没搜到时，说明是哪个源、为什么（静默跳过
+        // 也要给用户一个解释）；点一下收起，不挡视频、不挡滚动。
+        if (_sourceSkips.isNotEmpty && !_searchMode)
+          Positioned(
+            top: 52,
+            left: 12,
+            right: 12,
+            child: GestureDetector(
+              onTap: () {
+                if (mounted) setState(_sourceSkips.clear);
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  _sourceSkips.entries
+                      .map((e) => '${e.key}：${e.value}')
+                      .join('；'),
+                  style: const TextStyle(color: Colors.amber, fontSize: 11),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
           ),
         ),
         // 第 48 条：顶上三个标签（推荐 / 最新 / 最热门），各记各的位置。
@@ -508,38 +760,57 @@ class _ShortsScreenState extends State<ShortsScreen> {
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: ShortsTab.values.map((t) {
-                  final selected = t == _tab;
-                  return GestureDetector(
-                    onTap: () => _switchTab(t),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(_shortsTabLabels[t]!,
-                              style: TextStyle(
-                                  color: selected ? Colors.white : Colors.white60,
-                                  fontSize: selected ? 17 : 15,
-                                  fontWeight: selected ? FontWeight.bold : FontWeight.normal)),
-                          const SizedBox(height: 3),
-                          Container(
-                            width: 20,
-                            height: 3,
-                            decoration: BoxDecoration(
-                                color: selected ? Colors.pinkAccent : Colors.transparent,
-                                borderRadius: BorderRadius.circular(2)),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
+                              final selected = t == _tab;
+                              return GestureDetector(
+                                onTap: () => _switchTab(t),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 4,
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        _shortsTabLabels[t]!,
+                                        style: TextStyle(
+                                          color: selected
+                                              ? Colors.white
+                                              : Colors.white60,
+                                          fontSize: selected ? 17 : 15,
+                                          fontWeight: selected
+                                              ? FontWeight.bold
+                                              : FontWeight.normal,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Container(
+                                        width: 20,
+                                        height: 3,
+                                        decoration: BoxDecoration(
+                                          color: selected
+                                              ? Colors.pinkAccent
+                                              : Colors.transparent,
+                                          borderRadius: BorderRadius.circular(
+                                            2,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
                             }).toList(),
                           ),
                         ),
                         // 第 55 条：短视频栏顶上的搜索入口——只要一个小放大镜图标，
                         // 不要输入框、不要文字；点一下打开搜索页，搜索框在搜索页里。
                         IconButton(
-                          icon: const Icon(Icons.search, color: Colors.white, size: 22),
+                          icon: const Icon(
+                            Icons.search,
+                            color: Colors.white,
+                            size: 22,
+                          ),
                           tooltip: '搜索',
                           onPressed: () => widget.onSearchTap?.call(),
                         ),
@@ -567,7 +838,11 @@ class _ShortsScreenState extends State<ShortsScreen> {
             '搜索：${widget.searchQuery}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+            ),
           ),
         ),
         const SizedBox(width: 48),
@@ -618,10 +893,15 @@ class _ShortPageState extends State<_ShortPage>
   List<StreamVariant> _variants = [];
   String? _variantLabel;
   String? _currentStreamUrl;
+  /// 当前播放器对应的直链（批次 C 任务 8：页面销毁时把播放器还回池子，
+  /// 要连 stream 一起还；切画质后这里跟着换成新档位的直链）。
+  ResolvedStream? _currentStream;
   // 第 47 条：作者补过没有（只补一次，没补上不反复拉同一条）。
   bool _authorTried = false;
   bool _resolvingAuthor = false;
   bool _authorFailed = false;
+  double _zoom = 1.0;
+  double _scaleStartZoom = 1.0;
   // 第 64 条：上一次是不是当前这段——从当前变非当前时把进度存下来。
   bool _wasCurrent = false;
 
@@ -662,6 +942,9 @@ class _ShortPageState extends State<_ShortPage>
     // 第 64 条：刚滑走（从当前变非当前）时把播到几秒存下来，滑回来接着播。
     final wasCurrent = _wasCurrent;
     _wasCurrent = _isCurrent;
+    if (!wasCurrent && _isCurrent && _zoom != 1.0) {
+      setState(() => _zoom = 1.0);
+    }
     if (wasCurrent && !_isCurrent) _saveProgress();
     _applyPlayState();
     // 第 47 条：轮到这一段了，没作者就去视频页补一个（只补一次）。
@@ -677,7 +960,9 @@ class _ShortPageState extends State<_ShortPage>
     final posSec = c.value.position.inSeconds;
     if (posSec <= 3) return;
     final durSec = c.value.duration.inSeconds;
-    final item = durSec > 0 ? _displayItem.copyWith(durationSec: durSec) : _displayItem;
+    final item = durSec > 0
+        ? _displayItem.copyWith(durationSec: durSec)
+        : _displayItem;
     unawaited(widget.store.recordWatch(item, posSec));
   }
 
@@ -685,7 +970,9 @@ class _ShortPageState extends State<_ShortPage>
   /// API 里没有上传者字段，embed 页里也没有，只有视频页有 vit-uploader）。
   /// 补上了头像列立刻变作者；没补上记下来，本页不再反复拉。
   Future<void> _maybeResolveAuthor() async {
-    if (_authorTried || _displayItem.author.isNotEmpty || _resolvingAuthor) return;
+    if (_authorTried || _displayItem.author.isNotEmpty || _resolvingAuthor) {
+      return;
+    }
     _authorTried = true;
     setState(() => _resolvingAuthor = true);
     final updated = await StreamResolver.resolveAuthor(widget.item);
@@ -735,7 +1022,15 @@ class _ShortPageState extends State<_ShortPage>
     widget.currentPage.removeListener(_onPageChanged);
     widget.muted.removeListener(_onMutedChanged);
     _controllerNotifier.dispose();
-    _controller?.dispose();
+    // 批次 C 任务 8：播放器还回池子（留最近 2 段，滑回来直接播），
+    // 不要直接 dispose；没有直链（官方播放器在播）就直接关掉。
+    final c = _controller;
+    final stream = _currentStream;
+    if (c != null && stream != null) {
+      widget.preloader.release(widget.item, PreloadedShort(c, stream));
+    } else {
+      c?.dispose();
+    }
     super.dispose();
   }
 
@@ -757,6 +1052,7 @@ class _ShortPageState extends State<_ShortPage>
     }
     final stream = preloaded.stream;
     _currentStreamUrl = stream.url;
+    _currentStream = stream;
     final c = preloaded.controller;
     try {
       // 预加载时已经 initialize + 循环 + 静音；这里只按当前状态补设置。
@@ -766,11 +1062,16 @@ class _ShortPageState extends State<_ShortPage>
       // 15 分钟的正片不能因为列表写错就被当成预览切走。
       final actualSec = c.value.duration.inSeconds;
       var listedSec = _displayItem.durationSec;
-      if (actualSec > 0 && listedSec > 0 && (listedSec > actualSec * 4 || actualSec > listedSec * 4)) {
+      if (actualSec > 0 &&
+          listedSec > 0 &&
+          (listedSec > actualSec * 4 || actualSec > listedSec * 4)) {
         listedSec = actualSec;
         _displayItem = _displayItem.copyWith(durationSec: actualSec);
       }
-      if (StreamResolver.isPreviewDuration(listedSec: listedSec, actualSec: actualSec)) {
+      if (StreamResolver.isPreviewDuration(
+        listedSec: listedSec,
+        actualSec: actualSec,
+      )) {
         await c.dispose();
         if (!mounted) return;
         _embedOfficial('这段直链只有预览，用官方播放器看');
@@ -785,7 +1086,9 @@ class _ShortPageState extends State<_ShortPage>
       await c.setPlaybackSpeed(_speed);
       // 第 64 条：滑回来接着播——存过进度就跳到上次的位置再播，进度条也在。
       final resume = resumeSeekSeconds(
-          widget.store.watchPosition(widget.item.id), actualSec);
+        widget.store.watchPosition(widget.item.id),
+        actualSec,
+      );
       if (resume != null) await c.seekTo(Duration(seconds: resume));
       // 只有轮到这一段、且短视频栏可见才出声播；没轮到它就只准备好、不播。
       if (_shouldPlay) await c.play();
@@ -826,13 +1129,17 @@ class _ShortPageState extends State<_ShortPage>
     await old.dispose();
     if (!mounted) return;
     try {
-      final c = VideoPlayerController.networkUrl(Uri.parse(v.url), httpHeaders: v.headers);
+      final c = VideoPlayerController.networkUrl(
+        Uri.parse(v.url),
+        httpHeaders: v.headers,
+      );
       await c.initialize();
       if (!mounted) return;
       setState(() {
         _controller = c;
         _controllerNotifier.value = c;
         _currentStreamUrl = v.url;
+        _currentStream = ResolvedStream(v.url, v.headers);
         _variantLabel = v.label;
       });
       await c.setLooping(true);
@@ -860,40 +1167,42 @@ class _ShortPageState extends State<_ShortPage>
     // 写成级联 (..setNavigationDelegate) 会在声明完成前引用 wc，编译不过。
     final wc = WebViewController();
     wc.setJavaScriptMode(JavaScriptMode.unrestricted);
-    wc.setNavigationDelegate(NavigationDelegate(
-      onPageFinished: (_) async {
-        if (_muted) {
-          await _muteWebVideo(wc);
-          await Future.delayed(const Duration(seconds: 4));
-          if (mounted) await _muteWebVideo(wc);
-        }
-        // 广告拦截 JS 注入（第 26 条）：官方播放器页里也有广告。
-        final svc = AdblockService.instance;
-        if (svc.isReady) {
-          try {
-            await wc.runJavaScript(svc.injectionJs);
-          } catch (_) {}
-        }
-      },
-      onNavigationRequest: (req) {
-        final u = req.url;
-        if (u.contains('eporner.com') ||
-            u.contains('rule34-videos.com') ||
-            u.contains('niacg.com') ||
-            u.contains('lianzu11.com') ||
-            u.contains('hanime1.me') ||
-            u.contains('hanimeone.me') ||
-            u.contains('xvideos.com') ||
-            u.contains('xhamster.com') ||
-            u.contains('pornhub.com') ||
-            u.contains('spankbang.com') ||
-            u.startsWith('about:blank') ||
-            u.startsWith('data:')) {
-          return NavigationDecision.navigate;
-        }
-        return NavigationDecision.prevent;
-      },
-    ));
+    wc.setNavigationDelegate(
+      NavigationDelegate(
+        onPageFinished: (_) async {
+          if (_muted) {
+            await _muteWebVideo(wc);
+            await Future.delayed(const Duration(seconds: 4));
+            if (mounted) await _muteWebVideo(wc);
+          }
+          // 广告拦截 JS 注入（第 26 条）：官方播放器页里也有广告。
+          final svc = AdblockService.instance;
+          if (svc.isReady) {
+            try {
+              await wc.runJavaScript(svc.injectionJs);
+            } catch (_) {}
+          }
+        },
+        onNavigationRequest: (req) {
+          final u = req.url;
+          if (u.contains('eporner.com') ||
+              u.contains('rule34-videos.com') ||
+              u.contains('niacg.com') ||
+              u.contains('lianzu11.com') ||
+              u.contains('hanime1.me') ||
+              u.contains('hanimeone.me') ||
+              u.contains('xvideos.com') ||
+              u.contains('xhamster.com') ||
+              u.contains('pornhub.com') ||
+              u.contains('spankbang.com') ||
+              u.startsWith('about:blank') ||
+              u.startsWith('data:')) {
+            return NavigationDecision.navigate;
+          }
+          return NavigationDecision.prevent;
+        },
+      ),
+    );
     wc.loadRequest(Uri.parse(embed));
     setState(() {
       _webController = wc;
@@ -905,7 +1214,8 @@ class _ShortPageState extends State<_ShortPage>
   Future<void> _muteWebVideo(WebViewController wc) async {
     try {
       await wc.runJavaScript(
-          "document.querySelectorAll('video,audio').forEach(function(e){e.muted=true;e.volume=0;});");
+        "document.querySelectorAll('video,audio').forEach(function(e){e.muted=true;e.volume=0;});",
+      );
     } catch (_) {}
   }
 
@@ -918,6 +1228,7 @@ class _ShortPageState extends State<_ShortPage>
     _error = null;
     await _controller?.dispose();
     _controller = null;
+    _currentStream = null;
     _controllerNotifier.value = null;
     setState(() {});
     await _init();
@@ -925,7 +1236,10 @@ class _ShortPageState extends State<_ShortPage>
 
   Future<void> _fullscreen() async {
     if (_controller == null || _webController != null) return;
-    await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+    await SystemChrome.setPreferredOrientations([
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     if (!mounted) return;
     await showDialog(
@@ -953,9 +1267,11 @@ class _ShortPageState extends State<_ShortPage>
   }
 
   void _openAuthor(String author) {
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => AuthorScreen(author: author, store: widget.store),
-    ));
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AuthorScreen(author: author, store: widget.store),
+      ),
+    );
   }
 
   /// 第 47 条：右侧栏作者头像 + 关注（TikTok 那样），一直显示；
@@ -999,19 +1315,26 @@ class _ShortPageState extends State<_ShortPage>
                     : null,
                 child: _displayItem.avatarOrCover.isEmpty
                     ? Text(
-                        known ? author[0].toUpperCase() : label[0].toUpperCase(),
+                        known
+                            ? author[0].toUpperCase()
+                            : label[0].toUpperCase(),
                         style: const TextStyle(
-                            color: Colors.white, fontWeight: FontWeight.bold))
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      )
                     : null,
               ),
               const SizedBox(height: 4),
               SizedBox(
                 width: 64,
-                child: Text(label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.white, fontSize: 11)),
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white, fontSize: 11),
+                ),
               ),
             ],
           ),
@@ -1030,15 +1353,17 @@ class _ShortPageState extends State<_ShortPage>
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
             decoration: BoxDecoration(
-                color: followed ? Colors.white24 : Colors.pinkAccent,
-                borderRadius: BorderRadius.circular(999)),
+              color: followed ? Colors.white24 : Colors.pinkAccent,
+              borderRadius: BorderRadius.circular(999),
+            ),
             child: Text(
-                known
-                    ? (followed ? '已关注' : '+ 关注')
-                    : (_resolvingAuthor
+              known
+                  ? (followed ? '已关注' : '+ 关注')
+                  : (_resolvingAuthor
                         ? '找找…'
                         : (_authorFailed ? '没找到' : '找作者')),
-                style: const TextStyle(color: Colors.white, fontSize: 11)),
+              style: const TextStyle(color: Colors.white, fontSize: 11),
+            ),
           ),
         ),
       ],
@@ -1055,51 +1380,74 @@ class _ShortPageState extends State<_ShortPage>
         fit: StackFit.expand,
         children: [
           GestureDetector(
-            // 主 feed 没有可唤出的自动隐藏控制条（_fsControls 只在全屏页），
-            // 单击不做事；双击切换暂停/播放。
+            // 双击在原尺寸与 2x 放大间切换；播放由独立控制按钮管理。
             onDoubleTap: () {
-              if (c == null) return;
-              setState(() => c.value.isPlaying ? c.pause() : c.play());
+              setState(() => _zoom = toggleShortsZoom(_zoom));
             },
+            onScaleStart: (_) => _scaleStartZoom = _zoom,
+            onScaleUpdate: (details) => setState(
+              () => _zoom = clampShortsZoom(_scaleStartZoom * details.scale),
+            ),
             child: _webController != null
                 ? WebViewWidget(controller: _webController!)
                 : c != null && c.value.isInitialized
-                    ? Center(child: AspectRatio(aspectRatio: c.value.aspectRatio, child: VideoPlayer(c)))
-                    : _error != null
-                        ? Center(
-                            child: Padding(
-                              padding: const EdgeInsets.all(24),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(_error!, textAlign: TextAlign.center,
-                                      style: const TextStyle(color: Colors.white70, fontSize: 15)),
-                                  const SizedBox(height: 16),
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      ElevatedButton(
-                                        onPressed: _retryDirect,
-                                        child: const Text('重试直链'),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      OutlinedButton(
-                                        onPressed: () => _embedOfficial('已切换到源站官方播放器'),
-                                        child: const Text('官方播放器'),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
+                ? Center(
+                    child: Transform.scale(
+                      scale: _zoom,
+                      child: AspectRatio(
+                        aspectRatio: c.value.aspectRatio,
+                        child: VideoPlayer(c),
+                      ),
+                    ),
+                  )
+                : _error != null
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            _error!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 15,
                             ),
-                          )
-                        : const Center(child: CircularProgressIndicator(color: Colors.pinkAccent)),
+                          ),
+                          const SizedBox(height: 16),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              ElevatedButton(
+                                onPressed: _retryDirect,
+                                child: const Text('重试直链'),
+                              ),
+                              const SizedBox(width: 8),
+                              OutlinedButton(
+                                onPressed: () => _embedOfficial('已切换到源站官方播放器'),
+                                child: const Text('官方播放器'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : const Center(
+                    child: CircularProgressIndicator(color: Colors.pinkAccent),
+                  ),
           ),
           if (_webController != null)
             Positioned(
-              left: 12, right: 12, top: 12,
+              left: 12,
+              right: 12,
+              top: 12,
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
                 decoration: BoxDecoration(
                   color: Colors.black87,
                   borderRadius: BorderRadius.circular(8),
@@ -1107,8 +1455,13 @@ class _ShortPageState extends State<_ShortPage>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(_error ?? '正在用源站官方播放器播',
-                        style: const TextStyle(color: Colors.white70, fontSize: 13)),
+                    Text(
+                      _error ?? '正在用源站官方播放器播',
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 13,
+                      ),
+                    ),
                     const SizedBox(height: 6),
                     Row(
                       children: [
@@ -1131,34 +1484,57 @@ class _ShortPageState extends State<_ShortPage>
               ),
             ),
           if (c != null && !c.value.isPlaying && _webController == null)
-            const Center(child: Icon(Icons.play_circle_fill, color: Colors.white70, size: 80)),
+            const Center(
+              child: Icon(
+                Icons.play_circle_fill,
+                color: Colors.white70,
+                size: 80,
+              ),
+            ),
           // 竖屏控制条（2026-11-09 用户反馈：竖屏也要进度条、倍速、分辨率，
           // 之前只有全屏才有）：进度条可拖、时间、倍速、分辨率菜单。
           // 只在直链原生播时显示；官方播放器（WebView）时不显示（控不了站内播放器）。
           // AnimatedBuilder 跟着播放器状态重建，时间和播放/暂停图标才实时更新。
           if (c != null && c.value.isInitialized && _webController == null)
             Positioned(
-              left: 12, right: 12, bottom: 8,
+              left: 12,
+              right: 12,
+              bottom: 8,
               child: AnimatedBuilder(
                 animation: c,
                 builder: (_, _) => Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 2,
+                  ),
                   decoration: const BoxDecoration(
-                    gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter,
-                        colors: [Colors.transparent, Colors.black87]),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.transparent, Colors.black87],
+                    ),
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      VideoProgressIndicator(c, allowScrubbing: true,
-                          colors: const VideoProgressColors(
-                              playedColor: Colors.pinkAccent,
-                              bufferedColor: Colors.white30,
-                              backgroundColor: Colors.white24)),
+                      VideoProgressIndicator(
+                        c,
+                        allowScrubbing: true,
+                        colors: const VideoProgressColors(
+                          playedColor: Colors.pinkAccent,
+                          bufferedColor: Colors.white30,
+                          backgroundColor: Colors.white24,
+                        ),
+                      ),
                       Row(
                         children: [
                           IconButton(
-                            icon: Icon(c.value.isPlaying ? Icons.pause : Icons.play_arrow, color: Colors.white),
+                            icon: Icon(
+                              c.value.isPlaying
+                                  ? Icons.pause
+                                  : Icons.play_arrow,
+                              color: Colors.white,
+                            ),
                             onPressed: () {
                               if (c.value.isPlaying) {
                                 c.pause();
@@ -1167,40 +1543,71 @@ class _ShortPageState extends State<_ShortPage>
                               }
                             },
                           ),
-                          Text('${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
-                              style: const TextStyle(color: Colors.white, fontSize: 12)),
+                          Text(
+                            '${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
+                          ),
                           const Spacer(),
                           PopupMenuButton<double>(
                             tooltip: '倍速',
                             child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 8),
-                              child: Text('${_speed}x', style: const TextStyle(color: Colors.white, fontSize: 13)),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              child: Text(
+                                '${_speed}x',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                ),
+                              ),
                             ),
                             onSelected: (v) async {
                               setState(() => _speed = v);
                               await _controller?.setPlaybackSpeed(v);
                             },
                             itemBuilder: (_) => [0.5, 1.0, 1.25, 1.5, 2.0]
-                                .map((s) => PopupMenuItem<double>(
-                                    value: s, child: Text('${s}x${s == _speed ? ' ✓' : ''}')))
+                                .map(
+                                  (s) => PopupMenuItem<double>(
+                                    value: s,
+                                    child: Text(
+                                      '${s}x${s == _speed ? ' ✓' : ''}',
+                                    ),
+                                  ),
+                                )
                                 .toList(),
                           ),
                           if (_variants.length > 1)
                             PopupMenuButton<StreamVariant>(
                               tooltip: '分辨率',
                               child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 8),
-                                child: Text(_variantLabel ?? '画质',
-                                    style: const TextStyle(color: Colors.white, fontSize: 13)),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                                child: Text(
+                                  _variantLabel ?? '画质',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13,
+                                  ),
+                                ),
                               ),
                               onSelected: (v) async {
                                 setState(() => _variantLabel = v.label);
                                 await _switchVariant(v);
                               },
                               itemBuilder: (_) => _variants
-                                  .map((v) => PopupMenuItem<StreamVariant>(
+                                  .map(
+                                    (v) => PopupMenuItem<StreamVariant>(
                                       value: v,
-                                      child: Text('${v.label}${v.label == _variantLabel ? ' ✓' : ''}')))
+                                      child: Text(
+                                        '${v.label}${v.label == _variantLabel ? ' ✓' : ''}',
+                                      ),
+                                    ),
+                                  )
                                   .toList(),
                             ),
                         ],
@@ -1211,37 +1618,70 @@ class _ShortPageState extends State<_ShortPage>
               ),
             ),
           Positioned(
-            left: 12, right: 70, bottom: 76,
+            left: 12,
+            right: 70,
+            bottom: 76,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(_displayItem.title, maxLines: 2, overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+                Text(
+                  _displayItem.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
                 const SizedBox(height: 6),
                 // 第 42 条：作者名可点（进作者页）；没作者时显示来源名。
                 GestureDetector(
-                  onTap: _displayItem.author.isEmpty ? null : () => _openAuthor(_displayItem.author),
+                  onTap: _displayItem.author.isEmpty
+                      ? null
+                      : () => _openAuthor(_displayItem.author),
                   child: Text(
-                      '${_displayItem.author.isEmpty ? _displayItem.source : '👤 ${_displayItem.author}'}${_displayItem.durationText.isEmpty ? ' · 时长未知' : ' · ${_displayItem.durationText}'}',
-                      style: TextStyle(
-                          color: Colors.white70,
-                          fontSize: 13,
-                          decoration: _displayItem.author.isEmpty ? null : TextDecoration.underline)),
+                    '${_displayItem.author.isEmpty ? _displayItem.source : '👤 ${_displayItem.author}'}${_displayItem.durationText.isEmpty ? ' · 时长未知' : ' · ${_displayItem.durationText}'}',
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 13,
+                      decoration: _displayItem.author.isEmpty
+                          ? null
+                          : TextDecoration.underline,
+                    ),
+                  ),
                 ),
-                Text('第 ${widget.index + 1} / ${widget.total} 段', style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                Text(
+                  '第 ${widget.index + 1} / ${widget.total} 段',
+                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                ),
               ],
             ),
           ),
           Positioned(
-            right: 12, bottom: 76,
+            right: 12,
+            bottom: 76,
             child: Column(
               children: [
                 // 第 47 条：作者头像 + 关注一直显示（没作者时显示来源 + “找作者”）。
                 _authorAvatarButton(),
                 const SizedBox(height: 8),
                 IconButton(
-                  icon: Icon(_liked ? Icons.favorite : Icons.favorite_border,
-                      color: _liked ? Colors.red : Colors.white, size: 30),
+                  icon: const Icon(
+                    Icons.zoom_in,
+                    color: Colors.white,
+                    size: 30,
+                  ),
+                  tooltip: '去黑边（2倍）',
+                  onPressed: () => setState(() => _zoom = 2.0),
+                ),
+                const SizedBox(height: 8),
+                IconButton(
+                  icon: Icon(
+                    _liked ? Icons.favorite : Icons.favorite_border,
+                    color: _liked ? Colors.red : Colors.white,
+                    size: 30,
+                  ),
                   onPressed: () async {
                     await widget.store.toggleLike(widget.item);
                     setState(() => _liked = !_liked);
@@ -1250,14 +1690,21 @@ class _ShortPageState extends State<_ShortPage>
                 const SizedBox(height: 8),
                 // 喇叭：默认静音（打开 App 不许自动出声），点一下才出声，选择持久保存。
                 IconButton(
-                  icon: Icon(_muted ? Icons.volume_off : Icons.volume_up,
-                      color: Colors.white, size: 30),
+                  icon: Icon(
+                    _muted ? Icons.volume_off : Icons.volume_up,
+                    color: Colors.white,
+                    size: 30,
+                  ),
                   tooltip: _muted ? '点一下出声' : '静音',
                   onPressed: _toggleMute,
                 ),
                 const SizedBox(height: 8),
                 IconButton(
-                  icon: const Icon(Icons.fullscreen, color: Colors.white, size: 30),
+                  icon: const Icon(
+                    Icons.fullscreen,
+                    color: Colors.white,
+                    size: 30,
+                  ),
                   onPressed: _fullscreen,
                 ),
                 const SizedBox(height: 8),
@@ -1265,17 +1712,23 @@ class _ShortPageState extends State<_ShortPage>
                 // 第 52 条逻辑——点一下进这条视频的源站页；没有源站页时不显示。
                 if ((widget.item.pageUrl ?? '').isNotEmpty)
                   IconButton(
-                    icon: const Icon(Icons.open_in_browser, color: Colors.white, size: 30),
+                    icon: const Icon(
+                      Icons.open_in_browser,
+                      color: Colors.white,
+                      size: 30,
+                    ),
                     tooltip: '在浏览器打开源站页面',
                     onPressed: () {
-                      Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) => WebSourceBrowser(
-                          title: widget.item.title,
-                          url: widget.item.pageUrl ?? '',
-                          sourceId: widget.item.source,
-                          store: widget.store,
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => WebSourceBrowser(
+                            title: widget.item.title,
+                            url: widget.item.pageUrl ?? '',
+                            sourceId: widget.item.source,
+                            store: widget.store,
+                          ),
                         ),
-                      ));
+                      );
                     },
                   ),
                 const SizedBox(height: 8),
@@ -1324,6 +1777,8 @@ class _FullscreenShorts extends StatefulWidget {
 class _FullscreenShortsState extends State<_FullscreenShorts> {
   VideoPlayerController? _c;
   double _speed = 1.0;
+  double _zoom = 1.0;
+  double _scaleStartZoom = 1.0;
   String? _label;
   // 第 44 条：全屏控制条 3 秒无操作自动隐藏，点画面再出现。
   late final FullscreenControls _fsControls;
@@ -1331,9 +1786,11 @@ class _FullscreenShortsState extends State<_FullscreenShorts> {
   @override
   void initState() {
     super.initState();
-    _fsControls = FullscreenControls(onChanged: () {
-      if (mounted) setState(() {});
-    });
+    _fsControls = FullscreenControls(
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
     _speed = widget.speed;
     _label = widget.variantLabel;
     _c = widget.controllerNotifier.value;
@@ -1381,7 +1838,7 @@ class _FullscreenShortsState extends State<_FullscreenShorts> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // 双击视频区 = 暂停/继续，单击只唤出控制条（播的时候重新计时 3 秒），
+          // 双击视频区 = 1x/2x 缩放，单击只唤出控制条（播的时候重新计时 3 秒），
           // 退出只走右上角 ✕ 和系统返回；点画面绝不触发放大。
           GestureDetector(
             onTap: () {
@@ -1389,26 +1846,47 @@ class _FullscreenShortsState extends State<_FullscreenShorts> {
               setState(() => _fsControls.poke(isPlaying: c.value.isPlaying));
             },
             onDoubleTap: () {
-              if (c == null) return;
-              final wasPlaying = c.value.isPlaying;
-              if (wasPlaying) {
-                c.pause();
-              } else {
-                c.play();
-              }
-              setState(() => _fsControls.poke(isPlaying: !wasPlaying));
+              setState(() {
+                _zoom = toggleShortsZoom(_zoom);
+                _fsControls.poke(isPlaying: c?.value.isPlaying ?? false);
+              });
             },
+            onScaleStart: (_) => _scaleStartZoom = _zoom,
+            onScaleUpdate: (details) => setState(() {
+              _zoom = clampShortsZoom(_scaleStartZoom * details.scale);
+              _fsControls.poke(isPlaying: c?.value.isPlaying ?? false);
+            }),
             child: Container(
               color: Colors.black,
               child: c != null && c.value.isInitialized
-                  ? Center(child: AspectRatio(aspectRatio: c.value.aspectRatio, child: VideoPlayer(c)))
-                  : const Center(child: CircularProgressIndicator(color: Colors.pinkAccent)),
+                  ? Center(
+                      child: Transform.scale(
+                        scale: _zoom,
+                        child: AspectRatio(
+                          aspectRatio: c.value.aspectRatio,
+                          child: VideoPlayer(c),
+                        ),
+                      ),
+                    )
+                  : const Center(
+                      child: CircularProgressIndicator(
+                        color: Colors.pinkAccent,
+                      ),
+                    ),
             ),
           ),
           if (c != null && !c.value.isPlaying)
-            const Center(child: Icon(Icons.play_circle_fill, color: Colors.white70, size: 80)),
+            const Center(
+              child: Icon(
+                Icons.play_circle_fill,
+                color: Colors.white70,
+                size: 80,
+              ),
+            ),
           Positioned(
-            left: 16, right: 16, top: 12,
+            left: 16,
+            right: 16,
+            top: 12,
             child: AnimatedOpacity(
               // 第 44 条：顶栏和底栏一起藏，3 秒无操作自动隐藏，点画面再出现。
               opacity: _fsControls.visible ? 1.0 : 0.0,
@@ -1416,117 +1894,191 @@ class _FullscreenShortsState extends State<_FullscreenShorts> {
               child: IgnorePointer(
                 ignoring: !_fsControls.visible,
                 child: Row(
-              children: [
-                Expanded(
-                  child: Text(widget.item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white70, fontSize: 14)),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.close, color: Colors.white),
-                  tooltip: '退出全屏',
-                  onPressed: () => Navigator.of(context).pop(),
-                ),
-              ],
+                  children: [
+                    Expanded(
+                      child: Text(
+                        widget.item.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.zoom_in, color: Colors.white),
+                      tooltip: '去黑边（2倍）',
+                      onPressed: () => setState(() => _zoom = 2.0),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.white),
+                      tooltip: '退出全屏',
+                      onPressed: () => Navigator.of(context).pop(),
+                    ),
+                  ],
                 ),
               ),
             ),
           ),
           if (c != null)
             Positioned(
-              left: 16, right: 16, bottom: 12,
+              left: 16,
+              right: 16,
+              bottom: 12,
               child: AnimatedOpacity(
                 opacity: _fsControls.visible ? 1.0 : 0.0,
                 duration: const Duration(milliseconds: 200),
                 child: IgnorePointer(
                   ignoring: !_fsControls.visible,
                   child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter,
-                      colors: [Colors.transparent, Colors.black87]),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    VideoProgressIndicator(c, allowScrubbing: true,
-                        colors: const VideoProgressColors(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Colors.transparent, Colors.black87],
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        VideoProgressIndicator(
+                          c,
+                          allowScrubbing: true,
+                          colors: const VideoProgressColors(
                             playedColor: Colors.pinkAccent,
                             bufferedColor: Colors.white30,
-                            backgroundColor: Colors.white24)),
-                    Row(
-                      children: [
-                        IconButton(
-                          icon: Icon(c.value.isPlaying ? Icons.pause : Icons.play_arrow, color: Colors.white),
-                          onPressed: () {
-                            final wasPlaying = c.value.isPlaying;
-                            if (wasPlaying) {
-                              c.pause();
-                            } else {
-                              c.play();
-                            }
-                            setState(() => _fsControls.poke(isPlaying: !wasPlaying));
-                          },
-                        ),
-                        Text('${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
-                            style: const TextStyle(color: Colors.white, fontSize: 12)),
-                        const Spacer(),
-                        IconButton(
-                          icon: Icon(muted ? Icons.volume_off : Icons.volume_up, color: Colors.white),
-                          tooltip: muted ? '点一下出声' : '静音',
-                          onPressed: () {
-                            widget.mutedNotifier.value = !muted;
-                            setState(() => _fsControls.poke(isPlaying: c.value.isPlaying));
-                          },
-                        ),
-                        // 倍速。
-                        PopupMenuButton<double>(
-                          tooltip: '倍速',
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            child: Text('${_speed}x', style: const TextStyle(color: Colors.white, fontSize: 13)),
+                            backgroundColor: Colors.white24,
                           ),
-                          onSelected: (v) {
-                            setState(() {
-                              _speed = v;
-                              _fsControls.poke(isPlaying: c.value.isPlaying);
-                            });
-                            // ValueChanged<double> 返回 void，不能 await；
-                            // 父级回调里自己会调 setPlaybackSpeed。
-                            widget.onSpeedChanged(v);
-                          },
-                          itemBuilder: (_) => [0.5, 1.0, 1.25, 1.5, 2.0]
-                              .map((s) => PopupMenuItem<double>(
-                                  value: s, child: Text('${s}x${s == _speed ? ' ✓' : ''}')))
-                              .toList(),
                         ),
-                        // 分辨率：多档才显示，当前档标 ✓。
-                        if (widget.variants.length > 1)
-                          PopupMenuButton<StreamVariant>(
-                            tooltip: '分辨率',
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 8),
-                              child: Text(_label ?? '画质',
-                                  style: const TextStyle(color: Colors.white, fontSize: 13)),
+                        Row(
+                          children: [
+                            IconButton(
+                              icon: Icon(
+                                c.value.isPlaying
+                                    ? Icons.pause
+                                    : Icons.play_arrow,
+                                color: Colors.white,
+                              ),
+                              onPressed: () {
+                                final wasPlaying = c.value.isPlaying;
+                                if (wasPlaying) {
+                                  c.pause();
+                                } else {
+                                  c.play();
+                                }
+                                setState(
+                                  () =>
+                                      _fsControls.poke(isPlaying: !wasPlaying),
+                                );
+                              },
                             ),
-                            onSelected: (v) async {
-                              setState(() {
-                                _label = v.label;
-                                _fsControls.poke(isPlaying: c.value.isPlaying);
-                              });
-                              await widget.onVariantSelected(v);
-                            },
-                            itemBuilder: (_) => widget.variants
-                                .map((v) => PopupMenuItem<StreamVariant>(
-                                    value: v,
-                                    child: Text('${v.label}${v.label == _label ? ' ✓' : ''}')))
-                                .toList(),
-                          ),
+                            Text(
+                              '${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                              ),
+                            ),
+                            const Spacer(),
+                            IconButton(
+                              icon: Icon(
+                                muted ? Icons.volume_off : Icons.volume_up,
+                                color: Colors.white,
+                              ),
+                              tooltip: muted ? '点一下出声' : '静音',
+                              onPressed: () {
+                                widget.mutedNotifier.value = !muted;
+                                setState(
+                                  () => _fsControls.poke(
+                                    isPlaying: c.value.isPlaying,
+                                  ),
+                                );
+                              },
+                            ),
+                            // 倍速。
+                            PopupMenuButton<double>(
+                              tooltip: '倍速',
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                                child: Text(
+                                  '${_speed}x',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                              onSelected: (v) {
+                                setState(() {
+                                  _speed = v;
+                                  _fsControls.poke(
+                                    isPlaying: c.value.isPlaying,
+                                  );
+                                });
+                                // ValueChanged<double> 返回 void，不能 await；
+                                // 父级回调里自己会调 setPlaybackSpeed。
+                                widget.onSpeedChanged(v);
+                              },
+                              itemBuilder: (_) => [0.5, 1.0, 1.25, 1.5, 2.0]
+                                  .map(
+                                    (s) => PopupMenuItem<double>(
+                                      value: s,
+                                      child: Text(
+                                        '${s}x${s == _speed ? ' ✓' : ''}',
+                                      ),
+                                    ),
+                                  )
+                                  .toList(),
+                            ),
+                            // 分辨率：多档才显示，当前档标 ✓。
+                            if (widget.variants.length > 1)
+                              PopupMenuButton<StreamVariant>(
+                                tooltip: '分辨率',
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                  child: Text(
+                                    _label ?? '画质',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                                onSelected: (v) async {
+                                  setState(() {
+                                    _label = v.label;
+                                    _fsControls.poke(
+                                      isPlaying: c.value.isPlaying,
+                                    );
+                                  });
+                                  await widget.onVariantSelected(v);
+                                },
+                                itemBuilder: (_) => widget.variants
+                                    .map(
+                                      (v) => PopupMenuItem<StreamVariant>(
+                                        value: v,
+                                        child: Text(
+                                          '${v.label}${v.label == _label ? ' ✓' : ''}',
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                              ),
+                          ],
+                        ),
                       ],
                     ),
-                  ],
+                  ),
                 ),
-              ),
-              ),
               ),
             ),
         ],

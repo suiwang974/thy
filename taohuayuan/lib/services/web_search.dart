@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../data/sources.dart';
+import '../models/video_item.dart';
+import 'sniffer.dart';
 
 /// WebView 内搜索用的回调接口：SearchService 通过它查 webViewOnly 的源，
 /// 单元测试可以传假实现，不用真的起 WebView。
@@ -11,45 +13,245 @@ abstract class WebSearchHandler {
   Future<SourceResult> search(Source source, String query, {int page = 1});
 }
 
-/// WebView 内搜索（第 41 条）：niacg、lianzu11、hanime 这三个源的纯 HTTP 请求
-/// 会被 WAF/Cloudflare 按 TLS 指纹拦，App 里直接搜永远 0 条；但系统 WebView
-/// 是真 Chrome 指纹，能过验证。做法：隐藏 WebView 加载搜索页，拿
-/// document.documentElement.outerHTML，走各源现成的 parseWebSearchHtml 解析，
-/// 结果和普通源一样进搜索列表。搜不到写明原因（验证没通过/加载超时/确实没结果）。
-///
-/// - 三个源共用一个隐藏 WebView，搜索排队串行跑（一个 WebView 一次只能开一页，
-///   并行 loadRequest 会互相顶掉）；HTTP 源不受影响，先回来的先显示。
-/// - 验证页会自动刷新重载：加载完轮询 outerHTML，验证通过才解析，最多等 16 秒。
-/// - Hanime：首选镜像（hanimeone.me）过不了验证就试另一个镜像（同一站两个域名）。
-class WebSearchRunner implements WebSearchHandler {
-  final WebViewController controller;
+/// 隐藏 WebView 能提供的能力（页面导航 + 执行 JS 拿 HTML/点年龄确认）。
+/// WebSearchRunner 只依赖这个接口，单测用假浏览器跑解析/超时/重试，
+/// 真机上由 webview_flutter 的 WebViewController 实现。
+abstract class HiddenWebView {
+  Future<void> load(Uri url);
+  Future<Object?> evaluate(String javaScript);
+}
 
-  WebSearchRunner(this.controller) {
-    controller.setJavaScriptMode(JavaScriptMode.unrestricted);
-    controller.setNavigationDelegate(NavigationDelegate(
-      onPageFinished: (_) {
-        if (_loadCompleter != null && !_loadCompleter!.isCompleted) {
-          _loadCompleter!.complete();
-        }
-      },
-      onWebResourceError: (e) {
-        if (e.isForMainFrame == true &&
-            _loadCompleter != null &&
-            !_loadCompleter!.isCompleted) {
-          _loadCompleter!.completeError(e.description);
-        }
-      },
-    ));
+abstract class HiddenMediaWebView implements HiddenWebView {
+  Future<SniffResult> sniff(String pageUrl);
+}
+
+class WebViewControllerWebView implements HiddenMediaWebView {
+  final WebViewController controller;
+  late final Future<void> _ready = _configure();
+  Completer<void>? _navigation;
+  Uri? _requested;
+  WebViewControllerWebView(this.controller);
+
+  Future<void> _configure() async {
+    await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+    await controller.setNavigationDelegate(
+      NavigationDelegate(
+        onPageFinished: (url) {
+          final current = Uri.tryParse(url);
+          if (current == null ||
+              current.path != _requested?.path ||
+              current.query != _requested?.query) {
+            return;
+          }
+          final ready = _navigation;
+          if (ready != null && !ready.isCompleted) ready.complete();
+        },
+        onWebResourceError: (error) {
+          final ready = _navigation;
+          if (error.isForMainFrame == true &&
+              ready != null &&
+              !ready.isCompleted) {
+            ready.completeError(StateError('页面加载失败：${error.description}'));
+          }
+        },
+      ),
+    );
   }
 
-  Completer<void>? _loadCompleter;
-
-  /// 排队串行：上一个搜完才开始下一个；某次失败不堵后面的。
-  Future<void> _tail = Future.value();
+  @override
+  Future<void> load(Uri url) async {
+    await _ready;
+    _requested = url;
+    final ready = _navigation = Completer<void>();
+    // Install the listener before navigation; completion means a document loaded,
+    // not merely that the platform accepted loadRequest.
+    final loaded = ready.future;
+    loaded.ignore();
+    await controller.loadRequest(url);
+    await loaded;
+  }
 
   @override
-  Future<SourceResult> search(Source source, String query, {int page = 1}) {
-    final f = _tail.then((_) => _run(source, query, page));
+  Future<SniffResult> sniff(String pageUrl) =>
+      Sniffer.sniff(controller, pageUrl: pageUrl);
+
+  @override
+  Future<Object?> evaluate(String javaScript) =>
+      controller.runJavaScriptReturningResult(javaScript);
+}
+
+/// 浏览器里执行的表达式（返回 JSON 字符串，避免 webview_flutter 给字符串
+/// 套引号导致解析出错）。document.body.innerText 同时包含验证页和年龄确认
+/// 页的可见文字，能用来判断“过没过验证 / 是不是年龄门”。
+const String kOuterHtmlJs =
+    "JSON.stringify(document.documentElement ? document.documentElement.outerHTML : '')";
+const String kVisibleTextJs =
+    "JSON.stringify(document.body ? document.body.innerText : '')";
+
+const String _clickAgeGateJs = '''
+(function () {
+  var labels = ['Yes, I am 18 or older', 'I am 18', 'I am over 18', 'enter site', '我已满18岁', '我已年滿18歲', '已滿18', '年满18'];
+  var nodes = document.querySelectorAll('button, a, input[type=submit], input[type=button], [role=button]');
+  for (var i = 0; i < nodes.length; i++) {
+    var n = nodes[i], text = ((n.innerText || n.value || n.textContent || '') + ' ' + (n.id || '') + ' ' + (n.className || '')).toLowerCase();
+    if (labels.some(function (label) { return text.indexOf(label.toLowerCase()) >= 0; })) {
+      n.click();
+      return true;
+    }
+  }
+  return false;
+})()
+''';
+
+/// 隐藏 WebView 供片管线：搜索页 + 首页都走同一条路。
+/// - 后台隐藏会话打开 webViewOnly 的源（niacg/lianzu11/hanime），
+///   验证页/年龄确认自动等待或点击，过不了就换镜像；
+/// - 拿 document.documentElement.outerHTML 走源里现成的 parseWebSearchHtml，
+///   产出原生条目，列表/推荐/短视频里都出原生卡片，不露源站网页；
+/// - 会话数有界：默认最多 2 个 HiddenWebView，串行排队共用；
+/// - 超时 + 最多 2 次重试；失败静默跳过该源并返回原因（作者页/列表页
+///   的“该源没搜到，为什么”来源），不抛异常、不拖住其他源。
+class WebSearchRunner implements WebSearchHandler {
+  /// 单次加载/验证等待上限（VM 测试用短值，真机默认 12 秒）。
+  final Duration loadTimeout;
+
+  /// 验证后轮询 outerHTML 的次数和间隔；加载、JS 与等待共用单次预算。
+  final int challengePolls;
+  final Duration challengePollInterval;
+
+  /// 失败重试次数（不含第一次），默认 2。
+  final int retries;
+
+  final int maxSessions;
+
+  WebSearchRunner(WebViewController controller)
+    : this._(() => WebViewControllerWebView(controller), maxSessions: 1);
+
+  /// 测试用：可注入假浏览器 + 有界会话工厂。
+  WebSearchRunner.withSessions(
+    HiddenWebView Function() createSession, {
+    this.maxSessions = 2,
+    this.loadTimeout = const Duration(seconds: 12),
+    this.challengePolls = 8,
+    this.challengePollInterval = const Duration(seconds: 2),
+    this.retries = 2,
+  }) : _createSession = createSession {
+    if (maxSessions < 1 ||
+        maxSessions > 2 ||
+        retries < 0 ||
+        retries > 2 ||
+        challengePolls < 1 ||
+        loadTimeout <= Duration.zero) {
+      throw ArgumentError('隐藏会话限 1–2 个，重试限 0–2 次，超时必须为正');
+    }
+  }
+
+  WebSearchRunner._(
+    HiddenWebView Function() createSession, {
+    required this.maxSessions,
+    this.loadTimeout = const Duration(seconds: 12),
+    this.challengePolls = 8,
+    this.challengePollInterval = const Duration(seconds: 2),
+    this.retries = 2,
+  }) : _createSession = createSession;
+
+  final HiddenWebView Function() _createSession;
+
+  /// 有界会话池：按源 id 复用会话（Cloudflare cookie 留在同一 WebView 里），
+  /// 最多 maxSessions 个，满了就复用最早建的那个（不无限开新会话）。
+  final Map<String, HiddenWebView> _sessions = {};
+  final List<String> _sessionOrder = [];
+  bool _closed = false;
+
+  void close() {
+    _closed = true;
+    for (final session in _sessions.values) {
+      if (session is WebViewControllerWebView) {
+        unawaited(
+          session.controller
+              .runJavaScript(
+                'window.stop(); document.querySelectorAll("video,audio").forEach(function(v){v.pause();})',
+              )
+              .catchError((Object _) {}),
+        );
+      }
+    }
+    _sessions.clear();
+    _sessionOrder.clear();
+  }
+
+  HiddenWebView _sessionFor(String sourceId) {
+    if (_closed) throw StateError('隐藏浏览器会话已关闭');
+    final existing = _sessions[sourceId];
+    if (existing != null) return existing;
+    HiddenWebView session;
+    if (_sessionOrder.length >= maxSessions) {
+      final oldest = _sessionOrder.removeAt(0);
+      session = _sessions.remove(oldest)!;
+    } else {
+      session = _createSession();
+    }
+    _sessions[sourceId] = session;
+    _sessionOrder.add(sourceId);
+    return session;
+  }
+
+  /// 排队串行：一个 WebView 一次只能开一页，并行 load 会互相顶掉。
+  static Future<void> _tail = Future.value();
+
+  @override
+  Future<SourceResult> search(Source source, String query, {int page = 1}) =>
+      _enqueue(source, query, page, home: false);
+
+  Future<SourceResult> fetchFeed(
+    Source source, {
+    String query = '',
+    int page = 1,
+  }) => _enqueue(source, query, page, home: true);
+
+  Future<SourceResult> _enqueue(
+    Source source,
+    String query,
+    int page, {
+    required bool home,
+  }) {
+    // Includes queue time. An expired queued job never navigates later.
+    final deadline = DateTime.now().add(const Duration(seconds: 70));
+    final f = _tail.then(
+      (_) => _runWithRetry(source, query, page, home: home, deadline: deadline),
+    );
+    _tail = f.then((_) {}, onError: (_) {});
+    return f;
+  }
+
+  /// Playback uses the same serialized session and the existing Sniffer;
+  /// no second DOM/media parser or visible source page is created.
+  Future<({String url, Map<String, String> headers})?> resolveMedia(
+    VideoItem item,
+  ) {
+    final deadline = DateTime.now().add(const Duration(seconds: 70));
+    final f = _tail.then((_) async {
+      final page = item.pageUrl;
+      if (_closed || page == null || !DateTime.now().isBefore(deadline)) {
+        return null;
+      }
+      final session = _sessionFor(item.source);
+      if (session is! HiddenMediaWebView) return null;
+      try {
+        await _fetchHtml(session, page, loadTimeout);
+        final result = await session.sniff(page).timeout(loadTimeout);
+        for (final media in result.items) {
+          if (!media.playableOnly &&
+              const {'mp4', 'm3u8', 'webm'}.contains(media.kind) &&
+              media.url.startsWith('https://')) {
+            return (url: media.url, headers: <String, String>{'Referer': page});
+          }
+        }
+      } catch (_) {
+        return null;
+      }
+      return null;
+    });
     _tail = f.then((_) {}, onError: (_) {});
     return f;
   }
@@ -65,63 +267,132 @@ class WebSearchRunner implements WebSearchHandler {
         l.contains('请完成验证');
   }
 
-  Future<SourceResult> _run(Source source, String query, int page) async {
-    final urls = <String>[source.webSearchUrlPage(query, page)];
-    // Hanime：首选镜像过不了验证就试另一个镜像（第 20 条：同一站两个域名）。
-    if (source is HanimeSource) {
-      final mirror = HanimeSource.mirrorUrl(urls.first);
-      if (mirror != urls.first) urls.add(mirror);
-    }
-    var lastError = '加载失败';
-    for (final url in urls) {
-      if (url.isEmpty) {
-        lastError = '这个源没有搜索地址';
-        continue;
-      }
+  /// 年龄确认页特征：系统 WebView 里自动点一次“我已满 18 岁”。
+  static bool isAgeGate(String visibleText) {
+    final l = visibleText.toLowerCase();
+    return (l.contains('18') &&
+            (RegExp(r'\bage\b').hasMatch(l) ||
+                l.contains('年龄') ||
+                l.contains('年滿'))) ||
+        l.contains('are you over') ||
+        l.contains('confirm your age');
+  }
+
+  static String _jsonString(Object? value) {
+    var text = value?.toString() ?? '';
+    // Android may quote the JSON.stringify result once more than WebKit.
+    for (var i = 0; i < 2; i++) {
       try {
-        final html = await _fetchHtml(url);
-        if (isChallengeHtml(html)) {
-          lastError = '验证没通过（Cloudflare 一直在验证），点状态条去内置浏览器里看';
+        final decoded = jsonDecode(text);
+        if (decoded is! String) break;
+        text = decoded;
+      } catch (_) {
+        break;
+      }
+    }
+    return text;
+  }
+
+  Future<SourceResult> _runWithRetry(
+    Source source,
+    String query,
+    int page, {
+    bool home = false,
+    required DateTime deadline,
+  }) async {
+    String lastError = '加载失败';
+    var attempts = 0;
+    for (var attempt = 0; attempt <= retries; attempt++) {
+      if (_closed) {
+        lastError = '隐藏浏览器会话已关闭';
+        break;
+      }
+      if (!DateTime.now().isBefore(deadline)) {
+        lastError = '隐藏浏览器排队/供片超时';
+        break;
+      }
+      attempts++;
+      final urls = <String>[
+        if (home) source.webHomeUrl else source.webSearchUrlPage(query, page),
+      ];
+      // Hanime：首选镜像过不了验证就试另一个镜像（同一站两个域名）。
+      if (source is HanimeSource) {
+        final mirror = HanimeSource.mirrorUrl(urls.first);
+        if (mirror != urls.first) urls.add(mirror);
+      }
+      for (final url in urls) {
+        if (url.isEmpty) {
+          lastError = '这个源没有${home ? '首页' : '搜索'}地址';
           continue;
         }
-        final items = source.parseWebSearchHtml(html);
-        return SourceResult(sourceId: source.id, sourceName: source.name, items: items);
-      } catch (e) {
-        lastError = e.toString();
+        try {
+          final remaining = deadline.difference(DateTime.now());
+          if (remaining <= Duration.zero) throw TimeoutException('供片超时');
+          final budget = remaining < loadTimeout ? remaining : loadTimeout;
+          final html = await _fetchHtml(_sessionFor(source.id), url, budget);
+          if (isChallengeHtml(html)) {
+            lastError = '验证没通过（Cloudflare 一直在验证）';
+            continue;
+          }
+          final items = source.parseWebSearchHtml(html);
+          return SourceResult(
+            sourceId: source.id,
+            sourceName: source.name,
+            items: items,
+            error: items.isEmpty ? '该源没搜到：页面已加载，但没有匹配条目' : null,
+          );
+        } catch (e) {
+          lastError = e.toString();
+        }
       }
     }
-    return SourceResult(sourceId: source.id, sourceName: source.name, error: lastError);
-  }
-
-  Future<String> _fetchHtml(String url) async {
-    _loadCompleter = Completer<void>();
-    await controller.loadRequest(Uri.parse(url));
-    try {
-      await _loadCompleter!.future.timeout(const Duration(seconds: 12));
-    } on TimeoutException {
-      throw '页面加载超时（验证太慢或网络太慢）';
-    } catch (e) {
-      throw '页面加载失败：$e';
-    }
-    // 验证页会自动刷新重载：轮询 outerHTML，验证通过才解析，最多等 16 秒。
-    for (var i = 0; i < 8; i++) {
-      final html = await _outerHtml();
-      if (!isChallengeHtml(html)) return html;
-      await Future.delayed(const Duration(seconds: 2));
-    }
-    final html = await _outerHtml();
-    if (isChallengeHtml(html)) throw '验证没通过（Cloudflare 一直在验证）';
-    return html;
-  }
-
-  Future<String> _outerHtml() async {
-    final raw = await controller.runJavaScriptReturningResult(
-      "document.documentElement ? document.documentElement.outerHTML : ''",
+    // 静默跳过：带原因返回，由界面显示“该源没搜到，为什么”。
+    return SourceResult(
+      sourceId: source.id,
+      sourceName: source.name,
+      error: '$lastError，已试 $attempts 次，这次跳过',
     );
-    try {
-      final decoded = jsonDecode(raw.toString());
-      if (decoded is String) return decoded;
-    } catch (_) {}
-    return raw.toString();
+  }
+
+  Future<String> _fetchHtml(
+    HiddenWebView session,
+    String url,
+    Duration budget,
+  ) async {
+    final end = DateTime.now().add(budget);
+    Duration remaining() {
+      if (_closed) throw StateError('隐藏浏览器会话已关闭');
+      final value = end.difference(DateTime.now());
+      if (value <= Duration.zero) throw TimeoutException('页面加载/验证超时');
+      return value;
+    }
+
+    Future<T> bounded<T>(Future<T> Function() operation) {
+      final duration = remaining();
+      return operation().timeout(duration);
+    }
+
+    await bounded(() => session.load(Uri.parse(url)));
+    var clickedAge = false;
+    for (var i = 0; i < challengePolls; i++) {
+      final html = _jsonString(
+        await bounded(() => session.evaluate(kOuterHtmlJs)),
+      );
+      if (html.length > 4 * 1024 * 1024) throw const FormatException('页面过大');
+      final visible = _jsonString(
+        await bounded(() => session.evaluate(kVisibleTextJs)),
+      );
+      final ageGate = isAgeGate(visible);
+      if (ageGate && !clickedAge) {
+        await bounded(() => session.evaluate(_clickAgeGateJs));
+        clickedAge = true;
+      } else if (html.trim().isNotEmpty && !isChallengeHtml(html) && !ageGate) {
+        return html;
+      }
+      if (i + 1 < challengePolls) {
+        await bounded(() => Future<void>.delayed(challengePollInterval));
+      }
+    }
+    throw StateError('验证没通过（Cloudflare/年龄确认或页面尚未加载）');
   }
 }

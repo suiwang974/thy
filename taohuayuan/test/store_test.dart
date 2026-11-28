@@ -7,7 +7,12 @@ void main() {
   test('看完比例 + 观看位置都记下来，续播用', () async {
     SharedPreferences.setMockInitialValues({});
     final store = await Store.load();
-    final item = VideoItem(id: 'v1', title: 'test', source: 'eporner', durationSec: 600);
+    final item = VideoItem(
+      id: 'v1',
+      title: 'test',
+      source: 'eporner',
+      durationSec: 600,
+    );
     await store.recordWatch(item, 390);
     expect(store.watchRatio('v1'), closeTo(0.65, 0.001));
     expect(store.watchPosition('v1'), 390);
@@ -15,7 +20,12 @@ void main() {
     expect(store.watchRatio('nope'), 0.0);
     expect(store.watchPosition('nope'), 0);
     // 不知道总时长的记不下来。
-    final noDur = VideoItem(id: 'v2', title: 'test2', source: 'eporner', durationSec: 0);
+    final noDur = VideoItem(
+      id: 'v2',
+      title: 'test2',
+      source: 'eporner',
+      durationSec: 0,
+    );
     await store.recordWatch(noDur, 100);
     expect(store.watchRatio('v2'), 0.0);
     expect(store.watchPosition('v2'), 0);
@@ -27,7 +37,12 @@ void main() {
     await store.recordSearchTerm('足');
     await store.recordSearchTerm('footjob');
     expect(store.searchTerms, ['footjob', '足']);
-    final item = VideoItem(id: 'v1', title: 't', source: 'eporner', keywords: ['femdom']);
+    final item = VideoItem(
+      id: 'v1',
+      title: 't',
+      source: 'eporner',
+      keywords: ['femdom'],
+    );
     await store.dislikeItem(item);
     expect(store.dislikedTags, contains('femdom'));
   });
@@ -36,9 +51,19 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final store = await Store.load();
     final a = VideoItem(
-        id: 'a', title: 't', source: 'eporner', keywords: ['femdom', 'asian'], author: 'X');
+      id: 'a',
+      title: 't',
+      source: 'eporner',
+      keywords: ['femdom', 'asian'],
+      author: 'X',
+    );
     final b = VideoItem(
-        id: 'b', title: 't2', source: 'eporner', keywords: ['femdom'], author: 'Y');
+      id: 'b',
+      title: 't2',
+      source: 'eporner',
+      keywords: ['femdom'],
+      author: 'Y',
+    );
     expect(store.isDisliked(a), isFalse);
     expect(await store.toggleDislike(a), isTrue);
     expect(store.isDisliked(a), isTrue);
@@ -67,6 +92,39 @@ void main() {
     expect(store2.shortsMuted, isFalse);
     await store2.setShortsMuted(true);
     expect(store.shortsMuted, isTrue);
+  });
+
+  test('代理开关默认关闭并持久保存', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await Store.load();
+    expect(store.proxyEnabled, isFalse);
+    await store.setProxyEnabled(true);
+    expect((await Store.load()).proxyEnabled, isTrue);
+  });
+
+  test('短视频配额默认值和自定义值持久保存，并拒绝越界值', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await Store.load();
+    expect(store.domesticQuotaPercent, 70);
+    expect(store.foreignQuotaPercent, 30);
+    expect(store.rule34ForeignSharePercent, 40);
+    await store.setFeedQuotas(
+      domesticPercent: 80,
+      foreignPercent: 20,
+      rule34ForeignSharePercent: 55,
+    );
+    final restored = await Store.load();
+    expect(restored.domesticQuotaPercent, 80);
+    expect(restored.foreignQuotaPercent, 20);
+    expect(restored.rule34ForeignSharePercent, 55);
+    await expectLater(
+      store.setFeedQuotas(
+        domesticPercent: 69,
+        foreignPercent: 30,
+        rule34ForeignSharePercent: 40,
+      ),
+      throwsArgumentError,
+    );
   });
 
   test('短视频轮换计数 + 各标签位置（第 46/48 条）：默认 0，存了重启还记得', () async {
@@ -115,11 +173,23 @@ void main() {
     // 条目降权贡献的：删掉后，之后再降权别的条目（重算并集）也不复活；
     // 但之后又降权一条带这标签的新片，它会合理地回来——那是新贡献，不是复活。
     final a = VideoItem(
-        id: 'a', title: 't', source: 'eporner', keywords: ['femdom']);
+      id: 'a',
+      title: 't',
+      source: 'eporner',
+      keywords: ['femdom'],
+    );
     final b = VideoItem(
-        id: 'b', title: 't2', source: 'eporner', keywords: ['femdom']);
+      id: 'b',
+      title: 't2',
+      source: 'eporner',
+      keywords: ['femdom'],
+    );
     final c = VideoItem(
-        id: 'c', title: 't3', source: 'eporner', keywords: ['asian']);
+      id: 'c',
+      title: 't3',
+      source: 'eporner',
+      keywords: ['asian'],
+    );
     await store.toggleDislike(a);
     expect(store.dislikedTags, contains('femdom'));
     await store.removeDislikedTag('femdom');
@@ -141,7 +211,11 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final store = await Store.load();
     final item = VideoItem(
-        id: 'v1', title: 't', source: 'eporner', keywords: ['FootJob', 'asian']);
+      id: 'v1',
+      title: 't',
+      source: 'eporner',
+      keywords: ['FootJob', 'asian'],
+    );
     await store.toggleLike(item);
     await store.addLikedTag('cosplay');
     expect(store.likedVideoKeywords, {'footjob', 'asian'});

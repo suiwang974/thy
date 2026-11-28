@@ -4,13 +4,16 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 
 import '../models/video_item.dart';
+import 'redgifs_api.dart';
+import 'short_video_sources.dart';
 
 /// 全部 10 个在线源：直接照 JS 插件（~/workspace/super-library/plugins/）逐条搬成 Dart，
 /// 规则（用户 2026-11-07 定下的，一直沿用）：
 /// - 有标题就收录，没封面也不丢，只显示文字卡；
 /// - 热门词不能只返回 20 条，能翻页就翻页。
 
-const _ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+const _ua =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
 /// 一个源的搜索结果：成功时 items；失败时 error（界面显示“该源暂不可用”，不炸掉整页）。
@@ -21,11 +24,19 @@ class SourceResult {
   final List<VideoItem> items;
   final String? error;
   final int elapsedMs;
+
   /// 去重/过滤前这个源实际返回的条数（第 36 条：总数口径用它，
   /// “各源返回 X 条，去重后显示 Y 条”，差额写明，别让总数比单源还小）。
   /// 不填时等于 items.length。
   final int? rawItemCount;
-  const SourceResult({required this.sourceId, required this.sourceName, this.items = const [], this.error, this.elapsedMs = 0, this.rawItemCount});
+  const SourceResult({
+    required this.sourceId,
+    required this.sourceName,
+    this.items = const [],
+    this.error,
+    this.elapsedMs = 0,
+    this.rawItemCount,
+  });
 
   int get returnedCount => rawItemCount ?? items.length;
 }
@@ -35,6 +46,20 @@ abstract class Source {
 
   String get id;
   String get name;
+
+  /// Source metadata used by feeds and network-aware filtering.
+  /// Unknown sources default to domestic/direct so adding a source or using a
+  /// test double without metadata does not silently remove all of its results.
+  bool get isDomestic => !const {
+    'eporner',
+    'rule34videos',
+    'xvideos',
+    'xhamster',
+    'pornhub',
+    'spankbang',
+  }.contains(id.toLowerCase());
+  bool get requiresProxy =>
+      const {'hanime1', 'hanimeone'}.contains(id.toLowerCase());
 
   /// true = 这个源要过 Cloudflare 验证，App 的纯 HTTP 请求会被拦，
   /// 只能在 WebView 内置浏览器里打开（真浏览器带 JS，验证能过）。
@@ -71,7 +96,10 @@ abstract class Source {
 
 /// ---------- 工具 ----------
 
-String _stripTags(String s) => s.replaceAll(RegExp(r'<[^>]+>'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+String _stripTags(String s) => s
+    .replaceAll(RegExp(r'<[^>]+>'), ' ')
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
 
 String? _first(RegExp re, String s) => re.firstMatch(s)?.group(1);
 
@@ -159,7 +187,11 @@ bool _isRealPoster(String url) {
   if (u.startsWith('data:')) return false;
   if (u.contains('blank.gif') || u.contains('lightbox-blank')) return false;
   if (u.endsWith('.svg')) return false;
-  if (u.contains('1px.gif') || u.contains('pixel.gif') || u.contains('spacer.gif')) return false;
+  if (u.contains('1px.gif') ||
+      u.contains('pixel.gif') ||
+      u.contains('spacer.gif')) {
+    return false;
+  }
   return true;
 }
 
@@ -231,7 +263,12 @@ class EpornerSource extends Source {
       final keywords = <String>[];
       final kw = (m['keywords'] ?? '').toString();
       if (kw.isNotEmpty) {
-        keywords.addAll(kw.split(',').map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty));
+        keywords.addAll(
+          kw
+              .split(',')
+              .map((e) => e.trim().toLowerCase())
+              .where((e) => e.isNotEmpty),
+        );
       }
       var publishedAtMs = 0;
       final added = (m['added'] ?? '').toString();
@@ -246,7 +283,8 @@ class EpornerSource extends Source {
         durationSec: len.toInt(),
         poster: ((m['default_thumb'] as Map?)?['src'] ?? '').toString(),
         source: 'eporner',
-        pageUrl: (m['url'] ?? 'https://www.eporner.com/embed/${m['id']}/').toString(),
+        pageUrl: (m['url'] ?? 'https://www.eporner.com/embed/${m['id']}/')
+            .toString(),
         keywords: keywords,
         views: ((m['views'] ?? 0) as num).toInt(),
         publishedAtMs: publishedAtMs,
@@ -254,16 +292,28 @@ class EpornerSource extends Source {
     }).toList();
   }
 
-  Future<SourceResult> _fetchPage(String query, int page, {int perPage = 100}) async {
-    final uri = Uri.parse('https://www.eporner.com/api/v2/video/search/'
-        '?query=${Uri.encodeComponent(query)}&per_page=$perPage&page=$page&format=json');
-    final res = await http.get(uri, headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 20));
+  Future<SourceResult> _fetchPage(
+    String query,
+    int page, {
+    int perPage = 100,
+  }) async {
+    final uri = Uri.parse(
+      'https://www.eporner.com/api/v2/video/search/'
+      '?query=${Uri.encodeComponent(query)}&per_page=$perPage&page=$page&format=json',
+    );
+    final res = await http
+        .get(uri, headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 20));
     if (res.statusCode != 200) {
       throw HttpException('HTTP ${res.statusCode}');
     }
     final json = jsonDecode(_decodeBody(res)) as Map<String, dynamic>;
     final vids = (json['videos'] ?? []) as List;
-    return SourceResult(sourceId: id, sourceName: name, items: parseVideos(vids));
+    return SourceResult(
+      sourceId: id,
+      sourceName: name,
+      items: parseVideos(vids),
+    );
   }
 
   @override
@@ -275,7 +325,14 @@ class EpornerSource extends Source {
       const perPage = 100;
       const maxPages = 5;
       final pages = await Future.wait(
-        List.generate(maxPages, (i) => _fetchPage(query, i + 1, perPage: perPage).then((r) => r.items).catchError((_) => <VideoItem>[])),
+        List.generate(
+          maxPages,
+          (i) => _fetchPage(
+            query,
+            i + 1,
+            perPage: perPage,
+          ).then((r) => r.items).catchError((_) => <VideoItem>[]),
+        ),
       );
       final out = pages.expand((e) => e).toList();
       return SourceResult(sourceId: id, sourceName: name, items: out);
@@ -296,12 +353,20 @@ class EpornerSource extends Source {
   @override
   Future<SourceResult> home({int page = 1}) async {
     try {
-      final uri = Uri.parse('https://www.eporner.com/api/v2/video/search/'
-          '?query=&per_page=100&page=$page&order=most-popular&format=json');
-      final res = await http.get(uri, headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 20));
+      final uri = Uri.parse(
+        'https://www.eporner.com/api/v2/video/search/'
+        '?query=&per_page=100&page=$page&order=most-popular&format=json',
+      );
+      final res = await http
+          .get(uri, headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 20));
       final json = jsonDecode(_decodeBody(res)) as Map<String, dynamic>;
       final vids = (json['videos'] ?? []) as List;
-      return SourceResult(sourceId: id, sourceName: name, items: parseVideos(vids));
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: parseVideos(vids),
+      );
     } catch (e) {
       return SourceResult(sourceId: id, sourceName: name, error: e.toString());
     }
@@ -312,12 +377,20 @@ class EpornerSource extends Source {
     // 第 48 条：短视频“最新”标签用 API order=latest 真拉新片
     // （VM 验通：返回 11-06~11-08 的新片，added 字段就是发布时间）。
     try {
-      final uri = Uri.parse('https://www.eporner.com/api/v2/video/search/'
-          '?query=&per_page=100&page=$page&order=latest&format=json');
-      final res = await http.get(uri, headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 20));
+      final uri = Uri.parse(
+        'https://www.eporner.com/api/v2/video/search/'
+        '?query=&per_page=100&page=$page&order=latest&format=json',
+      );
+      final res = await http
+          .get(uri, headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 20));
       final json = jsonDecode(_decodeBody(res)) as Map<String, dynamic>;
       final vids = (json['videos'] ?? []) as List;
-      return SourceResult(sourceId: id, sourceName: name, items: parseVideos(vids));
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: parseVideos(vids),
+      );
     } catch (e) {
       return SourceResult(sourceId: id, sourceName: name, error: e.toString());
     }
@@ -346,7 +419,9 @@ class Rule34VideosSource extends Source {
   /// 供单元测试直接验：搜索页 HTML -> 条目。
   static List<VideoItem> parseSearchHtml(String html) {
     final out = <VideoItem>[];
-    final re = RegExp(r'''<a[^>]+href=(?:"(\/video\/[^"]+)"|(\/video\/[^>\s]+))[^>]*>([\s\S]*?)<\/a>''');
+    final re = RegExp(
+      r'''<a[^>]+href=(?:"(\/video\/[^"]+)"|(\/video\/[^>\s]+))[^>]*>([\s\S]*?)<\/a>''',
+    );
     for (final m in re.allMatches(html)) {
       if (out.length >= 100) break;
       final href = m.group(1) ?? m.group(2) ?? '';
@@ -356,23 +431,35 @@ class Rule34VideosSource extends Source {
       var poster = '';
       if (thumbs != null) {
         // 真站的 data-thumbnails 通常不加引号；加了引号的先去掉首尾引号。
-        final t = thumbs.split(',').first.replaceAll('"', '').replaceAll("'", '');
+        final t = thumbs
+            .split(',')
+            .first
+            .replaceAll('"', '')
+            .replaceAll("'", '');
         final candidate = t.startsWith('http') ? t : _base + t;
         if (_isRealPoster(candidate)) poster = candidate;
       }
       if (poster.isEmpty) poster = _pickPoster(inner, _base);
       // 第 37 条：时长只在可见文本里找，不扫原始 HTML 属性（同 HtmlSearchSource）。
-      final durText = _durationFromElement(inner) ?? _durationFromText(_stripTags(inner));
+      final durText =
+          _durationFromElement(inner) ?? _durationFromText(_stripTags(inner));
       final text = _stripTags(inner);
-      out.add(VideoItem(
-        id: 'r34-$href',
-        title: _cleanTitle(alt ?? (text.isEmpty ? href : text.substring(0, text.length > 80 ? 80 : text.length))),
-        durationSec: _parseDuration(durText),
-        poster: poster,
-        source: 'rule34videos',
-        pageUrl: _base + href,
-        keywords: [if (durText.isNotEmpty) durText],
-      ));
+      out.add(
+        VideoItem(
+          id: 'r34-$href',
+          title: _cleanTitle(
+            alt ??
+                (text.isEmpty
+                    ? href
+                    : text.substring(0, text.length > 80 ? 80 : text.length)),
+          ),
+          durationSec: _parseDuration(durText),
+          poster: poster,
+          source: 'rule34videos',
+          pageUrl: _base + href,
+          keywords: [if (durText.isNotEmpty) durText],
+        ),
+      );
     }
     return out;
   }
@@ -381,11 +468,17 @@ class Rule34VideosSource extends Source {
   Future<SourceResult> search(String query) async {
     try {
       final uri = Uri.parse('$_base/search/?q=${Uri.encodeComponent(query)}');
-      final res = await http.get(uri, headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 25));
+      final res = await http
+          .get(uri, headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
       if (res.statusCode != 200) {
         throw HttpException('被拦了（HTTP ${res.statusCode}），去内置浏览器看');
       }
-      return SourceResult(sourceId: id, sourceName: name, items: parseSearchHtml(_decodeBody(res)));
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: parseSearchHtml(_decodeBody(res)),
+      );
     } catch (e) {
       return SourceResult(sourceId: id, sourceName: name, error: e.toString());
     }
@@ -394,12 +487,20 @@ class Rule34VideosSource extends Source {
   @override
   Future<SourceResult> searchPage(String query, int page) async {
     try {
-      final uri = Uri.parse('$_base/search/?q=${Uri.encodeComponent(query)}&page=$page');
-      final res = await http.get(uri, headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 25));
+      final uri = Uri.parse(
+        '$_base/search/?q=${Uri.encodeComponent(query)}&page=$page',
+      );
+      final res = await http
+          .get(uri, headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
       if (res.statusCode != 200) {
         throw HttpException('被拦了（HTTP ${res.statusCode}），去内置浏览器看');
       }
-      return SourceResult(sourceId: id, sourceName: name, items: parseSearchHtml(_decodeBody(res)));
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: parseSearchHtml(_decodeBody(res)),
+      );
     } catch (e) {
       return SourceResult(sourceId: id, sourceName: name, error: e.toString());
     }
@@ -408,11 +509,17 @@ class Rule34VideosSource extends Source {
   @override
   Future<SourceResult> home({int page = 1}) async {
     try {
-      final res = await http.get(Uri.parse('$_base/'), headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 25));
+      final res = await http
+          .get(Uri.parse('$_base/'), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
       if (res.statusCode != 200) {
         throw HttpException('被拦了（HTTP ${res.statusCode}），去内置浏览器看');
       }
-      return SourceResult(sourceId: id, sourceName: name, items: parseSearchHtml(_decodeBody(res)));
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: parseSearchHtml(_decodeBody(res)),
+      );
     } catch (e) {
       return SourceResult(sourceId: id, sourceName: name, error: e.toString());
     }
@@ -465,38 +572,50 @@ class NiacgSource extends Source {
     final out = <VideoItem>[];
     final seen = <String>{};
     final re = RegExp(
-        r'<a\b[^>]*href="(\/showinfo-21-(\d+)-0\.html)"[^>]*>(.*?)</a>',
-        dotAll: true);
+      r'<a\b[^>]*href="(\/showinfo-21-(\d+)-0\.html)"[^>]*>(.*?)</a>',
+      dotAll: true,
+    );
     for (final m in re.allMatches(html)) {
       if (out.length >= 100 || seen.contains(m.group(2))) continue;
       seen.add(m.group(2)!);
       final tag = m.group(0)!;
       final inner = m.group(3) ?? '';
-      final title = RegExp(r'''title="([^"]*)"''').firstMatch(tag)?.group(1) ??
+      final title =
+          RegExp(r'''title="([^"]*)"''').firstMatch(tag)?.group(1) ??
           RegExp(r'''<img[^>]+alt="([^"]*)"''').firstMatch(inner)?.group(1) ??
           _stripTags(inner);
       // 第 42 条：niacg 标题里的 [作者] 前缀就是发布者。
       final niacgTitle = _cleanTitle(_decodeEntities(title));
       if (niacgTitle.isEmpty) continue;
-      out.add(VideoItem(
-        id: 'niacg-${m.group(2)}',
-        title: niacgTitle,
-        author: _niacgAuthorFromTitle(niacgTitle),
-        source: 'niacg',
-        pageUrl: 'https://www.niacg.com${m.group(1)}',
-      ));
+      out.add(
+        VideoItem(
+          id: 'niacg-${m.group(2)}',
+          title: niacgTitle,
+          author: _niacgAuthorFromTitle(niacgTitle),
+          source: 'niacg',
+          pageUrl: 'https://www.niacg.com${m.group(1)}',
+        ),
+      );
     }
     return out;
   }
 
   Future<SourceResult> _fetchSearchPage(String query, int page) async {
-    final uri = Uri.parse('https://www.niacg.com/e/search/?searchget=1&keyboard=${Uri.encodeComponent(query)}&show=title&classid=21&page=$page');
-    final res = await http.get(uri, headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 25));
+    final uri = Uri.parse(
+      'https://www.niacg.com/e/search/?searchget=1&keyboard=${Uri.encodeComponent(query)}&show=title&classid=21&page=$page',
+    );
+    final res = await http
+        .get(uri, headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 25));
     if (res.statusCode != 200) {
       // WAF 拦截页别当成“没结果”：非 200 直接报错，界面会给内置浏览器入口。
       throw HttpException('被拦了（HTTP ${res.statusCode}），去内置浏览器看');
     }
-    return SourceResult(sourceId: id, sourceName: name, items: parseSearchHtml(_decodeBody(res)));
+    return SourceResult(
+      sourceId: id,
+      sourceName: name,
+      items: parseSearchHtml(_decodeBody(res)),
+    );
   }
 
   @override
@@ -524,7 +643,8 @@ class NiacgSource extends Source {
   }
 
   @override
-  Future<SourceResult> home({int page = 1}) async => const SourceResult(sourceId: 'niacg', sourceName: 'Niacg');
+  Future<SourceResult> home({int page = 1}) async =>
+      const SourceResult(sourceId: 'niacg', sourceName: 'Niacg');
 }
 
 /// ---------- 4. Lianzu11：WordPress 站，?s= 搜索，详情页有直链 mp4 ----------
@@ -563,7 +683,9 @@ class Lianzu11Source extends Source {
     final seen = <String>{};
     // 第 45 条：首页链接本身（https://lianzu11.com/）不是视频，导航里的
     // “首页”点进来会变成一条标题叫“首页”的假视频，先排除。
-    final re = RegExp(r'''<a[^>]+href="(https:\/\/lianzu11\.com\/[^"]+)"[^>]*>([\s\S]*?)<\/a>''');
+    final re = RegExp(
+      r'''<a[^>]+href="(https:\/\/lianzu11\.com\/[^"]+)"[^>]*>([\s\S]*?)<\/a>''',
+    );
     for (final m in re.allMatches(html)) {
       if (out.length >= 100) break;
       final href = m.group(1)!;
@@ -579,26 +701,37 @@ class Lianzu11Source extends Source {
       }
       seen.add(href);
       // 第 37 条：时长只在可见文本里找，不扫原始 HTML 属性。
-      final durText = _durationFromElement(inner) ?? _durationFromText(_stripTags(inner));
-      out.add(VideoItem(
-        id: 'lianzu11-$href',
-        title: _cleanTitle(text.length > 120 ? text.substring(0, 120) : text),
-        durationSec: _parseDuration(durText),
-        poster: _pickPoster(inner, 'https://lianzu11.com'),
-        source: 'lianzu11',
-        pageUrl: href,
-      ));
+      final durText =
+          _durationFromElement(inner) ?? _durationFromText(_stripTags(inner));
+      out.add(
+        VideoItem(
+          id: 'lianzu11-$href',
+          title: _cleanTitle(text.length > 120 ? text.substring(0, 120) : text),
+          durationSec: _parseDuration(durText),
+          poster: _pickPoster(inner, 'https://lianzu11.com'),
+          source: 'lianzu11',
+          pageUrl: href,
+        ),
+      );
     }
     return out;
   }
 
   Future<SourceResult> _fetchSearchPage(String query, int page) async {
-    final uri = Uri.parse('https://lianzu11.com/${page > 1 ? 'page/$page/' : ''}?s=${Uri.encodeComponent(query)}');
-    final res = await http.get(uri, headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 25));
+    final uri = Uri.parse(
+      'https://lianzu11.com/${page > 1 ? 'page/$page/' : ''}?s=${Uri.encodeComponent(query)}',
+    );
+    final res = await http
+        .get(uri, headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 25));
     if (res.statusCode != 200) {
       throw HttpException('被拦了（HTTP ${res.statusCode}），去内置浏览器看');
     }
-    return SourceResult(sourceId: id, sourceName: name, items: parseSearchHtml(_decodeBody(res)));
+    return SourceResult(
+      sourceId: id,
+      sourceName: name,
+      items: parseSearchHtml(_decodeBody(res)),
+    );
   }
 
   @override
@@ -629,8 +762,14 @@ class Lianzu11Source extends Source {
   Future<SourceResult> home({int page = 1}) async {
     // WordPress 首页就是最新文章列表，同一套解析能用。
     try {
-      final res = await http.get(Uri.parse('https://lianzu11.com/'), headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 25));
-      return SourceResult(sourceId: id, sourceName: name, items: parseSearchHtml(_decodeBody(res)));
+      final res = await http
+          .get(Uri.parse('https://lianzu11.com/'), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: parseSearchHtml(_decodeBody(res)),
+      );
     } catch (e) {
       return SourceResult(sourceId: id, sourceName: name, error: e.toString());
     }
@@ -648,7 +787,8 @@ class HtmlSearchSource extends Source {
   final String Function(String q, int page) _url;
   final RegExp _linkRe;
 
-  HtmlSearchSource(this._id, this._name, this._url, String linkPattern) : _linkRe = RegExp(linkPattern);
+  HtmlSearchSource(this._id, this._name, this._url, String linkPattern)
+    : _linkRe = RegExp(linkPattern);
 
   @override
   String get id => _id;
@@ -678,7 +818,9 @@ class HtmlSearchSource extends Source {
   /// xhamster 认 `/videos/<id>`，其他认去掉参数后的路径。
   /// 供单元测试直接验。
   static String videoKey(String href) {
-    final viewkey = RegExp(r'[?&]viewkey=([A-Za-z0-9]+)').firstMatch(href)?.group(1);
+    final viewkey = RegExp(r'[?&]viewkey=([A-Za-z0-9]+)')
+        .firstMatch(href)
+        ?.group(1);
     if (viewkey != null) return 'viewkey:$viewkey';
     final xv = RegExp(r'/video\.([A-Za-z0-9]+)').firstMatch(href)?.group(1);
     if (xv != null) return 'xvideos:$xv';
@@ -687,11 +829,18 @@ class HtmlSearchSource extends Source {
     return href.split('?').first.split('#').first;
   }
 
-  static List<VideoItem> parseHtml(String html, String base, String sourceId, String linkPattern) {
+  static List<VideoItem> parseHtml(
+    String html,
+    String base,
+    String sourceId,
+    String linkPattern,
+  ) {
     final out = <VideoItem>[];
     final seen = <String>{};
     final linkRe = RegExp(linkPattern);
-    final re = RegExp('<a([^>]*href="(${linkRe.pattern})"[^>]*)>([\\s\\S]*?)<\\/a>');
+    final re = RegExp(
+      '<a([^>]*href="(${linkRe.pattern})"[^>]*)>([\\s\\S]*?)<\\/a>',
+    );
     for (final m in re.allMatches(html)) {
       if (out.length >= 100) break;
       final openTag = m.group(1) ?? '';
@@ -704,19 +853,27 @@ class HtmlSearchSource extends Source {
       if (seen.contains(key)) continue;
       seen.add(key);
       final inner = m.group(3) ?? '';
-      var title = _decodeEntities(_first(RegExp(r'''title="([^"]+)"'''), openTag) ?? '');
+      var title = _decodeEntities(
+        _first(RegExp(r'''title="([^"]+)"'''), openTag) ?? '',
+      );
       if (title.isEmpty) {
-        title = _decodeEntities(_first(RegExp(r'''<img[^>]+alt="([^"]+)"'''), inner) ?? '');
+        title = _decodeEntities(
+          _first(RegExp(r'''<img[^>]+alt="([^"]+)"'''), inner) ?? '',
+        );
       }
       if (title.isEmpty) {
-        title = _decodeEntities(_first(RegExp(r'''aria-label="([^"]+)"'''), openTag) ?? '');
+        title = _decodeEntities(
+          _first(RegExp(r'''aria-label="([^"]+)"'''), openTag) ?? '',
+        );
       }
       if (title.isEmpty) {
         var text = _stripTags(inner);
         // 去掉开头的时长（xhamster/pornhub 的锚点文字经常以“20:08”开头）
         // 和画质标记（xvideos 锚点里的 video-hd-mark "1080p" 不是标题）。
         text = text.replaceFirst(RegExp(r'^\d+:\d{2}(?::\d{2})?\s*'), '');
-        text = text.replaceAll(RegExp(r'\b(2160p|1440p|1080p|720p|4K)\b'), '').trim();
+        text = text
+            .replaceAll(RegExp(r'\b(2160p|1440p|1080p|720p|4K)\b'), '')
+            .trim();
         title = text.length > 120 ? text.substring(0, 120) : text;
       }
       if (title.isEmpty) {
@@ -724,22 +881,28 @@ class HtmlSearchSource extends Source {
         // 只有 slug 里含 _ 或 -（分词符）时才用；纯 ID（xhamster 的 ccc333）不算标题。
         final slug = href.split('/').last.split('?').first;
         if (slug.contains('_') || slug.contains('-')) {
-          title = Uri.decodeComponent(slug).replaceAll(RegExp(r'[_\-]+'), ' ').trim();
+          title = Uri.decodeComponent(slug)
+              .replaceAll(RegExp(r'[_\-]+'), ' ')
+              .trim();
         }
       }
       title = _cleanTitle(title);
       if (_isJunkTitle(title)) continue;
       // 第 37 条：时长只认时长元素里的值，其次锚点可见文本，最后锚点后面的兄弟节点；
       // 原始 HTML 属性里的数字（如 img 地址 rs:fit:320:180）不许当成时长。
-      var durText = _durationFromElement(inner) ?? _durationFromText(_stripTags(inner));
+      var durText =
+          _durationFromElement(inner) ?? _durationFromText(_stripTags(inner));
       if (durText.isEmpty) {
         final tail = html.substring(m.end, (m.end + 400).clamp(0, html.length));
-        durText = _durationFromElement(tail) ?? _durationFromText(_stripTags(tail));
+        durText =
+            _durationFromElement(tail) ?? _durationFromText(_stripTags(tail));
         if (durText.isEmpty) {
           // "30 sec" -> 纯秒数；"5 min" -> 带 min 后缀（_parseDuration 会 x60）。
           final tailText = _stripTags(tail);
           final secs = _first(RegExp(r'(\d+)\s*sec'), tailText);
-          final mins = secs == null ? _first(RegExp(r'(\d+)\s*min'), tailText) : null;
+          final mins = secs == null
+              ? _first(RegExp(r'(\d+)\s*min'), tailText)
+              : null;
           if (secs != null) {
             durText = secs;
           } else if (mins != null) {
@@ -754,37 +917,59 @@ class HtmlSearchSource extends Source {
       // 尾巴窗口按源收紧：取到的是这条自己的作者，不许串到下一条去。
       var author = '';
       if (sourceId == 'pornhub') {
-        final tail2 = html.substring(m.end, (m.end + 2000).clamp(0, html.length));
-        author = _cleanTitle(_first(
-              RegExp(r'''(?:data-label="thumb_username"|class="usernameLink")[^>]*>([^<]+)<'''),
-              tail2) ??
-            '');
+        final tail2 = html.substring(
+          m.end,
+          (m.end + 2000).clamp(0, html.length),
+        );
+        author = _cleanTitle(
+          _first(
+                RegExp(
+                  r'''(?:data-label="thumb_username"|class="usernameLink")[^>]*>([^<]+)<''',
+                ),
+                tail2,
+              ) ??
+              '',
+        );
       } else if (sourceId == 'xvideos') {
-        final tail2 = html.substring(m.end, (m.end + 900).clamp(0, html.length));
-        author = _cleanTitle(_first(RegExp(r'<span class="name">([^<]+)</span>'), tail2) ?? '');
+        final tail2 = html.substring(
+          m.end,
+          (m.end + 900).clamp(0, html.length),
+        );
+        author = _cleanTitle(
+          _first(RegExp(r'<span class="name">([^<]+)</span>'), tail2) ?? '',
+        );
       }
-      final res = _first(RegExp(r'\b(2160p|1440p|1080p|720p|4K)\b'), inner) ?? '';
-      out.add(VideoItem(
-        id: '$sourceId-$key',
-        title: title,
-        author: author,
-        durationSec: _parseDuration(durText),
-        resolution: res,
-        poster: _pickPoster(inner, base),
-        source: sourceId,
-        pageUrl: href.startsWith('http') ? href : base + href,
-      ));
+      final res =
+          _first(RegExp(r'\b(2160p|1440p|1080p|720p|4K)\b'), inner) ?? '';
+      out.add(
+        VideoItem(
+          id: '$sourceId-$key',
+          title: title,
+          author: author,
+          durationSec: _parseDuration(durText),
+          resolution: res,
+          poster: _pickPoster(inner, base),
+          source: sourceId,
+          pageUrl: href.startsWith('http') ? href : base + href,
+        ),
+      );
     }
     return out;
   }
 
   Future<SourceResult> _fetchPage(String query, int page) async {
     final url = _url(query, page);
-    final res = await http.get(Uri.parse(url), headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 25));
+    final res = await http
+        .get(Uri.parse(url), headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 25));
     if (res.statusCode != 200) {
       throw HttpException('被拦了（HTTP ${res.statusCode}），去内置浏览器看');
     }
-    return SourceResult(sourceId: id, sourceName: name, items: parse(_decodeBody(res), _baseOf(url)));
+    return SourceResult(
+      sourceId: id,
+      sourceName: name,
+      items: parse(_decodeBody(res), _baseOf(url)),
+    );
   }
 
   @override
@@ -817,7 +1002,8 @@ class HtmlSearchSource extends Source {
   }
 
   @override
-  Future<SourceResult> home({int page = 1}) async => SourceResult(sourceId: id, sourceName: name);
+  Future<SourceResult> home({int page = 1}) async =>
+      SourceResult(sourceId: id, sourceName: name);
 }
 
 /// ---------- 6. XHamster：搜索页嵌着 JSON（videoThumbProps），直接解析它 ----------
@@ -842,41 +1028,56 @@ class XhamsterSource extends Source {
 
   /// 供单元测试直接验：搜索页 HTML 里的 videoThumbProps JSON -> 条目。
   static List<VideoItem> parseJson(String html) {
-    final m = RegExp(r'"videoThumbProps":\[(.*?)\]\s*,\s*"', dotAll: true).firstMatch(html);
+    final m = RegExp(
+      r'"videoThumbProps":\[(.*?)\]\s*,\s*"',
+      dotAll: true,
+    ).firstMatch(html);
     if (m == null) return [];
     try {
       final list = jsonDecode('[${m.group(1)}]') as List;
-      return list.map((e) {
-        final v = e as Map<String, dynamic>;
-        final landing = v['landing'] as Map<String, dynamic>?;
-        return VideoItem(
-          id: 'xhamster-${v['id']}',
-          title: _cleanTitle((v['title'] ?? '').toString()),
-          author: (landing?['name'] ?? '').toString(),
-          durationSec: ((v['duration'] ?? 0) as num).toInt(),
-          resolution: (v['isUHD'] == true) ? '2160p' : '',
-          poster: (v['thumbURL'] ?? v['imageURL'] ?? '').toString(),
-          source: 'xhamster',
-          pageUrl: (v['pageURL'] ?? '').toString(),
-          views: ((v['views'] ?? 0) as num).toInt(),
-          publishedAtMs: ((v['created'] ?? 0) as num).toInt() * 1000,
-        );
-      }).where((v) => v.title.isNotEmpty && (v.pageUrl?.isNotEmpty ?? false)).toList();
+      return list
+          .map((e) {
+            final v = e as Map<String, dynamic>;
+            final landing = v['landing'] as Map<String, dynamic>?;
+            return VideoItem(
+              id: 'xhamster-${v['id']}',
+              title: _cleanTitle((v['title'] ?? '').toString()),
+              author: (landing?['name'] ?? '').toString(),
+              durationSec: ((v['duration'] ?? 0) as num).toInt(),
+              resolution: (v['isUHD'] == true) ? '2160p' : '',
+              poster: (v['thumbURL'] ?? v['imageURL'] ?? '').toString(),
+              source: 'xhamster',
+              pageUrl: (v['pageURL'] ?? '').toString(),
+              views: ((v['views'] ?? 0) as num).toInt(),
+              publishedAtMs: ((v['created'] ?? 0) as num).toInt() * 1000,
+            );
+          })
+          .where((v) => v.title.isNotEmpty && (v.pageUrl?.isNotEmpty ?? false))
+          .toList();
     } catch (_) {
       return [];
     }
   }
 
   Future<SourceResult> _fetchPage(String query, int page) async {
-    final uri = Uri.parse('https://xhamster.com/search/${Uri.encodeComponent(query)}?pagenumber=$page');
-    final res = await http.get(uri, headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 25));
+    final uri = Uri.parse(
+      'https://xhamster.com/search/${Uri.encodeComponent(query)}?pagenumber=$page',
+    );
+    final res = await http
+        .get(uri, headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 25));
     if (res.statusCode != 200) {
       throw HttpException('被拦了（HTTP ${res.statusCode}），去内置浏览器看');
     }
     var items = parseJson(_decodeBody(res));
     if (items.isEmpty) {
       // JSON 拿不到时退回通用锚点解析（只有前十来张是真的，标题可能是 *** 占位符）。
-      items = HtmlSearchSource.parseHtml(_decodeBody(res), 'https://xhamster.com', 'xhamster', r'https:\/\/xhamster\.com\/videos\/[^"]+');
+      items = HtmlSearchSource.parseHtml(
+        _decodeBody(res),
+        'https://xhamster.com',
+        'xhamster',
+        r'https:\/\/xhamster\.com\/videos\/[^"]+',
+      );
     }
     return SourceResult(sourceId: id, sourceName: name, items: items);
   }
@@ -906,7 +1107,8 @@ class XhamsterSource extends Source {
   }
 
   @override
-  Future<SourceResult> home({int page = 1}) async => SourceResult(sourceId: id, sourceName: name);
+  Future<SourceResult> home({int page = 1}) async =>
+      SourceResult(sourceId: id, sourceName: name);
 }
 
 /// 成人动漫源 Hanime1 / HanimeOne（hanime1.me / hanimeone.me，互为镜像）。
@@ -948,7 +1150,9 @@ class HanimeSource extends Source {
   String get id => _host == 'hanime1.me' ? 'hanime1' : 'hanimeone';
 
   @override
-  String get name => _host == 'hanime1.me' ? 'Hanime1 (hanime1.me)' : 'HanimeOne (hanimeone.me)';
+  String get name => _host == 'hanime1.me'
+      ? 'Hanime1 (hanime1.me)'
+      : 'HanimeOne (hanimeone.me)';
 
   @override
   bool get webViewOnly => true;
@@ -965,10 +1169,12 @@ class HanimeSource extends Source {
   String webSearchUrlPage(String query, int page) => webSearchUrl(query, page);
 
   @override
-  List<VideoItem> parseWebSearchHtml(String html) => parseSearchHtml(html, _host, id);
+  List<VideoItem> parseWebSearchHtml(String html) =>
+      parseSearchHtml(html, _host, id);
 
   @override
-  Future<SourceResult> search(String query) async => _fetch(webSearchUrl(query));
+  Future<SourceResult> search(String query) async =>
+      _fetch(webSearchUrl(query));
 
   @override
   Future<SourceResult> searchPage(String query, int page) async =>
@@ -980,15 +1186,24 @@ class HanimeSource extends Source {
   Future<SourceResult> _fetch(String url) async {
     try {
       final res = await http
-          .get(Uri.parse(url), headers: {'User-Agent': _ua, 'Referer': 'https://$_host/'})
+          .get(
+            Uri.parse(url),
+            headers: {'User-Agent': _ua, 'Referer': 'https://$_host/'},
+          )
           .timeout(const Duration(seconds: 20));
       if (res.statusCode != 200) {
         // Cloudflare 验证页：App 的纯 HTTP 请求过不了，内置浏览器里才能开。
         return SourceResult(
-            sourceId: id, sourceName: name, error: 'Cloudflare 验证拦住了（去内置浏览器里开）');
+          sourceId: id,
+          sourceName: name,
+          error: 'Cloudflare 验证拦住了（去内置浏览器里开）',
+        );
       }
       return SourceResult(
-          sourceId: id, sourceName: name, items: parseSearchHtml(_decodeBody(res), _host, id));
+        sourceId: id,
+        sourceName: name,
+        items: parseSearchHtml(_decodeBody(res), _host, id),
+      );
     } catch (e) {
       return SourceResult(sourceId: id, sourceName: name, error: e.toString());
     }
@@ -996,14 +1211,21 @@ class HanimeSource extends Source {
 
   /// 供单元测试直接验：搜索页 HTML -> 条目（按 Kazumi 规则结构写的假 HTML；
   /// 真页没见过，手机上若 HTTP 通了按此解析，否则走 WebView）。
-  static List<VideoItem> parseSearchHtml(String html, String host, String sourceId) {
+  static List<VideoItem> parseSearchHtml(
+    String html,
+    String host,
+    String sourceId,
+  ) {
     final base = 'https://$host';
     final items = <VideoItem>[];
     final seen = <String>{};
     // 第 45 条：视频链接不只 "watch" 一种写法（/videos/hentai/... 也要认，
     // 旧正则只认 watch，真页换种写法就 0 条）。
-    final anchorRe = RegExp(r'<a\b[^>]*href="([^"]*(?:watch|/videos?/)[^"]*)"[^>]*>(.*?)</a>',
-        dotAll: true, caseSensitive: false);
+    final anchorRe = RegExp(
+      r'<a\b[^>]*href="([^"]*(?:watch|/videos?/)[^"]*)"[^>]*>(.*?)</a>',
+      dotAll: true,
+      caseSensitive: false,
+    );
     for (final m in anchorRe.allMatches(html)) {
       final pageUrl = _absUrl(m.group(1)!, base);
       if (!seen.add(pageUrl)) continue;
@@ -1011,10 +1233,9 @@ class HanimeSource extends Source {
       // 标题：div.title / div.home-rows-videos-title 优先，其次锚点文字。
       var title = '';
       final titleDiv = RegExp(
-              r'<div[^>]*class="[^"]*(?:title|home-rows-videos-title)[^"]*"[^>]*>(.*?)</div>',
-              dotAll: true)
-          .firstMatch(inner)
-          ?.group(1);
+        r'<div[^>]*class="[^"]*(?:title|home-rows-videos-title)[^"]*"[^>]*>(.*?)</div>',
+        dotAll: true,
+      ).firstMatch(inner)?.group(1);
       if (titleDiv != null && titleDiv.trim().isNotEmpty) {
         title = _decodeEntities(_stripTags(titleDiv));
       } else {
@@ -1034,40 +1255,285 @@ class HanimeSource extends Source {
       final dur = (durEl != null && durEl.isNotEmpty)
           ? durEl
           : _durationFromText(_stripTags(inner));
-      items.add(VideoItem(
-        id: '$sourceId-$pageUrl',
-        title: title,
-        durationSec: dur.isEmpty ? 0 : _parseDuration(dur),
-        poster: poster,
-        source: sourceId,
-        pageUrl: pageUrl,
-      ));
+      items.add(
+        VideoItem(
+          id: '$sourceId-$pageUrl',
+          title: title,
+          durationSec: dur.isEmpty ? 0 : _parseDuration(dur),
+          poster: poster,
+          source: sourceId,
+          pageUrl: pageUrl,
+        ),
+      );
     }
     return items;
   }
 }
 
-/// 全部 10 个在线源（默认全部启用；用户可以在“我的”里关掉某个源）。
-/// 网站版（3D Video Library）的源列表是 10 个（见 server/src/sources.ts），
-/// App 之前只有 8 个，缺 Hanime1 / HanimeOne 两个——2026-11-09 补上。
-/// 注意：用户问“少了哪三个”是数错了——网站版 10 个减 App 8 个是 2 个，
-/// lianzu11 那个 chips App 里本来就有，不是缺的。
+/// Only portrait animation/3D videos from the temporary-token API.
+class RedGifsSource extends Source {
+  RedGifsSource({RedGifsApi? api}) : _api = api ?? RedGifsApi.shared;
+
+  final RedGifsApi _api;
+
+  @override
+  String get id => 'redgifs';
+  @override
+  String get name => 'RedGifs';
+  @override
+  bool get isDomestic => false;
+  @override
+  bool get requiresProxy => true;
+  @override
+  String get webHomeUrl => 'https://www.redgifs.com/gifs/animation';
+  @override
+  String webSearchUrl(String query) =>
+      'https://www.redgifs.com/gifs/${Uri.encodeComponent('animation ${query.trim()}'.trim())}';
+  @override
+  String webSearchUrlPage(String query, int page) => webSearchUrl(query);
+  @override
+  Future<SourceResult> search(String query) => searchPage(query, 1);
+  @override
+  Future<SourceResult> searchPage(String query, int page) =>
+      _fetch(query: query, page: page);
+  @override
+  Future<SourceResult> home({int page = 1}) => _fetch(page: page);
+  @override
+  Future<SourceResult> latest({int page = 1}) =>
+      _fetch(page: page, order: 'latest');
+
+  Future<SourceResult> _fetch({
+    String query = '', int page = 1, String order = 'trending',
+  }) async {
+    final watch = Stopwatch()..start();
+    try {
+      final items = await _api.listing(query: query, page: page, order: order);
+      return SourceResult(sourceId: id, sourceName: name, items: items,
+          elapsedMs: watch.elapsedMilliseconds);
+    } catch (_) {
+      return SourceResult(sourceId: id, sourceName: name,
+          error: 'RedGifs 暂不可用，请检查代理或在内置浏览器里打开',
+          elapsedMs: watch.elapsedMilliseconds);
+    }
+  }
+}
+
+/// kfan2 看番（国产、直连）：搜索/列表页是静态 HTML，Dart 直接抓解析。
+/// 实测（2026-11-28，curl 走代理）：
+/// - 首页 https://www.kfan2.com/ HTTP 200，视频卡片 `<a href="/v/<10位hex>">`，
+///   标题在 img alt 和卡片 <p> 里，封面在 img src（真实地址）。
+/// - 搜索 https://www.kfan2.com/search?q=<词> HTTP 200，搜“足”有结果。
+/// - 详情页是 Next.js（Turbopack），视频直链由 JS 动态加载，静态 HTML 里没有
+///   mp4/m3u8、也没有 __NEXT_DATA__，所以 streamUrl 留空、pageUrl 给全，
+///   播放走内置浏览器（WebView）兜底；搜索/列表是直连的，不标 webViewOnly。
+class Kfan2Source extends Source {
+  const Kfan2Source();
+
+  @override
+  String get id => 'kfan2';
+  @override
+  String get name => '看番';
+  @override
+  bool get isDomestic => true;
+  @override
+  bool get requiresProxy => false;
+
+  @override
+  String webSearchUrl(String query) =>
+      'https://www.kfan2.com/search?q=${Uri.encodeComponent(query)}';
+  @override
+  String get webHomeUrl => 'https://www.kfan2.com/';
+
+  /// 供单元测试直接验：搜索/首页 HTML -> 条目（标题取 img alt 或卡片文字）。
+  static List<VideoItem> parse(String html) =>
+      HtmlSearchSource.parseHtml(
+        html,
+        'https://www.kfan2.com',
+        'kfan2',
+        r'/v/[A-Za-z0-9]+',
+      );
+
+  @override
+  Future<SourceResult> search(String query) => searchPage(query, 1);
+  @override
+  Future<SourceResult> searchPage(String query, int page) async {
+    final watch = Stopwatch()..start();
+    final uri = page <= 1
+        ? Uri.parse(webSearchUrl(query))
+        : Uri.parse('${webSearchUrl(query)}&page=$page');
+    try {
+      final res = await http
+          .get(uri, headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
+      if (res.statusCode != 200) {
+        return SourceResult(sourceId: id, sourceName: name,
+            error: '看番暂不可用（HTTP ${res.statusCode}）',
+            elapsedMs: watch.elapsedMilliseconds);
+      }
+      final items = parse(_decodeBody(res));
+      return SourceResult(sourceId: id, sourceName: name, items: items,
+          elapsedMs: watch.elapsedMilliseconds);
+    } catch (_) {
+      return SourceResult(sourceId: id, sourceName: name,
+          error: '看番暂不可用，请检查网络或在内置浏览器里打开',
+          elapsedMs: watch.elapsedMilliseconds);
+    }
+  }
+
+  @override
+  Future<SourceResult> home({int page = 1}) async {
+    final watch = Stopwatch()..start();
+    final uri = page <= 1
+        ? Uri.parse(webHomeUrl)
+        : Uri.parse('$webHomeUrl?page=$page');
+    try {
+      final res = await http
+          .get(uri, headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
+      if (res.statusCode != 200) {
+        return SourceResult(sourceId: id, sourceName: name,
+            error: '看番暂不可用（HTTP ${res.statusCode}）',
+            elapsedMs: watch.elapsedMilliseconds);
+      }
+      final items = parse(_decodeBody(res));
+      return SourceResult(sourceId: id, sourceName: name, items: items,
+          elapsedMs: watch.elapsedMilliseconds);
+    } catch (_) {
+      return SourceResult(sourceId: id, sourceName: name,
+          error: '看番暂不可用，请检查网络或在内置浏览器里打开',
+          elapsedMs: watch.elapsedMilliseconds);
+    }
+  }
+}
+
+/// 91Hub（国产、直连）：搜索/列表页是静态 HTML，Dart 直接抓解析。
+/// 实测（2026-11-28，curl 走代理）：
+/// - 首页 https://91hubw.com/ HTTP 200，78 个视频链接，卡片 `<a href="/video/<id>/">`，
+///   标题在 img alt 里，封面在 img data-src（懒加载，_pickPoster 先取 data-src）。
+/// - 搜索 https://91hubw.com/search/<词>/ HTTP 200（/search/<词> 会 301 到带斜杠的），
+///   搜“足”得 24 条，标题“足视频|最好的91Hub原创成人视频|91Hub”。
+/// - 详情页视频直链由 JS 动态加载，静态 HTML 里没有 <video>/<source>，
+///   所以 streamUrl 留空、pageUrl 给全，播放走内置浏览器兜底。
+/// - 站内有弹窗广告，抓取只取视频数据，不碰广告逻辑。
+class Hub91Source extends Source {
+  const Hub91Source();
+
+  @override
+  String get id => '91hub';
+  @override
+  String get name => '91Hub';
+  @override
+  bool get isDomestic => true;
+  @override
+  bool get requiresProxy => false;
+
+  @override
+  String webSearchUrl(String query) =>
+      'https://91hubw.com/search/${Uri.encodeComponent(query)}/';
+  @override
+  String get webHomeUrl => 'https://91hubw.com/';
+
+  /// 供单元测试直接验：搜索/首页 HTML -> 条目。
+  static List<VideoItem> parse(String html) =>
+      HtmlSearchSource.parseHtml(
+        html,
+        'https://91hubw.com',
+        '91hub',
+        r'/video/\d+/',
+      );
+
+  @override
+  Future<SourceResult> search(String query) => searchPage(query, 1);
+  @override
+  Future<SourceResult> searchPage(String query, int page) async {
+    final watch = Stopwatch()..start();
+    final uri = page <= 1
+        ? Uri.parse(webSearchUrl(query))
+        : Uri.parse(
+            'https://91hubw.com/search/${Uri.encodeComponent(query)}/page/$page/');
+    try {
+      final res = await http
+          .get(uri, headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
+      if (res.statusCode != 200) {
+        return SourceResult(sourceId: id, sourceName: name,
+            error: '91Hub 暂不可用（HTTP ${res.statusCode}）',
+            elapsedMs: watch.elapsedMilliseconds);
+      }
+      final items = parse(_decodeBody(res));
+      return SourceResult(sourceId: id, sourceName: name, items: items,
+          elapsedMs: watch.elapsedMilliseconds);
+    } catch (_) {
+      return SourceResult(sourceId: id, sourceName: name,
+          error: '91Hub 暂不可用，请检查网络或在内置浏览器里打开',
+          elapsedMs: watch.elapsedMilliseconds);
+    }
+  }
+
+  @override
+  Future<SourceResult> home({int page = 1}) async {
+    final watch = Stopwatch()..start();
+    final uri = page <= 1
+        ? Uri.parse(webHomeUrl)
+        : Uri.parse('$webHomeUrl?page=$page');
+    try {
+      final res = await http
+          .get(uri, headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
+      if (res.statusCode != 200) {
+        return SourceResult(sourceId: id, sourceName: name,
+            error: '91Hub 暂不可用（HTTP ${res.statusCode}）',
+            elapsedMs: watch.elapsedMilliseconds);
+      }
+      final items = parse(_decodeBody(res));
+      return SourceResult(sourceId: id, sourceName: name, items: items,
+          elapsedMs: watch.elapsedMilliseconds);
+    } catch (_) {
+      return SourceResult(sourceId: id, sourceName: name,
+          error: '91Hub 暂不可用，请检查网络或在内置浏览器里打开',
+          elapsedMs: watch.elapsedMilliseconds);
+    }
+  }
+}
+
+/// Registered online sources; source switches apply to RedGifs as well.
 List<Source> allSources() => [
-      EpornerSource(),
-      Rule34VideosSource(),
-      NiacgSource(),
-      Lianzu11Source(),
-      // 成人动漫源（网站版有、App 之前缺的两个，2026-11-09 补上）：
-      // Hanime1 / HanimeOne 要过 Cloudflare 验证，纯 HTTP 搜不到，
-      // 走内置浏览器（WebView）+ 视频页嗅直链；见 HanimeSource 上的“未验”说明。
-      HanimeSource('hanime1.me'),
-      HanimeSource('hanimeone.me'),
-      // xvideos 链接收紧成 /video.xxx/…：/videos-i-like 这种导航链接不再混进来。
-      HtmlSearchSource('xvideos', 'XVideos',
-          (q, p) => 'https://www.xvideos.com/?k=${Uri.encodeComponent(q)}&p=$p', r'\/video\.[^"]+'),
-      XhamsterSource(),
-      HtmlSearchSource('pornhub', 'Pornhub',
-          (q, p) => 'https://www.pornhub.com/video/search?search=${Uri.encodeComponent(q)}&page=$p', r'\/view_video\.php\?viewkey=[^"]+'),
-      HtmlSearchSource('spankbang', 'SpankBang',
-          (q, p) => 'https://spankbang.com/s/${Uri.encodeComponent(q)}/$p/?o=all', r'\/video\/[^"]+'),
-    ];
+  EpornerSource(),
+  Rule34VideosSource(),
+  NiacgSource(),
+  Lianzu11Source(),
+  // 成人动漫源（网站版有、App 之前缺的两个，2026-11-09 补上）：
+  // Hanime1 / HanimeOne 要过 Cloudflare 验证，纯 HTTP 搜不到，
+  // 走内置浏览器（WebView）+ 视频页嗅直链；见 HanimeSource 上的“未验”说明。
+  HanimeSource('hanime1.me'),
+  HanimeSource('hanimeone.me'),
+  // xvideos 链接收紧成 /video.xxx/…：/videos-i-like 这种导航链接不再混进来。
+  HtmlSearchSource(
+    'xvideos',
+    'XVideos',
+    (q, p) => 'https://www.xvideos.com/?k=${Uri.encodeComponent(q)}&p=$p',
+    r'\/video\.[^"]+',
+  ),
+  XhamsterSource(),
+  HtmlSearchSource(
+    'pornhub',
+    'Pornhub',
+    (q, p) =>
+        'https://www.pornhub.com/video/search?search=${Uri.encodeComponent(q)}&page=$p',
+    r'\/view_video\.php\?viewkey=[^"]+',
+  ),
+  HtmlSearchSource(
+    'spankbang',
+    'SpankBang',
+    (q, p) => 'https://spankbang.com/s/${Uri.encodeComponent(q)}/$p/?o=all',
+    r'\/video\/[^"]+',
+  ),
+  RedGifsSource(),
+  // 国产新源（批次 B）：kfan2 看番 + 91Hub，搜索/列表直连解析，
+  // 详情页直链由 JS 加载，播放走内置浏览器兜底。
+  Kfan2Source(),
+  Hub91Source(),
+  // 批次 E：两个国外短视频源，只在短视频流里小比例出现。
+  SwagSource.shared,
+  ShortiesSource.shared,
+];

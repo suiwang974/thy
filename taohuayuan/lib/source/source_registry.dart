@@ -78,6 +78,16 @@ Map<AdapterKind, bool> _allEnabled() => {
 class SourceRegistry {
   static final List<SourceBinding> _bindings = [
     SourceBinding(
+      id: 'redgifs',
+      displayName: 'RedGifs',
+      hosts: ['redgifs.com'],
+      adapterPath: _defaultPath,
+      searchMode: SearchMode.http,
+      entryUrl: 'https://www.redgifs.com/gifs/animation',
+      flags: _allEnabled(),
+      rollbackKey: 'redgifs-v1',
+    ),
+    SourceBinding(
       id: 'xhamster',
       displayName: 'XHamster',
       hosts: ['xhamster.com', 'www.xhamster.com'],
@@ -178,6 +188,26 @@ class SourceRegistry {
       entryUrl: 'https://lianzu11.com/',
       flags: _allEnabled(),
       rollbackKey: 'lianzu11-v1',
+    ),
+    SourceBinding(
+      id: 'kfan2',
+      displayName: '看番',
+      hosts: ['kfan2.com', 'www.kfan2.com'],
+      adapterPath: _defaultPath,
+      searchMode: SearchMode.http,
+      entryUrl: 'https://www.kfan2.com/',
+      flags: _allEnabled(),
+      rollbackKey: 'kfan2-v1',
+    ),
+    SourceBinding(
+      id: '91hub',
+      displayName: '91Hub',
+      hosts: ['91hubw.com', 'www.91hubw.com'],
+      adapterPath: _defaultPath,
+      searchMode: SearchMode.http,
+      entryUrl: 'https://91hubw.com/',
+      flags: _allEnabled(),
+      rollbackKey: '91hub-v1',
     ),
   ];
 

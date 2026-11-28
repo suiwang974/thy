@@ -6,7 +6,7 @@ void main() {
     SourceRegistry.resetAll();
   });
 
-  test('10 个源都在', () {
+  test('原有 10 个源、RedGifs 和批次 B 的 kfan2/91Hub 都在', () {
     final ids = SourceRegistry.bindings.map((b) => b.id).toSet();
     expect(ids, {
       'xhamster',
@@ -19,6 +19,9 @@ void main() {
       'hanimeone',
       'niacg',
       'lianzu11',
+      'redgifs',
+      'kfan2',
+      '91hub',
     });
   });
 
@@ -31,8 +34,11 @@ void main() {
 
   test('niacg/lianzu11/hanime1/hanimeone 是 sniffOnly', () {
     for (final id in ['niacg', 'lianzu11', 'hanime1', 'hanimeone']) {
-      expect(SourceRegistry.bindingFor(id)?.searchMode, SearchMode.sniffOnly,
-          reason: id);
+      expect(
+        SourceRegistry.bindingFor(id)?.searchMode,
+        SearchMode.sniffOnly,
+        reason: id,
+      );
     }
     expect(SourceRegistry.bindingFor('eporner')?.searchMode, SearchMode.http);
     expect(SourceRegistry.bindingFor('xhamster')?.searchMode, SearchMode.both);
@@ -65,8 +71,7 @@ void main() {
     expect(b.activeAdapters.contains(AdapterKind.blobMse), isFalse);
     expect(b.activeAdapters.length, 5);
     SourceRegistry.enableAdapter('xhamster', AdapterKind.blobMse);
-    expect(
-        SourceRegistry.bindingFor('xhamster')!.activeAdapters.length, 6);
+    expect(SourceRegistry.bindingFor('xhamster')!.activeAdapters.length, 6);
   });
 
   test('未知 id 的 disable/disableAdapter 不抛错、不影响其他源', () {

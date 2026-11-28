@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/video_item.dart';
@@ -18,14 +19,24 @@ class Store {
   static const _feedCacheKey = 'taohuayuan_feed_cache';
   static const _feedCacheTimeKey = 'taohuayuan_feed_cache_time';
   static const _feedRotationKey = 'taohuayuan_feed_rotation';
+  static const _proxyEnabledKey = 'taohuayuan_proxy_enabled';
+  static const _domesticQuotaKey = 'taohuayuan_domestic_quota';
+  static const _foreignQuotaKey = 'taohuayuan_foreign_quota';
+  static const _rule34QuotaKey = 'taohuayuan_rule34_foreign_share';
 
   /// 首页缓存有效期：30 分钟。过期后后台刷新。
   static const feedCacheTtl = Duration(minutes: 30);
 
   final SharedPreferences _prefs;
-  Store(this._prefs);
+  Store(this._prefs)
+    : proxyEnabledListenable = ValueNotifier<bool>(
+        _prefs.getBool(_proxyEnabledKey) ?? false,
+      );
 
-  static Future<Store> load() async => Store(await SharedPreferences.getInstance());
+  final ValueNotifier<bool> proxyEnabledListenable;
+
+  static Future<Store> load() async =>
+      Store(await SharedPreferences.getInstance());
 
   List<String> _strList(String key) => _prefs.getStringList(key) ?? [];
 
@@ -41,11 +52,15 @@ class Store {
     } else {
       ids.add(item.id);
       await _prefs.setStringList(_likesKey, ids.toList());
-      await _prefs.setString('taohuayuan_liked_${item.id}', jsonEncode(item.toJson()));
+      await _prefs.setString(
+        'taohuayuan_liked_${item.id}',
+        jsonEncode(item.toJson()),
+      );
     }
   }
 
-  Future<void> _removeLikedItem(String id) async => _prefs.remove('taohuayuan_liked_$id');
+  Future<void> _removeLikedItem(String id) async =>
+      _prefs.remove('taohuayuan_liked_$id');
 
   List<VideoItem> likedItems() {
     final out = <VideoItem>[];
@@ -79,7 +94,10 @@ class Store {
     list.remove(item.id);
     list.insert(0, item.id);
     await _prefs.setStringList(_historyKey, list.take(100).toList());
-    await _prefs.setString('taohuayuan_hist_${item.id}', jsonEncode(item.toJson()));
+    await _prefs.setString(
+      'taohuayuan_hist_${item.id}',
+      jsonEncode(item.toJson()),
+    );
   }
 
   List<VideoItem> historyItems() {
@@ -104,10 +122,12 @@ class Store {
     await _prefs.setInt('taohuayuan_watchpos_${item.id}', watchedSec);
   }
 
-  double watchRatio(String itemId) => _prefs.getDouble('taohuayuan_watch_$itemId') ?? 0.0;
+  double watchRatio(String itemId) =>
+      _prefs.getDouble('taohuayuan_watch_$itemId') ?? 0.0;
 
   /// 上次看到第几秒（续播用）；没看过返回 0。
-  int watchPosition(String itemId) => _prefs.getInt('taohuayuan_watchpos_$itemId') ?? 0;
+  int watchPosition(String itemId) =>
+      _prefs.getInt('taohuayuan_watchpos_$itemId') ?? 0;
 
   // ---- 搜过的词（最近 20 个，进推荐画像）----
   Future<void> recordSearchTerm(String raw) async {
@@ -204,9 +224,9 @@ class Store {
   static const _manualDislikedTagsKey = 'taohuayuan_disliked_tags_manual';
 
   Set<String> get dislikedTags => {
-        ..._strList(_dislikedTagsKey),
-        ..._strList(_manualDislikedTagsKey),
-      };
+    ..._strList(_dislikedTagsKey),
+    ..._strList(_manualDislikedTagsKey),
+  };
 
   /// 已降权的条目 id（持久保存，图标亮不亮就看这个）。
   static const _dislikedItemsKey = 'taohuayuan_disliked_items';
@@ -285,8 +305,14 @@ class Store {
   // ---- 首页缓存：先读缓存立刻显示，后台再刷新 ----
   Future<void> saveFeedCache(List<VideoItem> items) async {
     final capped = items.take(100).toList();
-    await _prefs.setString(_feedCacheKey, jsonEncode(capped.map((v) => v.toJson()).toList()));
-    await _prefs.setInt(_feedCacheTimeKey, DateTime.now().millisecondsSinceEpoch);
+    await _prefs.setString(
+      _feedCacheKey,
+      jsonEncode(capped.map((v) => v.toJson()).toList()),
+    );
+    await _prefs.setInt(
+      _feedCacheTimeKey,
+      DateTime.now().millisecondsSinceEpoch,
+    );
   }
 
   /// 返回 (条目, 缓存时间戳毫秒)。没有缓存返回 ([], 0)。
@@ -307,14 +333,17 @@ class Store {
   bool get isFeedCacheFresh {
     final (_, time) = loadFeedCache();
     if (time == 0) return false;
-    return DateTime.now().millisecondsSinceEpoch - time < feedCacheTtl.inMilliseconds;
+    return DateTime.now().millisecondsSinceEpoch - time <
+        feedCacheTtl.inMilliseconds;
   }
 
   // ---- 搜索缓存：按原词存一份，搜过的词先显示缓存再刷新 ----
   Future<void> saveSearchCache(String query, List<VideoItem> items) async {
     final capped = items.take(100).toList();
     await _prefs.setString(
-        'taohuayuan_search_${query.trim()}', jsonEncode(capped.map((v) => v.toJson()).toList()));
+      'taohuayuan_search_${query.trim()}',
+      jsonEncode(capped.map((v) => v.toJson()).toList()),
+    );
   }
 
   List<VideoItem> loadSearchCache(String query) {
@@ -348,6 +377,35 @@ class Store {
 
   Future<void> setShortsMuted(bool muted) async {
     await _prefs.setBool(_shortsMutedKey, muted);
+  }
+
+  bool get proxyEnabled => _prefs.getBool(_proxyEnabledKey) ?? false;
+
+  Future<void> setProxyEnabled(bool enabled) async {
+    await _prefs.setBool(_proxyEnabledKey, enabled);
+    proxyEnabledListenable.value = enabled;
+  }
+
+  int get domesticQuotaPercent => _prefs.getInt(_domesticQuotaKey) ?? 70;
+  int get foreignQuotaPercent => _prefs.getInt(_foreignQuotaKey) ?? 30;
+  int get rule34ForeignSharePercent => _prefs.getInt(_rule34QuotaKey) ?? 40;
+
+  Future<void> setFeedQuotas({
+    required int domesticPercent,
+    required int foreignPercent,
+    required int rule34ForeignSharePercent,
+  }) async {
+    if (domesticPercent < 70 ||
+        foreignPercent < 0 ||
+        foreignPercent > 30 ||
+        domesticPercent + foreignPercent > 100 ||
+        rule34ForeignSharePercent < 0 ||
+        rule34ForeignSharePercent > 100) {
+      throw ArgumentError('Invalid feed quota');
+    }
+    await _prefs.setInt(_domesticQuotaKey, domesticPercent);
+    await _prefs.setInt(_foreignQuotaKey, foreignPercent);
+    await _prefs.setInt(_rule34QuotaKey, rule34ForeignSharePercent);
   }
 
   // ---- 推荐轮换计数（2026-11-09 用户反馈：推荐页同一批反复出现）----

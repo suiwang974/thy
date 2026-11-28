@@ -3,6 +3,10 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/video_item.dart';
+import '../data/redgifs_api.dart';
+import '../data/short_video_sources.dart';
+import 'short_video_hls.dart';
+import 'web_search.dart';
 
 /// 播之前把“视频页”解析成“能直接播的直链”。
 /// 规则（用户 2026-11-08 定：播放一律走直链、原生播）：
@@ -90,6 +94,17 @@ class DetailExtras {
 }
 
 class StreamResolver {
+  static final _swagSource = SwagSource.shared;
+  static final _shortiesSource = ShortiesSource.shared;
+  static final _hiddenRunners = <WebSearchRunner>[];
+  static void attachHiddenRunner(WebSearchRunner runner) {
+    _hiddenRunners.remove(runner);
+    _hiddenRunners.add(runner);
+  }
+
+  static void detachHiddenRunner(WebSearchRunner runner) =>
+      _hiddenRunners.remove(runner);
+
   static const _ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
@@ -102,7 +117,10 @@ class StreamResolver {
 
   /// 签名直链的源（地址约 2 小时过期、还绑 IP/有使用次数限制）：
   /// 解析现算，不进 _cache（eporner 的老规矩，pornhub/xhamster 同理）。
-  static const _signedSources = {'eporner', 'pornhub', 'xhamster'};
+  static const _signedSources = {'eporner', 'pornhub', 'xhamster', 'redgifs',
+    'swag',
+    'shorties',
+  };
 
   /// 预探时补全的条目（封面/时长）：key 是条目 id。
   static final Map<String, VideoItem> _enriched = {};
@@ -1053,6 +1071,7 @@ class StreamResolver {
   /// 直链地址 sanity 检查：长度、空白、尖括号——几 KB 长的垃圾地址、
   /// 带空格或 < > 的地址一律不算直链（r34 兜底正则抓垃圾地址的教训）。
   static bool isSaneStreamUrl(String url) {
+    if (ShortVideoHls.owns(url)) return true;
     if (url.isEmpty || url.length > 500) return false;
     if (url.contains(RegExp(r'\s'))) return false;
     if (url.contains('<') || url.contains('>')) return false;
@@ -1392,6 +1411,40 @@ class StreamResolver {
   }
 
   static Future<ResolvedStream?> _resolveUncached(VideoItem item) async {
+    if (item.source == 'redgifs') {
+      try {
+        final page = Uri.tryParse(item.pageUrl ?? '');
+        final id = page != null && page.pathSegments.length == 2 &&
+                page.pathSegments.first == 'watch'
+            ? page.pathSegments.last
+            : item.id.replaceFirst(RegExp(r'^redgifs-'), '');
+        final video = await RedGifsApi.shared.video(id);
+        return ResolvedStream(video.url, video.headers);
+      } catch (_) {
+        lastFailureReason = 'RedGifs 授权或视频请求失败，请检查代理或在手机端重试';
+        return null;
+      }
+    }
+    // 批次 E：SWAG / Shorties 的直链是短时效 m3u8，现取现播（不进缓存）。
+    if (item.source == 'swag' || item.source == 'shorties') {
+      final resolved = await _resolveShortVideo(item);
+      if (resolved != null) return resolved;
+      lastFailureReason ??= '${item.source} 直链拿不到，去官方页看';
+      return null;
+    }
+    if (const {
+          'niacg',
+          'lianzu11',
+          'hanime1',
+          'hanimeone',
+        }.contains(item.source) &&
+        !item.playable &&
+        _hiddenRunners.isNotEmpty) {
+      final media = await _hiddenRunners.last.resolveMedia(item);
+      if (media != null) return ResolvedStream(media.url, media.headers);
+      lastFailureReason = '隐藏浏览器未嗅探到可播媒体：可能仍需验证或源站未提供直链';
+      return null;
+    }
     // 1. 条目自带直链：直接播。
     if (item.playable) {
       final headers = <String, String>{};
@@ -1485,6 +1538,21 @@ class StreamResolver {
       lastFailureReason ??= _fetchFailureReason(item.source);
     }
     return null;
+  }
+
+  static Future<ResolvedStream?> _resolveShortVideo(VideoItem item) async {
+    try {
+      final record = item.source == 'swag'
+          ? await _swagSource.resolvePlayback(item.id)
+          : await _shortiesSource.resolvePlayback(item.id);
+      if (record.url.isEmpty) return null;
+      final headers = <String, String>{};
+      if (record.referer.isNotEmpty) headers['Referer'] = record.referer;
+      return ResolvedStream(record.url, headers);
+    } catch (e) {
+      lastFailureReason = '${item.source} 播放解析失败：$e';
+      return null;
+    }
   }
 
   /// 视频页 HTTP 请求被拦/失败的原因（按源写明，别让用户猜）。

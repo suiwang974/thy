@@ -1,5 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:taohuayuan/data/sources.dart';
 import 'package:taohuayuan/models/video_item.dart';
+import 'package:taohuayuan/services/search_service.dart';
+import 'package:taohuayuan/services/store.dart';
 import 'package:taohuayuan/ui/shorts_screen.dart';
 
 void main() {
@@ -13,13 +17,20 @@ void main() {
     expect(isShortForShorts(item(3600)), isFalse);
   });
 
-  VideoItem item(String id, {int publishedAtMs = 0, int views = 0}) => VideoItem(
-        id: id,
-        title: 't',
-        source: 'eporner',
-        publishedAtMs: publishedAtMs,
-        views: views,
-      );
+  VideoItem item(
+    String id, {
+    int publishedAtMs = 0,
+    int views = 0,
+    String source = 'eporner',
+    String author = '',
+  }) => VideoItem(
+    id: id,
+    title: 't',
+    source: source,
+    author: author,
+    publishedAtMs: publishedAtMs,
+    views: views,
+  );
 
   test('第 48 条：最新按发布时间倒序，没有发布时间的放后面', () {
     final items = [
@@ -46,28 +57,48 @@ void main() {
   test('第 49 条 vs 第 46 条：已在短视频栏再点才刷新，从别的栏切过来不刷新', () {
     // 已在短视频栏（index 1）再点短视频栏 → 刷新，换一批新的。
     expect(
-        shouldRefreshShortsOnTabTap(
-            tappedIndex: 1, currentIndex: 1, shortsIndex: 1),
-        isTrue);
+      shouldRefreshShortsOnTabTap(
+        tappedIndex: 1,
+        currentIndex: 1,
+        shortsIndex: 1,
+      ),
+      isTrue,
+    );
     // 从推荐（0）切到短视频（1）→ 只导航，不刷新——46 条的续播位置要看得到。
     expect(
-        shouldRefreshShortsOnTabTap(
-            tappedIndex: 1, currentIndex: 0, shortsIndex: 1),
-        isFalse);
+      shouldRefreshShortsOnTabTap(
+        tappedIndex: 1,
+        currentIndex: 0,
+        shortsIndex: 1,
+      ),
+      isFalse,
+    );
     // 从浏览器（2）切到短视频（1）→ 同样不刷新。
     expect(
-        shouldRefreshShortsOnTabTap(
-            tappedIndex: 1, currentIndex: 2, shortsIndex: 1),
-        isFalse);
+      shouldRefreshShortsOnTabTap(
+        tappedIndex: 1,
+        currentIndex: 2,
+        shortsIndex: 1,
+      ),
+      isFalse,
+    );
     // 点别的栏 → 当然不刷新短视频。
     expect(
-        shouldRefreshShortsOnTabTap(
-            tappedIndex: 0, currentIndex: 1, shortsIndex: 1),
-        isFalse);
+      shouldRefreshShortsOnTabTap(
+        tappedIndex: 0,
+        currentIndex: 1,
+        shortsIndex: 1,
+      ),
+      isFalse,
+    );
     expect(
-        shouldRefreshShortsOnTabTap(
-            tappedIndex: 2, currentIndex: 2, shortsIndex: 1),
-        isFalse);
+      shouldRefreshShortsOnTabTap(
+        tappedIndex: 2,
+        currentIndex: 2,
+        shortsIndex: 1,
+      ),
+      isFalse,
+    );
   });
 
   test('第 64 条：滑回来接着播——只有看过 3 秒以上、且没看到尾才恢复进度', () {
@@ -78,5 +109,115 @@ void main() {
     expect(resumeSeekSeconds(175, 180), isNull); // 只剩 5 秒，算看完了，从头播
     expect(resumeSeekSeconds(178, 180), isNull); // 只剩 2 秒，从头播
     expect(resumeSeekSeconds(90, 0), isNull); // 不知道总时长，不恢复
+  });
+
+  test('代理关闭时仅允许国内直连源，开启后允许全部源', () {
+    final sources = allSources();
+    final withoutProxy = SearchService.networkAllowedSources(
+      sources,
+      proxyEnabled: false,
+    );
+    expect(withoutProxy.map((s) => s.id), ['niacg', 'lianzu11', 'kfan2', '91hub']);
+    expect(withoutProxy.every((s) => s.isDomestic && !s.requiresProxy), isTrue);
+    expect(
+      SearchService.networkAllowedSources(sources, proxyEnabled: true),
+      sources,
+    );
+    expect(
+      allSources().singleWhere((s) => s.id == 'hanimeone').requiresProxy,
+      isTrue,
+    );
+    expect(
+      allSources()
+          .where((s) => s.requiresProxy &&
+                !const {'redgifs', 'swag', 'shorties'}.contains(s.id),
+          )
+          .every((s) => s.isDomestic),
+      isTrue,
+    );
+  });
+
+  test('默认配额按页组装：国产至少70%，国外不超过30%，rule34占国外40%', () {
+    final sources = allSources();
+    VideoItem make(String source, int n) => item('$source-$n', source: source);
+    final page = SearchService.composeQuotaPage(
+      bySource: {
+        'niacg': List.generate(50, (i) => make('niacg', i)),
+        'rule34videos': List.generate(50, (i) => make('rule34videos', i)),
+        'eporner': List.generate(50, (i) => make('eporner', i)),
+      },
+      sources: sources,
+      pageSize: 30,
+      domesticPercent: 70,
+      foreignPercent: 30,
+      rule34ForeignSharePercent: 40,
+    );
+    final domesticCount = page
+        .where((v) => sources.singleWhere((s) => s.id == v.source).isDomestic)
+        .length;
+    final foreignCount = page.length - domesticCount;
+    final rule34Count = page.where((v) => v.source == 'rule34videos').length;
+    expect(page, hasLength(30));
+    expect(domesticCount, greaterThanOrEqualTo(21));
+    expect(foreignCount, lessThanOrEqualTo(9));
+    expect(rule34Count, 4);
+
+    final scarceDomestic = SearchService.composeQuotaPage(
+      bySource: {
+        'niacg': List.generate(10, (i) => make('niacg', i)),
+        'rule34videos': List.generate(20, (i) => make('rule34videos', i)),
+        'eporner': List.generate(20, (i) => make('eporner', i)),
+      },
+      sources: sources,
+      pageSize: 30,
+      domesticPercent: 70,
+      foreignPercent: 30,
+      rule34ForeignSharePercent: 40,
+    );
+    final scarceDomesticCount = scarceDomestic
+        .where((v) => sources.singleWhere((s) => s.id == v.source).isDomestic)
+        .length;
+    expect(scarceDomestic, hasLength(14));
+    expect(
+      scarceDomesticCount / scarceDomestic.length,
+      greaterThanOrEqualTo(0.7),
+    );
+  });
+
+  test('口味排序后 rule34 稳定置顶，其余仍按口味排序', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await Store.load();
+    await store.addLikedTag('cosplay');
+    final ranked = rankShortsForTaste([
+      item('r1', source: 'rule34videos'),
+      item('other-random', source: 'eporner'),
+      VideoItem(id: 'other-taste', title: 'cosplay', source: 'eporner'),
+      item('r2', source: 'rule34videos'),
+    ], store);
+    expect(ranked.map((v) => v.id), [
+      'r1',
+      'r2',
+      'other-taste',
+      'other-random',
+    ]);
+  });
+
+  test('短视频口味画像会给关注作者加权', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await Store.load();
+    await store.toggleFollow('creator');
+    final ranked = rankShortsForTaste([
+      item('unfollowed'),
+      item('followed', author: 'creator'),
+    ], store);
+    expect(ranked.map((video) => video.id), ['followed', 'unfollowed']);
+  });
+
+  test('缩放在1x和2x切换，并限制在1x到3x', () {
+    expect(toggleShortsZoom(1.0), 2.0);
+    expect(toggleShortsZoom(2.0), 1.0);
+    expect(clampShortsZoom(0.5), 1.0);
+    expect(clampShortsZoom(2.4), 2.4);
+    expect(clampShortsZoom(4.0), 3.0);
   });
 }

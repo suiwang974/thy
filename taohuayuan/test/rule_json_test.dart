@@ -9,7 +9,7 @@ import 'package:taohuayuan/source/source_registry.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('10 份规则 JSON 都能读到、都解析成功', () async {
+  test('13 份规则 JSON 都能读到、都解析成功', () async {
     for (final b in SourceRegistry.bindings) {
       final raw = await rootBundle.loadString('assets/rules/${b.id}.json');
       final data = jsonDecode(raw) as Map<String, dynamic>;

@@ -132,4 +132,107 @@ void main() {
     await c!.controller.dispose();
     preloader.dispose();
   });
+
+  test('批次 C 任务 8：快速滑动，池子里永不超 4 个播放器实例', () async {
+    final calls = <String, int>{};
+    final preloader = ShortsPreloader(builder: fakeBuilder(calls));
+    final items = [
+      for (var i = 0; i < 10; i++) item('v$i'),
+    ];
+    // 快速连续滑 0→8，不等建造完成（模拟手指快速滑动）。
+    for (var current = 0; current <= 8; current++) {
+      preloader.precache(items, current);
+      expect(
+        preloader.pooledControllerCount,
+        lessThanOrEqualTo(ShortsPreloader.maxPooledControllers),
+        reason: '滑到第 $current 段时池子超了 4 个',
+      );
+    }
+    expect(ShortsPreloader.maxPooledControllers, 4);
+    // 建造全部落定后，池子还是不超 4。
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    expect(
+      preloader.pooledControllerCount,
+      lessThanOrEqualTo(ShortsPreloader.maxPooledControllers),
+    );
+    preloader.dispose();
+  });
+
+  test('批次 C 任务 8：保留最近 2 段，滑回来直接拿同一台，不重建', () async {
+    final calls = <String, int>{};
+    final preloader = ShortsPreloader(builder: fakeBuilder(calls));
+    final a = await preloader.take(item('a'));
+    final b = await preloader.take(item('b'));
+    // 页面滑远，把播放器还回来（不要直接 dispose）。
+    preloader.release(item('a'), a!);
+    preloader.release(item('b'), b!);
+    expect(preloader.recentCount, 2);
+    // 滑回来：拿到的就是刚才那台，不重建。
+    final backA = await preloader.take(item('a'));
+    expect(identical(backA!.controller, a.controller), isTrue);
+    expect(calls['a'], 1);
+    await backA.controller.dispose();
+    await b.controller.dispose();
+    preloader.dispose();
+  });
+
+  test('批次 C 任务 8：最近看过只留 2 段，第 3 段还回来时最老的那段被关掉', () async {
+    final calls = <String, int>{};
+    final preloader = ShortsPreloader(builder: fakeBuilder(calls));
+    final a = await preloader.take(item('a'));
+    final b = await preloader.take(item('b'));
+    final c = await preloader.take(item('c'));
+    preloader.release(item('a'), a!);
+    preloader.release(item('b'), b!);
+    preloader.release(item('c'), c!);
+    expect(preloader.recentCount, 2);
+    // a 是最老的，已被关掉：再拿要重新建。
+    final againA = await preloader.take(item('a'));
+    expect(calls['a'], 2);
+    expect(identical(againA!.controller, a.controller), isFalse);
+    // b、c 还在：拿回来的是同一台。
+    final backB = await preloader.take(item('b'));
+    expect(identical(backB!.controller, b.controller), isTrue);
+    await againA.controller.dispose();
+    await backB.controller.dispose();
+    await c.controller.dispose();
+    preloader.dispose();
+  });
+
+  test('批次 C 任务 8：take 永远能拿到（当前条目优先，池子满了也不饿死）', () async {
+    final calls = <String, int>{};
+    final preloader = ShortsPreloader(builder: fakeBuilder(calls));
+    final items = [for (var i = 0; i < 8; i++) item('v$i')];
+    // 先把池子塞满：快速滑几下。
+    for (var current = 0; current <= 5; current++) {
+      preloader.precache(items, current);
+    }
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+    expect(
+      preloader.pooledControllerCount,
+      lessThanOrEqualTo(ShortsPreloader.maxPooledControllers),
+    );
+    // 池子满了，当前条目 take 还是能现建一个。
+    final current = await preloader.take(item('v0'));
+    expect(current, isNotNull);
+    await current!.controller.dispose();
+    preloader.dispose();
+  });
+
+  test('批次 C 任务 8：drop 也清掉“最近看过”里的那段', () async {
+    final calls = <String, int>{};
+    final preloader = ShortsPreloader(builder: fakeBuilder(calls));
+    final a = await preloader.take(item('a'));
+    preloader.release(item('a'), a!);
+    expect(preloader.recentCount, 1);
+    preloader.drop('a'); // 重试直链：旧地址过期，别再拿它播
+    expect(preloader.recentCount, 0);
+    final again = await preloader.take(item('a'));
+    expect(calls['a'], 2);
+    await again!.controller.dispose();
+    preloader.dispose();
+  });
 }

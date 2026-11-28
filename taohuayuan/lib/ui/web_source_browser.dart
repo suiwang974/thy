@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -18,6 +19,9 @@ import '../services/store.dart';
 import '../services/stream_resolver.dart';
 import '../services/translator.dart';
 import '../services/page_translator.dart';
+import '../services/browser_page_translator.dart';
+import '../services/external_browser.dart';
+import 'web_selection_menu.dart';
 import '../sniffer/native_sniffer_bridge.dart';
 import '../source/source_registry.dart';
 import '../source/source_session_policy.dart';
@@ -71,6 +75,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   final _translationTracker = TranslationAttemptTracker();
   // 正在翻页中（防 onPageFinished 重复触发并发翻译）。
   bool _translating = false;
+  // 任务 11：中文长按菜单（替代系统 WebView 的英文菜单）。
+  late final WebSelectionMenu _selectionMenu;
   // 退出按钮按下的标记：PopScope 平时拦住所有返回（让系统返回键走 WebView 历史），
   // 只有退出按钮按下时才放行、直接退出。
   bool _forceExit = false;
@@ -139,6 +145,15 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     SearchHistory.load().then((h) {
       if (mounted) setState(() => _history = h);
     });
+    _selectionMenu = WebSelectionMenu(
+      _controller,
+      onExternal: (url) => _openExternal(url),
+      onTranslate: () async {
+        // 手动点翻译：清掉尝试记录再翻（按钮就是重试入口）。
+        _translationTracker.clear(_currentUrl);
+        await _maybeTranslate();
+      },
+    );
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(NavigationDelegate(
@@ -151,6 +166,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
         onPageFinished: (_) async {
           if (!mounted) return;
           setState(() => _loading = false);
+          await _selectionMenu.attach();
           await _injectAdblock();
           await _sniffVideo();
           // 视频可能是懒加载的：4 秒后再嗅一次。
@@ -868,11 +884,46 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     return h == -1 ? l : l.substring(0, h);
   }
 
-  /// 第 35 条：页内翻译（2026-11-17 改）：开关开着、当前页还没翻过，
-  /// 就在当前页里把可见文字翻成中文，不经过整页代理。
-  /// 之前走 translate.goog 代理：XHamster 直接回 "Can't translate this page"，
-  /// Bing 代理也失败，回原文后 onPageFinished 又自动重翻，死循环。
-  /// 现在同一地址翻成功或失败后都不再自动重翻，手动点翻译按钮才重试。
+  /// 批次 D 任务 11：用系统默认浏览器打开当前页（用户手机上是 1DM）。
+  /// 只加入口，不强制跳出：内嵌播放器照常在 App 里。失败写明原因。
+  Future<void> _openExternal(String url) async {
+    try {
+      await openInDefaultBrowser(url);
+    } on ExternalBrowserFailure catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('无法用默认浏览器打开：${e.message}')),
+      );
+    }
+  }
+
+  /// 长按 WebView：弹中文菜单（复制链接 / 默认浏览器打开 / 翻译本页）。
+  Future<void> _showSelectionMenu() async {
+    final action = await _selectionMenu.show(context);
+    if (action == null || !mounted) return;
+    final selection = _selectionMenu.lastSelection;
+    switch (action) {
+      case 'copy':
+      case 'copy-link':
+        final value = action == 'copy-link' ? selection?.link : selection?.text;
+        if (value != null && value.isNotEmpty) {
+          await Clipboard.setData(ClipboardData(text: value));
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('已复制')));
+          }
+        }
+      case 'external':
+        if (selection?.link case final link?) await _openExternal(link);
+      case 'translate':
+        await _toggleTranslate();
+    }
+  }
+
+  /// 第 35 条 + 批次 D 任务 10：页内翻译——开关开着、当前页还没翻过，
+  /// 就把可见文字翻成中文，不经过 translate.goog 整页代理。
+  /// 用共享 [BrowserPageTranslator]：googleapis gtx 优先 + 6 接口兜底链。
+  /// 同一地址翻成功或失败后都不再自动重翻，手动点翻译按钮才重试。
   Future<void> _maybeTranslate() async {
     if (!_translateOn) return;
     if (_translating) return;
@@ -886,71 +937,25 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
 
     _translating = true;
     try {
-      final raw =
-          await _controller.runJavaScriptReturningResult(PageTranslator.collectJs);
-      final nodes = _parseCollectedNodes(raw.toString());
-      if (nodes.isEmpty) {
+      final translator = BrowserPageTranslator(
+        runJs: (js) => _controller.runJavaScriptReturningResult(js),
+        applyJs: (js) => _controller.runJavaScript(js),
+      );
+      final written = await translator.translatePage();
+      if (written == 0) {
         _translationTracker.markDone(url);
         snack('本页没有找到可翻译的文字，已保留原文');
         return;
       }
-      final texts = <String>[];
-      final seen = <String>{};
-      for (final n in nodes) {
-        if (seen.add(n.$2)) texts.add(n.$2);
-      }
-      final translated = await PageTranslator.translateTexts(texts);
-      final byText = <String, String>{};
-      for (var i = 0; i < texts.length && i < translated.length; i++) {
-        final t = translated[i];
-        if (t.isNotEmpty) byText[texts[i]] = t;
-      }
-      final writes = <String, String>{};
-      for (final n in nodes) {
-        final t = byText[n.$2];
-        if (t != null && t.isNotEmpty) writes[n.$1] = t;
-      }
-      if (writes.isEmpty) {
-        _translationTracker.markDone(url);
-        snack('翻译结果为空，已保留原文');
-        return;
-      }
-      await _controller.runJavaScript(PageTranslator.applyJs(writes));
       _translationTracker.markDone(url);
-    } on PageTranslationException catch (e) {
+    } on BrowserTranslationFailure catch (e) {
       _translationTracker.markFailed(url);
       snack('翻译失败：${e.message}，已保留原文');
-    } catch (_) {
+    } catch (e) {
       _translationTracker.markFailed(url);
-      snack('翻译失败，已保留原文');
+      snack('翻译失败：$e，已保留原文');
     } finally {
       _translating = false;
-    }
-  }
-
-  /// 解析 collectJs 的返回：JSON 字符串 -> (id, text) 记录列表。
-  /// runJavaScriptReturningResult 的返回可能是 JSON 编码过的字符串，
-  /// 先解一次，解出来还是字符串就再解一次；任何一步失败返回空列表。
-  List<(String, String)> _parseCollectedNodes(String raw) {
-    try {
-      Object? data = jsonDecode(raw);
-      if (data is String) data = jsonDecode(data);
-      if (data is! List) return const [];
-      final out = <(String, String)>[];
-      for (final e in data) {
-        if (e is! Map) continue;
-        final id = e['id'];
-        final text = e['text'];
-        if (id is String &&
-            text is String &&
-            id.isNotEmpty &&
-            text.isNotEmpty) {
-          out.add((id, text));
-        }
-      }
-      return out;
-    } catch (_) {
-      return const [];
     }
   }
 
@@ -1063,12 +1068,23 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                 await _controller.loadRequest(Uri.parse(widget.url));
               },
             ),
-            // 第 35 条：翻译按钮（默认开，翻成中文；点一下切回原文）。
+            // 第 35 条 + 任务 10：翻译按钮（默认开，翻成中文；点一下切回原文）。
+            // 颜色 + tooltip + 角标三处都明确当前状态，关了就是关了、开了就是开了。
             IconButton(
-              icon: Icon(Icons.translate,
-                  color: _translateOn ? Colors.pinkAccent : Colors.white70),
+              icon: Badge(
+                isLabelVisible: _translateOn,
+                backgroundColor: Colors.pinkAccent,
+                child: Icon(Icons.translate,
+                    color: _translateOn ? Colors.pinkAccent : Colors.white70),
+              ),
               tooltip: _translateOn ? '翻译成中文（已开，点一下切回原文）' : '翻译成中文（已关，点一下打开）',
               onPressed: _toggleTranslate,
+            ),
+            // 任务 11：用系统默认浏览器（1DM）打开当前页；只加入口，不强制跳出。
+            IconButton(
+              icon: const Icon(Icons.launch, color: Colors.white),
+              tooltip: '用默认浏览器打开',
+              onPressed: () => _openExternal(_currentUrl),
             ),
             IconButton(
               icon: const Icon(Icons.refresh, color: Colors.white),
@@ -1310,7 +1326,13 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 child: Text(_mirrorNote, style: const TextStyle(color: Colors.amber, fontSize: 12)),
               ),
-            Expanded(child: WebViewWidget(controller: _controller)),
+            // 任务 11：长按 WebView 弹中文菜单（系统英文菜单改不了语言）。
+            Expanded(
+              child: GestureDetector(
+                onLongPress: _showSelectionMenu,
+                child: WebViewWidget(controller: _controller),
+              ),
+            ),
             // 第 34 条：嗅到视频就弹出瘦条（播/下载两个按钮）。
             // 只有 blob、没找到底层地址时只显示条目说明（清单里写明下不了）。
             // 集成：条数与清单走合并清单（原生候选在前）；下载用原生真实请求头。

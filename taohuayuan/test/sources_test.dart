@@ -74,9 +74,12 @@ void main() {
     expect(items[0].title, '恋足视频九');
   });
 
-  test('10 个在线源，没有本地目录源', () {
+  test('15 个在线源，没有本地目录源', () {
     final ids = allSources().map((s) => s.id).toList();
-    expect(ids, ['eporner', 'rule34videos', 'niacg', 'lianzu11', 'hanime1', 'hanimeone', 'xvideos', 'xhamster', 'pornhub', 'spankbang']);
+    expect(ids, ['eporner', 'rule34videos', 'niacg', 'lianzu11', 'hanime1', 'hanimeone', 'xvideos', 'xhamster', 'pornhub', 'spankbang', 'redgifs', 'kfan2', '91hub',
+      'swag',
+      'shorties',
+    ]);
     expect(ids, isNot(contains('catalog')));
   });
 
@@ -226,9 +229,9 @@ void main() {
     expect(h1.webSearchUrl('foot'),
         'https://hanime1.me/search?query=foot&page=1&genre=%E8%A3%8F%E7%95%AA');
     expect(hone.webHomeUrl, 'https://hanimeone.me/');
-    // 10 个源里有它俩。
+    // 15 个源里有它俩。
     final ids = allSources().map((s) => s.id).toList();
-    expect(ids.length, 10);
+    expect(ids.length, 15);
     expect(ids, containsAll(['hanime1', 'hanimeone']));
     // webViewOnly 的是 niacg、lianzu11、hanime1、hanimeone 四个
     // （niacg/lianzu11 2026-11-09 也标了 webViewOnly：WAF/Cloudflare 拦 Dart 请求）。
