@@ -135,5 +135,32 @@ const officialPlayerLayoutJs = r'''
     if (++attempts >= 45) clearInterval(poll);
   }, 1000);
   setTimeout(function () { observer.disconnect(); }, 45000);
+  // 批 P-6（2026-11-29 他真机验 v27：iwara 全屏后什么按键都没有）：
+  // 全屏时浏览器只渲染 video 元素本身，站内自绘控制条（DOM）不在全屏容器里；
+  // O-2 又故意不给自绘播放器里的 video 加原生 controls——全屏就没任何按键，
+  // 暂停/倍速全点不出来。fullscreenchange 时给全屏里的 video 强制加 controls，
+  // 退出全屏再还回去（只摘这次强制加的，带标记的才摘，不碰站内自带的）。
+  // 只动 controls 属性，不点播、不改静音（K-5/I-6 的规矩）。
+  function fullscreenVideo() {
+    var fs = document.fullscreenElement || document.webkitFullscreenElement;
+    if (!fs) return null;
+    if (fs.tagName === 'VIDEO') return fs;
+    return fs.querySelector('video');
+  }
+  function syncFullscreenControls() {
+    var video = fullscreenVideo();
+    Array.from(document.querySelectorAll('video[data-thy-fs-controls]')).forEach(function (v) {
+      if (v !== video) {
+        v.removeAttribute('controls');
+        v.removeAttribute('data-thy-fs-controls');
+      }
+    });
+    if (video && !video.hasAttribute('controls')) {
+      video.setAttribute('controls', '');
+      video.setAttribute('data-thy-fs-controls', '');
+    }
+  }
+  document.addEventListener('fullscreenchange', syncFullscreenControls);
+  document.addEventListener('webkitfullscreenchange', syncFullscreenControls);
 })();
 ''';

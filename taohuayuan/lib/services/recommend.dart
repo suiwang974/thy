@@ -85,6 +85,40 @@ class ScoredItem {
 }
 
 /// 给一批在线结果打分、排序、混入 20% 试新，返回带理由的推荐列表。
+/// 批 P-3：按源轮询交错（2026-11-29 他真机反馈：推荐一大段一个源、下一大段
+/// 又一个源）。各源按首次出现顺序排队，每轮每源取一条；源内保持原顺序。
+/// 单源/空输入原样返回。纯函数，可直接单测。
+List<T> interleaveBySource<T>(
+  List<T> items,
+  String Function(T) sourceOf,
+) {
+  final bySource = <String, List<T>>{};
+  final order = <String>[];
+  for (final item in items) {
+    final bucket = bySource.putIfAbsent(sourceOf(item), () {
+      order.add(sourceOf(item));
+      return <T>[];
+    });
+    bucket.add(item);
+  }
+  if (order.length <= 1) return List.of(items);
+  final out = <T>[];
+  var index = 0;
+  var added = true;
+  while (added) {
+    added = false;
+    for (final source in order) {
+      final bucket = bySource[source]!;
+      if (index < bucket.length) {
+        out.add(bucket[index]);
+        added = true;
+      }
+    }
+    index++;
+  }
+  return out;
+}
+
 List<ScoredItem> rankRecommendations(
   List<VideoItem> items,
   TasteProfile profile0, {
@@ -187,7 +221,13 @@ List<ScoredItem> rankRecommendations(
       tail.add(ScoredItem(s.item, s.score, s.reason));
     }
   }
-  final ranked = [...head, ...tail];
+  // 批 P-3：同一作者降权之后、试新插入之前，按源轮询交错一次——
+  // 否则同源条目分数相近、排完一大段挨着（2026-11-29 他真机反馈）。
+  // 源内相对顺序保持（口味分只在源内起作用），试新仍按原有 step 均匀插。
+  final ranked = interleaveBySource(
+    [...head, ...tail],
+    (s) => s.item.source,
+  );
 
   // 80% 按口味推 + 20% 试新标签：从“和口味完全不沾边”的条目里挑新鲜/多人看的，
   // 插到推荐流里，每条写明“试试新口味”。

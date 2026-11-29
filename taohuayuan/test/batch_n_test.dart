@@ -505,7 +505,10 @@ void main() {
         );
       }
       expect(homeSectionSources['3D区'], contains('kfan2'));
-      expect(homeSectionSources['3D区'], contains('91hub'));
+      // 批 P-2：91Hub 踢出 3D 区——它首页没有任何 3D 分区，全是真人分类，
+      // 之前按源名硬划进来，真人片就混进了 3D区（2026-11-29 用户真机截图）。
+      expect(homeSectionSources['3D区'], isNot(contains('91hub')));
+      expect(homeSectionSources['国产区'], contains('91hub'));
       expect(homeSectionSources['3D区'], contains('rule34videos'));
       expect(homeSectionSources['外国区'], contains('tikporn'));
     });

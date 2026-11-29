@@ -8,11 +8,12 @@ const homeSectionSources = <String, Set<String>>{
   // ixxx/thumbzilla/tubesafari 在 Hentai-Park 插件里有、App 没接，写进来
   // 也匹配不到任何视频（等批 G 接）；tikporn 已注册、niacg 存在，都保留。
   // 批 G-1：iwara 已接，进 3D 区。批 G-2：hentaihaven 已接，进 3D 区。
+  // 批 P-2：91Hub 踢出 3D 区——它首页没有任何 3D 分区，全是真人分类，
+  // 之前按源名硬划进来，真人片就混进了 3D区（2026-11-29 用户真机截图）。
   '3D区': {
     'rule34videos',
     'redgifs',
     'kfan2',
-    '91hub',
     'niacg',
     // 批 G-1：iwara 进 3D 区。
     'iwara',
@@ -50,11 +51,21 @@ List<VideoItem> homeSectionItems(
   final perSource = <String, int>{};
   for (final item in items) {
     if (disabled.contains(item.source)) continue;
-    final eligible =
+    var eligible =
         section == '推荐' ||
         (section == '短视频区'
             ? isVerticalShort(item)
             : (homeSectionSources[section]?.contains(item.source) ?? false));
+    // 批 P-2：3D区按内容分——标了“国产”的条目是真人片，不进 3D区；
+    // 国产区反过来，标了“动漫”的不进（看番动漫分区的条目归 3D区）。
+    // 标签只有看番首页解析会打（P-2），别处不设，不误伤；没打标签的
+    // （搜索结果、顶部轮播）保持老行为，两个区都能进。
+    if (eligible && section == '3D区' && item.keywords.contains('国产')) {
+      eligible = false;
+    }
+    if (eligible && section == '国产区' && item.keywords.contains('动漫')) {
+      eligible = false;
+    }
     if (!eligible || !seen.add(item)) continue;
     if (perSourceCap != null) {
       final count = (perSource[item.source] ?? 0) + 1;

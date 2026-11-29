@@ -117,14 +117,40 @@ void main() {
     expect(restored.domesticQuotaPercent, 80);
     expect(restored.foreignQuotaPercent, 20);
     expect(restored.rule34ForeignSharePercent, 55);
-    await expectLater(
-      store.setFeedQuotas(
-        domesticPercent: 69,
-        foreignPercent: 30,
-        rule34ForeignSharePercent: 40,
-      ),
-      throwsArgumentError,
+    // 批 P-4：69 不再抛（占比不再锁死 70）；0–100 全开，只拒真越界。
+    await store.setFeedQuotas(
+      domesticPercent: 69,
+      foreignPercent: 31,
+      rule34ForeignSharePercent: 40,
     );
+    expect((await Store.load()).domesticQuotaPercent, 69);
+    await store.setFeedQuotas(
+      domesticPercent: 0,
+      foreignPercent: 100,
+      rule34ForeignSharePercent: 40,
+    );
+    expect((await Store.load()).domesticQuotaPercent, 0);
+    await store.setFeedQuotas(
+      domesticPercent: 100,
+      foreignPercent: 0,
+      rule34ForeignSharePercent: 40,
+    );
+    expect((await Store.load()).domesticQuotaPercent, 100);
+    for (final bad in [
+      (domestic: -1, foreign: 30, rule34: 40),
+      (domestic: 101, foreign: 0, rule34: 40),
+      (domestic: 70, foreign: 31, rule34: 40),
+      (domestic: 70, foreign: 30, rule34: 101),
+    ]) {
+      await expectLater(
+        store.setFeedQuotas(
+          domesticPercent: bad.domestic,
+          foreignPercent: bad.foreign,
+          rule34ForeignSharePercent: bad.rule34,
+        ),
+        throwsArgumentError,
+      );
+    }
   });
 
   test('短视频轮换计数 + 各标签位置（第 46/48 条）：默认 0，存了重启还记得', () async {

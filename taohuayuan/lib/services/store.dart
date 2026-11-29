@@ -36,9 +36,19 @@ class Store {
       ),
       dataSaverListenable = ValueNotifier<bool>(
         _prefs.getBool(_dataSaverKey) ?? false,
-      );
+      ),
+      feedQuotasChanged = ValueNotifier<int>(0);
 
   final ValueNotifier<bool> proxyEnabledListenable;
+
+  /// 批 P-4：占比改了（滑块松手）就 +1，首页监听到重拉一遍。
+  /// 拖动中不通知，避免首页连刷。
+  final ValueNotifier<int> feedQuotasChanged;
+
+  /// 批 P-4：占比滑块松手时调一次，通知首页重拉。
+  void notifyFeedQuotasChanged() {
+    feedQuotasChanged.value++;
+  }
 
   /// 批 M-5 省流量开关（默认关，持久化；开时封面只下小图、短视频不预载）。
   final ValueNotifier<bool> dataSaverListenable;
@@ -457,9 +467,12 @@ class Store {
     required int foreignPercent,
     required int rule34ForeignSharePercent,
   }) async {
-    if (domesticPercent < 70 ||
+    // 批 P-4：占比不再锁死 70/30——国产 0–100、国外 0–100、两者之和 ≤100
+    //（2026-11-29 他亲口定「别把它锁死了」）。默认值仍是 70/30。
+    if (domesticPercent < 0 ||
+        domesticPercent > 100 ||
         foreignPercent < 0 ||
-        foreignPercent > 30 ||
+        foreignPercent > 100 ||
         domesticPercent + foreignPercent > 100 ||
         rule34ForeignSharePercent < 0 ||
         rule34ForeignSharePercent > 100) {

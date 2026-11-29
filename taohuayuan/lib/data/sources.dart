@@ -2112,12 +2112,44 @@ class Kfan2Source extends Source {
   /// 或 `/img/w720/`，他手机慢网（11–37 KB/s）下几十张并发，12 秒期限内
   /// 下不完就转圈/重试；同一张图 w360 只有 17KB（2026-11-29 实测 200）。
   /// 只改 poster，详情页/原图不受影响。
+  ///
+  /// 批 P-2：首页按分区打标签——卡片前面最近的 `<h2>` 是哪个分区，
+  /// 条目 keywords 就加哪个标签（『国产精选』→ '国产'，动漫/3D/MMD/
+  /// 同人/新番/里番分区 → '动漫'），3D区/国产区按标签分流，不再只按源名分。
+  /// 搜索页没有分区标题、顶部轮播在第一个标题之前，都不打标签，老行为不变。
   static List<VideoItem> parse(String html) => HtmlSearchSource.parseHtml(
     html,
     'https://www.kfan2.com',
     'kfan2',
     r'/v/[A-Za-z0-9]+',
-  ).map((item) => item.copyWith(poster: _smallPoster(item.poster))).toList();
+  ).map((item) {
+    final tag = _sectionTag(html, item.pageUrl);
+    return item.copyWith(
+      poster: _smallPoster(item.poster),
+      keywords: tag == null ? item.keywords : [...item.keywords, tag],
+    );
+  }).toList();
+
+  /// 批 P-2：卡片所属首页分区（纯函数，供单测）。在原文里找这条卡片的
+  /// `href="/v/<id>"`，再往前找最近的 `<h2>` 文本；找不到卡片或标题时返回 null。
+  static String? _sectionTag(String html, String? pageUrl) {
+    final id = pageUrl?.split('/').last;
+    if (id == null || id.isEmpty) return null;
+    final anchor = html.indexOf('href="/v/$id"');
+    if (anchor < 0) return null;
+    final heads = RegExp(
+      r'<h[12][^>]*>(.*?)</h[12]>',
+      dotAll: true,
+    ).allMatches(html.substring(0, anchor));
+    if (heads.isEmpty) return null;
+    final text = heads.last
+        .group(1)!
+        .replaceAll(RegExp(r'<[^>]*>'), '')
+        .trim();
+    if (text.contains('国产')) return '国产';
+    if (RegExp(r'动漫|3D|MMD|同人|新番|里番').hasMatch(text)) return '动漫';
+    return null;
+  }
 
   /// 批 O-1：kfan2 封面改小档（纯函数，供单测）。只认 mediacms 的
   /// `/img/w1080/`、`/img/w720/` 前缀，其余地址原样返回。

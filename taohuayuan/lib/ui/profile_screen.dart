@@ -478,20 +478,25 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   },
                 ),
                 _quotaSlider(
-                  title: '国产源最低占比',
+                  // 批 P-4（2026-11-29 他亲口定「别光有其形」）：只留一个比例——
+                  // 国产拉到多少、国外就是 100 减多少，两个数永远加满 100%。
+                  // 之前两个滑块各管各的，国产 30 + 国外 30 才 60，剩下的由国产
+                  // 自动补满，信息流还是 70% 国产，滑块等于白拉。
+                  title: '国产源占比',
                   value: widget.store.domesticQuotaPercent,
-                  min: 70,
+                  min: 0,
                   max: 100,
                   suffix: '%',
                   onChanged: (value) => _saveQuotas(domestic: value.round()),
+                  onChangeEnd: (_) => _commitQuotas(),
                 ),
-                _quotaSlider(
-                  title: '国外源最高占比',
-                  value: widget.store.foreignQuotaPercent,
-                  min: 0,
-                  max: 100 - widget.store.domesticQuotaPercent,
-                  suffix: '%',
-                  onChanged: (value) => _saveQuotas(foreign: value.round()),
+                Padding(
+                  padding: const EdgeInsets.only(left: 16, bottom: 8),
+                  child: Text(
+                    '国外占 ${100 - widget.store.domesticQuotaPercent}%'
+                    '，国产 + 国外 = 100%',
+                    style: const TextStyle(color: Colors.white54),
+                  ),
                 ),
                 _quotaSlider(
                   title: 'rule34 占国外配额',
@@ -500,6 +505,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   max: 100,
                   suffix: '%',
                   onChanged: (value) => _saveQuotas(rule34: value.round()),
+                  onChangeEnd: (_) => _commitQuotas(),
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -883,6 +889,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     required int max,
     required String suffix,
     required ValueChanged<double> onChanged,
+    ValueChanged<double>? onChangeEnd,
   }) => ListTile(
     contentPadding: EdgeInsets.zero,
     title: Text(
@@ -896,14 +903,28 @@ class _ProfileScreenState extends State<ProfileScreen> {
       divisions: (max - min).clamp(1, 100),
       activeColor: Colors.pinkAccent,
       onChanged: max == min ? null : onChanged,
+      // 批 P-4：松手才通知首页重拉，拖动中不刷。
+      onChangeEnd: max == min ? null : onChangeEnd,
     ),
   );
 
+  /// 批 P-4：滑块松手时通知首页按新占比重拉一遍。
+  void _commitQuotas() {
+    widget.store.notifyFeedQuotasChanged();
+  }
+
   Future<void> _saveQuotas({int? domestic, int? foreign, int? rule34}) async {
-    final nextDomestic = domestic ?? widget.store.domesticQuotaPercent;
-    final nextForeign = (foreign ?? widget.store.foreignQuotaPercent)
-        .clamp(0, 100 - nextDomestic)
-        .toInt();
+    // 批 P-4 修（2026-11-29 他亲口定「别光有其形」）：国产/国外永远加满 100%，
+    // 单边一动另一边跟着走——否则两数之和 <100 时剩下的由国产补满，
+    // 滑块数字和信息流实际占比对不上，等于摆设。
+    var nextDomestic = domestic ?? widget.store.domesticQuotaPercent;
+    var nextForeign = foreign ?? widget.store.foreignQuotaPercent;
+    if (domestic != null) {
+      nextForeign = 100 - nextDomestic;
+    } else if (foreign != null) {
+      nextDomestic = 100 - nextForeign;
+    }
+    nextForeign = nextForeign.clamp(0, 100 - nextDomestic).toInt();
     final nextRule34 = rule34 ?? widget.store.rule34ForeignSharePercent;
     await widget.store.setFeedQuotas(
       domesticPercent: nextDomestic,

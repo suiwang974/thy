@@ -115,6 +115,11 @@ class SearchService {
   static const slowSourceTimeout = Duration(seconds: 15);
   static const _slowSourceIds = {'niacg', 'lianzu11', 'hanime1', 'hanimeone'};
 
+  /// 批 P-1：首页一次拼多少条——推荐 12 + 3D/国产/外国各 12 = 60，
+  /// 再留去重/每源上限的余量。30 条时推荐+3D区先吃光，国产/外国区经常空
+  /// （2026-11-29 用户真机截图）。只改截断数，不改抓取（各源本来就并行全抓）。
+  static const homeFeedPageSize = 96;
+
   /// WebView 内搜索的源一次最多等 75 秒：Cloudflare 验证本身就要几秒，
   /// 三个源排队串行时后两个要等前面的；HTTP 源不受影响，先回来的先显示。
   /// WebSearchRunner 内部单次约 30 秒超时，75 秒是三源排队的上限。
@@ -224,8 +229,11 @@ class SearchService {
     final domesticCapacity = domestic.length < pageSize
         ? domestic.length
         : pageSize;
-    final foreignCapacityByDomestic =
-        (domesticCapacity * (100 - domesticPercent) / domesticPercent).floor();
+    // 批 P-4：国产 0% 时不再除以 domesticPercent（除零崩），外国直接取满目标。
+    final foreignCapacityByDomestic = domesticPercent <= 0
+        ? foreignTarget
+        : (domesticCapacity * (100 - domesticPercent) / domesticPercent)
+            .floor();
     final allowedForeign = foreignTarget < foreignCapacityByDomestic
         ? foreignTarget
         : foreignCapacityByDomestic;
@@ -292,9 +300,13 @@ class SearchService {
         .where(
       (v) => !(sources[v.source]?.isDomestic ?? false),
     ).toList();
-    final domesticFloor = domesticPercent.clamp(70, 100);
-    final foreignLimit = foreignPercent.clamp(0, 100 - domesticFloor);
-    final capacity = (domestic.length * foreignLimit / (100 - foreignLimit)).floor();
+    // 批 P-4：国产占比不再夹回 70（2026-11-29 他亲口定「别把它锁死了」）——
+    // 用户设 30 就是 30。国外 100% 时 capacity 不再除以 0，直接取整页。
+    final domesticPct = domesticPercent.clamp(0, 100);
+    final foreignLimit = foreignPercent.clamp(0, 100 - domesticPct);
+    final capacity = foreignLimit >= 100
+        ? pageSize
+        : (domestic.length * foreignLimit / (100 - foreignLimit)).floor();
     final target = ((pageSize * foreignLimit / 100).floor()).clamp(0, capacity);
     final small = <VideoItem>[];
     for (final (source, percent) in [

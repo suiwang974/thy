@@ -58,13 +58,15 @@ class _HomeScreenState extends State<HomeScreen> {
     _webRunner = WebSearchRunner(_webController);
     StreamResolver.attachHiddenRunner(_webRunner);
     widget.store.proxyEnabledListenable.addListener(_onProxyChanged);
+    // 批 P-4：「我的」页占比滑块松手就重拉一遍（新占比立刻生效）。
+    widget.store.feedQuotasChanged.addListener(_onQuotasChanged);
     ShortsFeed.items.addListener(_onShortsChanged);
     _shortItems = ShortsFeed.items.value;
     if (widget.autoLoad) {
       unawaited(
         ShortsFeed.load(widget.store, rotation: widget.store.shortsRotation),
       );
-      _load();
+      _load(coldStart: true);
     } else {
       _ranked = _rank(widget.store.loadFeedCache().$1);
       _shortItems = widget.store
@@ -93,12 +95,17 @@ class _HomeScreenState extends State<HomeScreen> {
     _load(forceRefresh: true);
   }
 
+  void _onQuotasChanged() {
+    _load(forceRefresh: true);
+  }
+
   @override
   void dispose() {
     ShortsFeed.items.removeListener(_onShortsChanged);
     StreamResolver.detachHiddenRunner(_webRunner);
     _webRunner.close();
     widget.store.proxyEnabledListenable.removeListener(_onProxyChanged);
+    widget.store.feedQuotasChanged.removeListener(_onQuotasChanged);
     super.dispose();
   }
 
@@ -123,7 +130,7 @@ class _HomeScreenState extends State<HomeScreen> {
     ];
   }
 
-  Future<void> _load({bool forceRefresh = false}) async {
+  Future<void> _load({bool forceRefresh = false, bool coldStart = false}) async {
     final generation = ++_loadGeneration;
     // 先读缓存：有就立刻显示，不用等网络。缓存里可能有已关掉的源的旧条目，
     // 显示前先按开关过滤掉，关掉的源一条都不许出现。
@@ -150,10 +157,14 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _refreshing = true);
     // 下拉刷新要真换一批：轮换计数 +1 再取（换词、换页取新结果），
     // 不是重取同一批最热；计数存本地，下次打开接着轮。
-    final rotation = forceRefresh
+    // 批 P-5：冷启动同样 +1——否则退出重进永远是同一批缓存
+    //（2026-11-29 他真机反馈「退出两次还是这个页面」）。
+    // 缓存仍先显示，首屏速度不变；新批在后台取、存缓存，下次打开即见。
+    final advanceRotation = forceRefresh || coldStart;
+    final rotation = advanceRotation
         ? widget.store.feedRotation + 1
         : widget.store.feedRotation;
-    if (forceRefresh) {
+    if (advanceRotation) {
       await widget.store.setFeedRotation(rotation);
     }
     final svc = SearchService(
@@ -163,6 +174,9 @@ class _HomeScreenState extends State<HomeScreen> {
     var gotAny = false;
     final feed = await svc.homeFeed(
       rotation: rotation,
+      // 批 P-1：一次拼 96 条（SearchService.homeFeedPageSize），不然推荐+3D区
+      // 先吃光 30 条，国产/外国区经常空。
+      pageSize: SearchService.homeFeedPageSize,
       // 批 M-3：首页刷新不再全量嗅探 webViewOnly 源（niacg/lianzu11/hanime），
       // 用户点进分区列表页（查看更多）时 HomeCategoryScreen 再嗅。
       includeWebViewSources: false,
