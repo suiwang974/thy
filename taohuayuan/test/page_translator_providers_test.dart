@@ -5,6 +5,7 @@ import 'package:http/testing.dart';
 import 'package:taohuayuan/services/page_translator.dart';
 
 void main() {
+  setUp(PageTranslator.resetProviderHealthForTesting);
   group('parseBilibiliResponse', () {
     test('成功返回 choices 里 message 的 content', () {
       expect(
@@ -85,9 +86,8 @@ void main() {
 
     test('out 为空抛异常', () {
       expect(
-        () => PageTranslator.parseIcibaResponse(
-          '{"code":1,"data":[{"out":""}]}',
-        ),
+        () =>
+            PageTranslator.parseIcibaResponse('{"code":1,"data":[{"out":""}]}'),
         throwsA(isA<PageTranslationException>()),
       );
     });
@@ -95,10 +95,7 @@ void main() {
 
   group('parseCaiyunResponse', () {
     test('成功返回 target 第一项', () {
-      expect(
-        PageTranslator.parseCaiyunResponse('{"target":["你好"]}'),
-        '你好',
-      );
+      expect(PageTranslator.parseCaiyunResponse('{"target":["你好"]}'), '你好');
     });
 
     test('target 缺失抛异常', () {
@@ -140,7 +137,7 @@ void main() {
   });
 
   group('translateOne 兜底链', () {
-    test('前面 5 个失败后走 gtx 成功', () async {
+    test('首选 googleapis gtx 成功', () async {
       var calls = 0;
       final mock = MockClient((http.Request request) async {
         calls++;
@@ -148,9 +145,7 @@ void main() {
           return http.Response(
             '[[["你好","Hello",null,null,10]],null,"en",null,null,null,null,[]]',
             200,
-            headers: const {
-              'content-type': 'application/json; charset=utf-8',
-            },
+            headers: const {'content-type': 'application/json; charset=utf-8'},
           );
         }
         return http.Response('error', 500);
@@ -159,18 +154,16 @@ void main() {
       final result = await PageTranslator.translateOne('Hello', client: mock);
 
       expect(result, '你好');
-      expect(calls, 6);
+      expect(calls, 1);
     });
 
-    test('首选 Bilibili 成功', () async {
+    test('gtx 不通后 Yandex 成功', () async {
       final mock = MockClient((http.Request request) async {
-        if (request.url.host == 'index-translate.bilibili.com') {
+        if (request.url.host == 'translate.yandex.net') {
           return http.Response(
-            '{"choices":[{"message":{"role":"assistant","content":"你好"}}]}',
+            '{"code":200,"text":["你好"]}',
             200,
-            headers: const {
-              'content-type': 'application/json; charset=utf-8',
-            },
+            headers: const {'content-type': 'application/json; charset=utf-8'},
           );
         }
         return http.Response('error', 500);
@@ -187,9 +180,7 @@ void main() {
           return http.Response(
             '{"code":1,"data":[{"out":"你好"}]}',
             200,
-            headers: const {
-              'content-type': 'application/json; charset=utf-8',
-            },
+            headers: const {'content-type': 'application/json; charset=utf-8'},
           );
         }
         return http.Response('error', 500);
@@ -200,15 +191,13 @@ void main() {
       expect(result, '你好');
     });
 
-    test('前面都失败后走彩云成功', () async {
+    test('前面都失败后 MyMemory 成功', () async {
       final mock = MockClient((http.Request request) async {
-        if (request.url.host == 'api.interpreter.caiyunai.com') {
+        if (request.url.host == 'api.mymemory.translated.net') {
           return http.Response(
-            '{"target":["你好"]}',
+            '{"responseStatus":200,"responseData":{"translatedText":"你好"}}',
             200,
-            headers: const {
-              'content-type': 'application/json; charset=utf-8',
-            },
+            headers: const {'content-type': 'application/json; charset=utf-8'},
           );
         }
         return http.Response('error', 500);
@@ -225,9 +214,7 @@ void main() {
           return http.Response(
             '{"code":200,"text":["你好"]}',
             200,
-            headers: const {
-              'content-type': 'application/json; charset=utf-8',
-            },
+            headers: const {'content-type': 'application/json; charset=utf-8'},
           );
         }
         return http.Response('error', 500);
@@ -238,7 +225,7 @@ void main() {
       expect(result, '你好');
     });
 
-    test('6 个接口全失败抛异常', () async {
+    test('5 个接口全失败抛异常', () async {
       final mock = MockClient((http.Request request) async {
         return http.Response('error', 500);
       });

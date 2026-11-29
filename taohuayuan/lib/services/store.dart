@@ -23,6 +23,7 @@ class Store {
   static const _domesticQuotaKey = 'taohuayuan_domestic_quota';
   static const _foreignQuotaKey = 'taohuayuan_foreign_quota';
   static const _rule34QuotaKey = 'taohuayuan_rule34_foreign_share';
+  static const _sourceFailuresKey = 'taohuayuan_source_failures';
 
   /// 首页缓存有效期：30 分钟。过期后后台刷新。
   static const feedCacheTtl = Duration(minutes: 30);
@@ -39,6 +40,45 @@ class Store {
       Store(await SharedPreferences.getInstance());
 
   List<String> _strList(String key) => _prefs.getStringList(key) ?? [];
+
+  Map<String, Map<String, dynamic>> get sourceFailures {
+    try {
+      final raw =
+          jsonDecode(_prefs.getString(_sourceFailuresKey) ?? '{}') as Map;
+      return {
+        for (final entry in raw.entries)
+          if (entry.value is Map)
+            entry.key.toString(): Map<String, dynamic>.from(entry.value as Map),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  String? sourceFailure(String sourceId) {
+    final failure = sourceFailures[sourceId];
+    final reason = failure?['reason']?.toString();
+    if (reason == null || reason.isEmpty) return null;
+    final time = DateTime.tryParse(failure?['time']?.toString() ?? '');
+    return time == null
+        ? reason
+        : '$reason · ${time.toLocal().toString().substring(0, 16)}';
+  }
+
+  Future<void> recordSourceFailure(String sourceId, String reason) async {
+    if (reason.contains('会话已暂停')) return;
+    final failures = sourceFailures;
+    failures[sourceId] = {
+      'reason': reason,
+      'time': DateTime.now().toIso8601String(),
+    };
+    await _prefs.setString(_sourceFailuresKey, jsonEncode(failures));
+  }
+
+  Future<void> clearSourceFailure(String sourceId) async {
+    final failures = sourceFailures..remove(sourceId);
+    await _prefs.setString(_sourceFailuresKey, jsonEncode(failures));
+  }
 
   // ---- 喜欢 ----
   Set<String> get likedIds => _strList(_likesKey).toSet();
@@ -73,6 +113,14 @@ class Store {
       }
     }
     return out;
+  }
+
+  Set<String> get galleryFavoriteIds => _strList('gallery_favorites').toSet();
+  Future<void> toggleGalleryFavorite(String source, String id) async {
+    final values = galleryFavoriteIds;
+    final key = '$source:$id';
+    if (!values.add(key)) values.remove(key);
+    await _prefs.setStringList('gallery_favorites', values.toList());
   }
 
   // ---- 关注作者 ----

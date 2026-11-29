@@ -16,18 +16,26 @@ void main() {
     expect(formatShortsViews(123456789), '1.2亿');
   });
 
-  VideoItem item(String id, {int durationSec = 60}) =>
-      VideoItem(id: id, title: 't', source: 'eporner', durationSec: durationSec);
+  VideoItem item(String id, {int durationSec = 60}) => VideoItem(
+    id: id,
+    title: 't',
+    source: 'redgifs',
+    durationSec: durationSec,
+  );
 
-  test('第 55 条：搜索流只留能竖滑的（30 分钟内/时长未知），按网格顺序、去重', () {
+  test('第 55 条：搜索流只留能竖滑的（3 分钟内/时长未知），按网格顺序、去重', () {
     final items = [
       item('a', durationSec: 60),
       item('b', durationSec: 3600), // 长片，不进
       item('c', durationSec: 0), // 时长未知，留
       item('a', durationSec: 60), // 重复，去掉
-      item('d', durationSec: 1800), // 正好半小时，留
+      item('d', durationSec: 180), // 正好三分钟，留
     ];
-    expect(shortsSearchStream(items).map((v) => v.id).toList(), ['a', 'c', 'd']);
+    expect(shortsSearchStream(items).map((v) => v.id).toList(), [
+      'a',
+      'c',
+      'd',
+    ]);
   });
 
   test('第 55 条：点中的那条在搜索流里的位置；点长片返回 -1', () {
@@ -46,9 +54,12 @@ void main() {
   });
 
   test('第 55 条：搜索流里一条长片都没有', () {
-    final items = List.generate(20, (i) => item('v$i', durationSec: i.isEven ? 60 : 3600));
+    final items = List.generate(
+      20,
+      (i) => item('v$i', durationSec: i.isEven ? 60 : 3600),
+    );
     final stream = shortsSearchStream(items);
     expect(stream.length, 10);
-    expect(stream.every((v) => v.durationSec <= 1800), isTrue);
+    expect(stream.every((v) => v.durationSec <= 180), isTrue);
   });
 }

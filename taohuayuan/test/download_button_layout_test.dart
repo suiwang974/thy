@@ -36,19 +36,22 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final buttonBox =
-        tester.getRect(find.byType(DownloadButton));
-    final posterBox = tester.getRect(find.byType(PosterThumb));
+    final buttonBox = tester.getRect(find.byType(DownloadButton));
+    final posterBox = tester.getRect(
+      find.byKey(const ValueKey('video-card-image')),
+    );
     final iconBox = tester.getRect(find.byIcon(Icons.download));
     // ignore: avoid_print
     print('BUTTON rect=$buttonBox poster=$posterBox icon=$iconBox');
     // ignore: avoid_print
-    print('BUTTON w=${buttonBox.width} h=${buttonBox.height} '
-        'posterW=${posterBox.width} posterH=${posterBox.height} '
-        'ratioW=${buttonBox.width / posterBox.width} '
-        'right=${posterBox.right - buttonBox.right} '
-        'bottom=${posterBox.bottom - buttonBox.bottom} '
-        'centerY=${(buttonBox.center.dy - posterBox.top) / posterBox.height}');
+    print(
+      'BUTTON w=${buttonBox.width} h=${buttonBox.height} '
+      'posterW=${posterBox.width} posterH=${posterBox.height} '
+      'ratioW=${buttonBox.width / posterBox.width} '
+      'right=${posterBox.right - buttonBox.right} '
+      'bottom=${posterBox.bottom - buttonBox.bottom} '
+      'centerY=${(buttonBox.center.dy - posterBox.top) / posterBox.height}',
+    );
     // 断言：按钮必须是右下角小图标（宽 <= 28px，贴在右下角，不挡画面）。
     expect(buttonBox.width, lessThanOrEqualTo(28));
     expect(buttonBox.height, lessThanOrEqualTo(28));

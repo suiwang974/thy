@@ -77,8 +77,7 @@ void main() {
         '_embedded': {
           'wp:featuredmedia': [
             {
-              'source_url':
-                  'https://xiuren.biz/wp-content/uploads/2026/11/merged-featured-1390417-1795872836.webp',
+              'source_url': 'https://xiuren.biz/wp-content/uploads/2026/11/merged-featured-1390417-1795872836.webp',
             },
           ],
         },
@@ -106,8 +105,8 @@ void main() {
     test('正文里的 <img> 全取出来，去重', () {
       final urls = XiurenGallerySource.parseContentImages(
         '<p><img src="https://xiuren.biz/wp-content/uploads/2026/11/a.jpg" />'
-        '<img src="https://xiuren.biz/wp-content/uploads/2026/11/b.jpg" />'
-        '<img src="https://xiuren.biz/wp-content/uploads/2026/11/a.jpg" /></p>',
+            '<img src="https://xiuren.biz/wp-content/uploads/2026/11/b.jpg" />'
+            '<img src="https://xiuren.biz/wp-content/uploads/2026/11/a.jpg" /></p>',
         'https://xiuren.biz',
       );
       expect(urls, [
@@ -198,12 +197,17 @@ void main() {
 mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jpg?verify=1795867200-Aovh8irPW1yyePdF5yHFD1_2IcjB150mWw_0ECCvogY","http://img1.qy0.ru/data/0104/66/1398333213156.jpg?verify=1795867200-KfgJoRVh3FZEcpXAUd5RKu6mXS-f_xQplFCE4vd29dc"],"page_size":[]});''';
       final urls = WnacgGallerySource.parseChapterImageUrls(html);
       expect(urls.length, 2);
-      expect(urls[0],
-          'http://img1.qy0.ru/data/0104/66/13983332055337.jpg?verify=1795867200-Aovh8irPW1yyePdF5yHFD1_2IcjB150mWw_0ECCvogY');
+      expect(
+        urls[0],
+        'http://img1.qy0.ru/data/0104/66/13983332055337.jpg?verify=1795867200-Aovh8irPW1yyePdF5yHFD1_2IcjB150mWw_0ECCvogY',
+      );
     });
 
     test('没有 initData 就返回空列表', () {
-      expect(WnacgGallerySource.parseChapterImageUrls('<html></html>'), isEmpty);
+      expect(
+        WnacgGallerySource.parseChapterImageUrls('<html></html>'),
+        isEmpty,
+      );
     });
   });
 
@@ -230,7 +234,11 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
         'title_jpn': '[テスト] 画廊标题',
         'filecount': 66,
         'thumb': 'https://ehgt.org/t/xx/yy.jpg',
-        'tags': ['artist:test-artist', 'language:chinese', 'female:big breasts'],
+        'tags': [
+          'artist:test-artist',
+          'language:chinese',
+          'female:big breasts',
+        ],
       });
       expect(item.id, '4363518/bab58a18f5');
       expect(item.title, '[Test] Gallery Title');
@@ -246,8 +254,7 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
 <a href="/s/0123456789/4363518-1"><img src="t1.jpg" /></a>
 <a href="/s/abcdef0123/4363518-2"><img src="t2.jpg" /></a>
 </div>''';
-      final links =
-          EHentaiGallerySource.parseImagePageLinks(html, '4363518');
+      final links = EHentaiGallerySource.parseImagePageLinks(html, '4363518');
       expect(links, [
         'https://e-hentai.org/s/0123456789/4363518-1',
         'https://e-hentai.org/s/abcdef0123/4363518-2',
@@ -312,15 +319,17 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
         isFalse,
       );
       expect(
-        DanbooruGallerySource.isReadablePost(
-            {...good, 'file_url': 'https://other.example/a.jpg'}),
+        DanbooruGallerySource.isReadablePost({
+          ...good,
+          'file_url': 'https://other.example/a.jpg',
+        }),
         isFalse,
       );
     });
   });
 
   group('禁漫天堂：直连被拦，不编数据', () {
-    test('search / home / detail / chapter 都报“待隐藏 WebView 管线”', () async {
+    test('search / home / detail / chapter 都给用户可读的暂不可用原因', () async {
       const source = JmGallerySource();
       expect(source.directCapable, isFalse);
       await expectLater(
@@ -329,18 +338,12 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
           isA<GalleryException>().having(
             (e) => e.message,
             'message',
-            contains('待隐藏 WebView 管线'),
+            contains('该源暂时不可用'),
           ),
         ),
       );
-      await expectLater(
-        source.home(),
-        throwsA(isA<GalleryException>()),
-      );
-      await expectLater(
-        source.detail('1'),
-        throwsA(isA<GalleryException>()),
-      );
+      await expectLater(source.home(), throwsA(isA<GalleryException>()));
+      await expectLater(source.detail('1'), throwsA(isA<GalleryException>()));
       await expectLater(
         source.chapter('1', '_'),
         throwsA(isA<GalleryException>()),
@@ -379,9 +382,7 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
         ['xiuren', 'danbooru', 'gelbooru', 'yandere'],
       );
       expect(
-        gallerySourcesByCategory(GalleryCategory.cg)
-            .map((s) => s.id)
-            .toList(),
+        gallerySourcesByCategory(GalleryCategory.cg).map((s) => s.id).toList(),
         ['nhentai', 'gelbooru', 'yandere'],
       );
     });
@@ -390,8 +391,7 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
       final sources = allGallerySources();
       final ok = sources.where((s) => s.directCapable).map((s) => s.id);
       expect(ok.toSet(), {'nhentai', 'wnacg', 'xiuren', 'ehentai', 'gelbooru'});
-      final pending =
-          sources.where((s) => !s.directCapable).map((s) => s.id);
+      final pending = sources.where((s) => !s.directCapable).map((s) => s.id);
       expect(pending.toSet(), {'jm', 'yandere', 'danbooru'});
       // 不通的源都有原因说明，不许静默失败。
       for (final s in sources.where((s) => !s.directCapable)) {
@@ -401,13 +401,16 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
 
     test('GalleryItem.pageCountText：有页数才出文案', () {
       expect(
-        const GalleryItem(id: '1', title: 't', pageCount: 62, source: 'nhentai')
-            .pageCountText,
+        const GalleryItem(
+          id: '1',
+          title: 't',
+          pageCount: 62,
+          source: 'nhentai',
+        ).pageCountText,
         '62页',
       );
       expect(
-        const GalleryItem(id: '1', title: 't', source: 'nhentai')
-            .pageCountText,
+        const GalleryItem(id: '1', title: 't', source: 'nhentai').pageCountText,
         '',
       );
     });

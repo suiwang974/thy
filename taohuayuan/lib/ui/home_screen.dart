@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -8,10 +10,14 @@ import '../services/search_service.dart';
 import '../services/store.dart';
 import '../services/stream_resolver.dart';
 import '../services/web_search.dart';
+import '../services/home_sections.dart';
+import '../services/shorts_feed.dart';
 import 'player_screen.dart';
+import 'shorts_screen.dart';
 import 'gallery_screen.dart';
 import 'search_screen.dart';
 import 'widgets.dart';
+import 'content_translation.dart';
 
 /// 推荐页：首页。
 /// - 数据全部走 8 个在线源的实时热门（没有本地目录）；
@@ -22,7 +28,13 @@ import 'widgets.dart';
 class HomeScreen extends StatefulWidget {
   final Store store;
   final void Function(String author) onAuthorTap;
-  const HomeScreen({super.key, required this.store, required this.onAuthorTap});
+  final bool autoLoad;
+  const HomeScreen({
+    super.key,
+    required this.store,
+    required this.onAuthorTap,
+    this.autoLoad = true,
+  });
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -36,6 +48,7 @@ class _HomeScreenState extends State<HomeScreen> {
   late final WebViewController _webController;
   late final WebSearchRunner _webRunner;
   int _loadGeneration = 0;
+  List<VideoItem> _shortItems = [];
 
   @override
   void initState() {
@@ -44,7 +57,26 @@ class _HomeScreenState extends State<HomeScreen> {
     _webRunner = WebSearchRunner(_webController);
     StreamResolver.attachHiddenRunner(_webRunner);
     widget.store.proxyEnabledListenable.addListener(_onProxyChanged);
-    _load();
+    ShortsFeed.items.addListener(_onShortsChanged);
+    _shortItems = ShortsFeed.items.value;
+    if (widget.autoLoad) {
+      unawaited(
+        ShortsFeed.load(widget.store, rotation: widget.store.shortsRotation),
+      );
+      _load();
+    } else {
+      _ranked = _rank(widget.store.loadFeedCache().$1);
+      _shortItems = widget.store
+          .loadFeedCache()
+          .$1
+          .where(isVerticalShort)
+          .toList();
+      _loading = false;
+    }
+  }
+
+  void _onShortsChanged() {
+    if (mounted) setState(() => _shortItems = ShortsFeed.items.value);
   }
 
   void _onProxyChanged() {
@@ -62,6 +94,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    ShortsFeed.items.removeListener(_onShortsChanged);
     StreamResolver.detachHiddenRunner(_webRunner);
     _webRunner.close();
     widget.store.proxyEnabledListenable.removeListener(_onProxyChanged);
@@ -70,6 +103,23 @@ class _HomeScreenState extends State<HomeScreen> {
 
   List<ScoredItem> _rank(List<VideoItem> items) {
     return rankRecommendations(items, TasteProfile.fromStore(widget.store));
+  }
+
+  List<ScoredItem> _appendRanked(
+    List<VideoItem> items, {
+    bool replace = false,
+  }) {
+    final next = _rank(items);
+    if (replace || _ranked.isEmpty) return next;
+    final byId = {for (final entry in next) entry.item.id: entry};
+    final retained = _ranked
+        .where((entry) => byId.containsKey(entry.item.id))
+        .toList();
+    final seen = retained.map((entry) => entry.item.id).toSet();
+    return [
+      for (final entry in retained) byId[entry.item.id]!,
+      ...next.where((entry) => seen.add(entry.item.id)),
+    ];
   }
 
   Future<void> _load({bool forceRefresh = false}) async {
@@ -116,23 +166,32 @@ class _HomeScreenState extends State<HomeScreen> {
       domesticQuotaPercent: widget.store.domesticQuotaPercent,
       foreignQuotaPercent: widget.store.foreignQuotaPercent,
       rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
+      onSourceSkipped: (sourceId, reason) =>
+          widget.store.recordSourceFailure(sourceId, reason),
       onResult: (partial) {
         if (!mounted || generation != _loadGeneration) return;
+        final replace = forceRefresh && !gotAny;
         gotAny = true;
         setState(() {
-          _ranked = _rank(partial);
+          _ranked = _appendRanked(partial, replace: replace);
+          _error = null;
           _loading = false;
         });
       },
       // 慢的源后台再试回来：去重后并进推荐流，重新排。
       onRetried: (completePage) {
-        if (!mounted || generation != _loadGeneration || completePage.isEmpty) return;
-        setState(() => _ranked = _rank(completePage));
+        if (!mounted || generation != _loadGeneration || completePage.isEmpty) {
+          return;
+        }
+        setState(() => _ranked = _appendRanked(completePage));
       },
     );
     if (!mounted || generation != _loadGeneration) return;
     if (feed.isNotEmpty) {
       await widget.store.saveFeedCache(feed);
+      for (final source in feed.map((item) => item.source).toSet()) {
+        await widget.store.clearSourceFailure(source);
+      }
     }
     setState(() {
       _refreshing = false;
@@ -152,218 +211,583 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading && _ranked.isEmpty) {
-      return Stack(
-        children: [
-          const Center(
-            child: CircularProgressIndicator(color: Colors.pinkAccent),
-          ),
-          Offstage(
-            offstage: true,
-            child: SizedBox(
-              width: 1,
-              height: 1,
-              child: WebViewWidget(controller: _webController),
-            ),
-          ),
-        ],
-      );
-    }
-    final follows = widget.store.followedAuthors;
-    final likedAuthors = _ranked
-        .where(
-          (s) => s.item.author.isNotEmpty && follows.contains(s.item.author),
-        )
+    final playlist = _ranked
+        .map((entry) => entry.item)
+        .where((item) => !widget.store.disabledSources.contains(item.source))
         .toList();
-    final likedIds = likedAuthors.map((s) => s.item.id).toSet();
-    final rest = _ranked.where((s) => !likedIds.contains(s.item.id)).toList();
-    final playlist = _ranked.map((s) => s.item).toList();
-    return RefreshIndicator(
-      onRefresh: () => _load(forceRefresh: true),
-      child: ListView(
-        children: [
-          Offstage(
-            offstage: true,
-            child: SizedBox(
-              width: 1,
-              height: 1,
-              child: WebViewWidget(controller: _webController),
-            ),
-          ),
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
-            child: Text(
-              '桃花源',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 26,
-                fontWeight: FontWeight.bold,
+    List<ScoredItem> shelf(String title) {
+      final raw = title == '短视频区' ? _shortItems : playlist;
+      final items = homeSectionItems(title, raw, widget.store.disabledSources);
+      final scored = {for (final entry in _ranked) entry.item.id: entry};
+      return [
+        for (final item in items)
+          scored[item.id] ?? ScoredItem(item, 0, '竖屏短视频'),
+      ];
+    }
+
+    return TranslationPage(
+      enabled: widget.store.translateEnabled,
+      onEnabledChanged: widget.store.setTranslateEnabled,
+      child: RefreshIndicator(
+        onRefresh: () => _load(forceRefresh: true),
+        child: ListView(
+          children: [
+            Offstage(
+              offstage: true,
+              child: SizedBox(
+                width: 1,
+                height: 1,
+                child: WebViewWidget(controller: _webController),
               ),
             ),
-          ),
-          // 搜索放推荐页顶部：点一下进搜索页。
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-            child: GestureDetector(
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => SearchScreen(store: widget.store),
-                ),
-              ),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF2A2A35),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: const Row(
-                  children: [
-                    Icon(Icons.search, color: Colors.white54, size: 20),
-                    SizedBox(width: 8),
-                    Text(
-                      '搜作者名 / 足、足交、八重神子…',
-                      style: TextStyle(color: Colors.white38, fontSize: 14),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          // 图集入口（批次 C 任务 6）：本子 / 美图 / CG 三个分区在一个入口里，
-          // 点进去再选源；放在搜索框下方，不占底栏。
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-            child: GestureDetector(
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => const GalleryHomeScreen(),
-                ),
-              ),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF2A2A35),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Row(
-                  children: [
-                    Icon(Icons.photo_library,
-                        color: Colors.pinkAccent, size: 20),
-                    SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '图集',
-                            style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 15,
-                                fontWeight: FontWeight.bold),
-                          ),
-                          Text(
-                            '本子 · 美图 · CG（nhentai / 绅士漫画 / 秀人网…）',
-                            style: TextStyle(
-                                color: Colors.white54, fontSize: 12),
-                          ),
-                        ],
+            Padding(
+              padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      '桃花源',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 26,
+                        fontWeight: FontWeight.bold,
                       ),
                     ),
-                    Icon(Icons.chevron_right, color: Colors.white54),
-                  ],
+                  ),
+                  const TranslationControls(),
+                ],
+              ),
+            ),
+            // 搜索放推荐页顶部：点一下进搜索页。
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: GestureDetector(
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => SearchScreen(store: widget.store),
+                  ),
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2A2A35),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.search, color: Colors.white54, size: 20),
+                      SizedBox(width: 8),
+                      Text(
+                        '搜作者名 / 足、足交、八重神子…',
+                        style: TextStyle(color: Colors.white38, fontSize: 14),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 16),
-            child: Text(
-              '猜你喜欢 · 按你的口味挑的',
-              style: TextStyle(color: Colors.white54, fontSize: 13),
-            ),
-          ),
-          if (_refreshing)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Text(
-                '正在刷新热门…',
-                style: TextStyle(color: Colors.white38, fontSize: 12),
-              ),
-            ),
-          if (_error != null)
+            // 图集入口（批次 C 任务 6）：本子 / 美图 / CG 三个分区在一个入口里，
+            // 点进去再选源；放在搜索框下方，不占底栏。
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Text(
-                _error!,
-                style: const TextStyle(color: Colors.orange, fontSize: 13),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: GestureDetector(
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const GalleryHomeScreen()),
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2A2A35),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(
+                        Icons.photo_library,
+                        color: Colors.pinkAccent,
+                        size: 20,
+                      ),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '图集',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 15,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            Text(
+                              '本子 · 美图 · CG（nhentai / 绅士漫画 / 秀人网…）',
+                              style: TextStyle(
+                                color: Colors.white54,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.chevron_right, color: Colors.white54),
+                    ],
+                  ),
+                ),
               ),
             ),
-          if (likedAuthors.isNotEmpty) ...[
-            const SectionTitle('关注的作者', subtitle: '你关注的作者排在最前面'),
-            _horizontalList(likedAuthors, playlist),
+            if (_refreshing) const LinearProgressIndicator(),
+            if (_error != null)
+              Padding(padding: const EdgeInsets.all(16), child: Text(_error!)),
+            for (final title in homeSectionSources.keys) ...[
+              SectionTitle(
+                title,
+                subtitle: '→ 右侧幻灯片查看更多 →',
+                trailing: TextButton(
+                  key: ValueKey('home-more-$title'),
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => HomeCategoryScreen(
+                        title: title,
+                        items: shelf(title),
+                        fetchPages: widget.autoLoad,
+                        webSearch: _webRunner,
+                        store: widget.store,
+                        onOpen: (item, {playlist}) =>
+                            _openSectionItem(title, item, playlist ?? const []),
+                      ),
+                    ),
+                  ),
+                  child: const Text('查看更多…'),
+                ),
+              ),
+              shelf(title).isEmpty
+                  ? SizedBox(
+                      height: 225,
+                      child: Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Text(
+                            _loading ? '正在加载…' : '该分区暂无内容，请开启对应源或下拉重试',
+                          ),
+                        ),
+                      ),
+                    )
+                  : _horizontalList(
+                      shelf(title).take(12).toList(),
+                      shelf(title).map((entry) => entry.item).toList(),
+                      section: title,
+                    ),
+            ],
+            const SizedBox(height: 24),
           ],
-          const SectionTitle('猜你喜欢', subtitle: '理由写在每条下面：口味、关注的作者、新鲜热门、试新'),
-          _grid(rest.take(30).toList(), playlist),
-          if (rest.length > 30) ...[
-            const SectionTitle('更多热门', subtitle: '各源的实时热门'),
-            _grid(rest.skip(30).toList(), playlist),
-          ],
-          const SizedBox(height: 24),
-        ],
+        ),
       ),
     );
   }
 
-  Widget _grid(List<ScoredItem> items, List<VideoItem> playlist) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          crossAxisSpacing: 12,
-          mainAxisSpacing: 14,
-          childAspectRatio: 16 / 13,
-        ),
-        itemCount: items.length,
-        itemBuilder: (_, i) => VideoCard(
-          item: items[i].item,
-          reason: items[i].reason,
+  void _openSectionItem(
+    String section,
+    VideoItem item,
+    List<VideoItem> playlist,
+  ) {
+    if (section != '短视频区') {
+      _open(item, playlist: playlist);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ShortsScreen(
           store: widget.store,
-          onTap: () => _open(items[i].item, playlist: playlist),
-          onAuthorTap: items[i].item.author.isEmpty
-              ? null
-              : () => widget.onAuthorTap(items[i].item.author),
+          searchItems: playlist,
+          searchStartIndex: playlist.indexWhere((entry) => entry.id == item.id),
+          searchQuery: '',
         ),
       ),
     );
   }
 
-  Widget _horizontalList(List<ScoredItem> items, List<VideoItem> playlist) {
+  Widget _horizontalList(
+    List<ScoredItem> items,
+    List<VideoItem> playlist, {
+    String section = '推荐',
+  }) {
     return SizedBox(
-      height: 190,
+      height: 225,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         itemCount: items.length,
         itemBuilder: (_, i) => Container(
-          width: 250,
+          width: (MediaQuery.sizeOf(context).width / 3).clamp(118, 210),
           margin: const EdgeInsets.only(right: 12),
           child: VideoCard(
             item: items[i].item,
             reason: items[i].reason,
             store: widget.store,
-            onTap: () => _open(items[i].item, playlist: playlist),
+            onTap: () => _openSectionItem(section, items[i].item, playlist),
           ),
         ),
       ),
     );
   }
+}
+
+class HomeCategoryScreen extends StatefulWidget {
+  const HomeCategoryScreen({
+    super.key,
+    required this.title,
+    required this.items,
+    required this.store,
+    required this.onOpen,
+    this.fetchPages = true,
+    this.webSearch,
+  });
+  final String title;
+  final List<ScoredItem> items;
+  final Store store;
+  final bool fetchPages;
+  final WebSearchHandler? webSearch;
+  final void Function(VideoItem, {List<VideoItem>? playlist}) onOpen;
+
+  @override
+  State<HomeCategoryScreen> createState() => _HomeCategoryScreenState();
+}
+
+class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
+  String _category = '全部';
+  String _sort = '推荐';
+  int _page = 1;
+  static const _pageSize = 12;
+  late List<ScoredItem> _items;
+  bool _fetching = false;
+  bool _hasMore = true;
+  String? _fetchError;
+  int _remotePage = 0;
+  int _fetchGeneration = 0;
+  String? _queryLoadedFor;
+
+  @override
+  void initState() {
+    super.initState();
+    _items = List.of(widget.items);
+    _hasMore = widget.fetchPages;
+    if (widget.fetchPages) unawaited(_fetchNext());
+  }
+
+  Future<void> _fetchNext({bool reset = false}) async {
+    if (_fetching && !reset || !widget.fetchPages) return;
+    final generation = ++_fetchGeneration;
+    final page = reset ? 1 : _remotePage + 1;
+    setState(() {
+      _fetching = true;
+      _fetchError = null;
+    });
+    final ids = homeSectionSources[widget.title];
+    final active =
+        SearchService.networkAllowedSources(
+              allSources(),
+              proxyEnabled: widget.store.proxyEnabled,
+            )
+            .where(
+              (source) =>
+                  !widget.store.disabledSources.contains(source.id) &&
+                  (widget.title == '推荐' ||
+                      ids == null ||
+                      ids.contains(source.id)),
+            )
+            .toList();
+    final found = <VideoItem>[];
+    if (widget.title == '短视频区' && _category == '全部') {
+      found.addAll(
+        await ShortsFeed.load(
+          widget.store,
+          rotation: widget.store.shortsRotation + page - 1,
+        ),
+      );
+    } else {
+      await Future.wait(
+        active.map((source) async {
+          try {
+            SourceResult result;
+            if (source.webViewOnly) {
+              final handler = widget.webSearch;
+              if (handler == null) return;
+              result = _category == '全部' && handler is WebSearchRunner
+                  ? await handler
+                        .fetchFeed(source, page: page)
+                        .timeout(const Duration(seconds: 12))
+                  : await handler
+                        .search(
+                          source,
+                          _category == '全部' ? '' : _category,
+                          page: page,
+                        )
+                        .timeout(const Duration(seconds: 12));
+            } else {
+              result =
+                  await (_category != '全部'
+                          ? source.searchPage(_category, page)
+                          : _sort == '最新'
+                          ? source.latest(page: page)
+                          : source.home(page: page))
+                      .timeout(const Duration(seconds: 8));
+            }
+            if (result.error != null) {
+              unawaited(
+                widget.store.recordSourceFailure(source.id, result.error!),
+              );
+            }
+            found.addAll(result.items);
+          } catch (_) {
+            unawaited(
+              widget.store.recordSourceFailure(source.id, '分类列表加载超时，请重试'),
+            );
+          }
+        }),
+      );
+    }
+    if (!mounted || generation != _fetchGeneration) return;
+    final visible = homeSectionItems(
+      widget.title,
+      found,
+      widget.store.disabledSources,
+    );
+    final seen = reset
+        ? <String>{}
+        : _items.map((entry) => entry.item.id).toSet();
+    final additions = [
+      for (final item in visible)
+        if (seen.add(item.id)) ScoredItem(item, 0, item.source),
+    ];
+    setState(() {
+      _items = reset ? additions : [..._items, ...additions];
+      _remotePage = page;
+      _fetching = false;
+      _hasMore = visible.isNotEmpty;
+      _queryLoadedFor = _category;
+      if (visible.isEmpty) _fetchError = '该页暂时没有更多内容，可重试或切换类别';
+      if (reset) _page = 1;
+    });
+  }
+
+  Future<void> _nextPage() async {
+    final known = (_filtered.length / _pageSize).ceil().clamp(1, 9999);
+    if (_page < known) {
+      setState(() => _page++);
+      return;
+    }
+    await _fetchNext();
+    if (!mounted) return;
+    final newKnown = (_filtered.length / _pageSize).ceil().clamp(1, 9999);
+    if (_page < newKnown) setState(() => _page++);
+  }
+
+  List<String> get _categories => [
+    '全部',
+    if (_category != '全部') _category,
+    ..._items
+        .expand((entry) => entry.item.keywords)
+        .map((tag) => tag.trim())
+        .where((tag) => tag.isNotEmpty && tag != '全部' && tag != _category)
+        .toSet()
+        .take(20),
+  ];
+
+  List<ScoredItem> get _filtered {
+    final values = _items
+        .where(
+          (entry) => !widget.store.disabledSources.contains(entry.item.source),
+        )
+        .where(
+          (entry) =>
+              _category == '全部' ||
+              _queryLoadedFor == _category ||
+              entry.item.keywords.contains(_category),
+        )
+        .toList();
+    switch (_sort) {
+      case '最新':
+        values.sort(
+          (a, b) => b.item.publishedAtMs.compareTo(a.item.publishedAtMs),
+        );
+      case '最多观看':
+        values.sort((a, b) => b.item.views.compareTo(a.item.views));
+    }
+    return values;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final values = _filtered;
+    final pageCount = (values.length / _pageSize).ceil().clamp(1, 9999);
+    final page = _page.clamp(1, pageCount);
+    final visible = values
+        .skip((page - 1) * _pageSize)
+        .take(_pageSize)
+        .toList();
+    return TranslationPage(
+      enabled: widget.store.translateEnabled,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(widget.title),
+          actions: const [TranslationControls()],
+        ),
+        body: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      key: const ValueKey('category-filter'),
+                      initialValue: _category,
+                      decoration: const InputDecoration(labelText: '类别'),
+                      items: [
+                        for (final category in _categories)
+                          DropdownMenuItem(
+                            value: category,
+                            child: Text(category),
+                          ),
+                      ],
+                      onChanged: (value) {
+                        setState(() {
+                          _category = value ?? '全部';
+                          _page = 1;
+                          _queryLoadedFor = null;
+                        });
+                        if (widget.fetchPages) {
+                          unawaited(_fetchNext(reset: true));
+                        }
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      key: const ValueKey('sort-filter'),
+                      initialValue: _sort,
+                      decoration: const InputDecoration(labelText: '排序'),
+                      items: const [
+                        DropdownMenuItem(value: '推荐', child: Text('推荐')),
+                        DropdownMenuItem(value: '最新', child: Text('最新')),
+                        DropdownMenuItem(value: '最多观看', child: Text('最多观看')),
+                      ],
+                      onChanged: (value) =>
+                          setState(() => _sort = value ?? '推荐'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (_fetching) const LinearProgressIndicator(),
+            if (_fetchError != null)
+              Wrap(
+                children: [
+                  Text(_fetchError!),
+                  TextButton(
+                    onPressed: _fetching ? null : () => _fetchNext(),
+                    child: const Text('重试'),
+                  ),
+                ],
+              ),
+            Expanded(
+              child: GridView.builder(
+                padding: const EdgeInsets.all(12),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: MediaQuery.sizeOf(context).shortestSide >= 600
+                      ? 3
+                      : 2,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 14,
+                  childAspectRatio: 0.78,
+                ),
+                itemCount: visible.length,
+                itemBuilder: (context, i) => VideoCard(
+                  item: visible[i].item,
+                  reason: visible[i].reason,
+                  store: widget.store,
+                  onTap: () => widget.onOpen(
+                    visible[i].item,
+                    playlist: values.map((entry) => entry.item).toList(),
+                  ),
+                ),
+              ),
+            ),
+            if (values.isNotEmpty)
+              _CategoryPagination(
+                page: page,
+                pageCount: pageCount,
+                onPage: (value) => setState(() => _page = value),
+                hasMore: _hasMore,
+                onNext: _fetching ? null : _nextPage,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CategoryPagination extends StatelessWidget {
+  const _CategoryPagination({
+    required this.page,
+    required this.pageCount,
+    required this.onPage,
+    this.hasMore = false,
+    this.onNext,
+  });
+  final int page;
+  final int pageCount;
+  final ValueChanged<int> onPage;
+  final bool hasMore;
+  final VoidCallback? onNext;
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    key: const ValueKey('pagination'),
+    scrollDirection: Axis.horizontal,
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+    child: Row(
+      children: [
+        for (
+          var number = ((page - 1) ~/ 10) * 10 + 1;
+          number <= pageCount && number <= ((page - 1) ~/ 10 + 1) * 10;
+          number++
+        )
+          TextButton(
+            onPressed: () => onPage(number),
+            child: Text(
+              '$number',
+              style: TextStyle(
+                fontWeight: number == page
+                    ? FontWeight.bold
+                    : FontWeight.normal,
+              ),
+            ),
+          ),
+        TextButton(
+          onPressed: page < pageCount
+              ? () => onPage(page + 1)
+              : hasMore
+              ? onNext
+              : null,
+          child: const Text('下一页'),
+        ),
+        TextButton(
+          onPressed: !hasMore && page < pageCount
+              ? () => onPage(pageCount)
+              : null,
+          child: const Text('尾页'),
+        ),
+      ],
+    ),
+  );
 }

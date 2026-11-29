@@ -77,8 +77,15 @@ void main() {
         'niacg.com',
         isKnownHost: (h) => h == 'niacg.com',
       );
-      expect(r!.url, 'https://niacg.com/');
+      expect(r!.url, 'https://www.xpicvid.org/');
       expect(r.isSearch, isFalse);
+    });
+
+    test('旧 niacg 地址重写到手机可用的 xpicvid 域名', () {
+      expect(
+        GlobalSearch.resolve('https://www.niacg.com/showinfo-21-1-0.html')!.url,
+        'https://www.xpicvid.org/showinfo-21-1-0.html',
+      );
     });
 
     test('裸域名不是已知源域名时当搜索词', () {

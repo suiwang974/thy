@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
@@ -16,6 +17,9 @@ import '../services/page_translator.dart';
 import '../services/sniffer.dart';
 import '../services/store.dart';
 import '../services/stream_resolver.dart';
+import '../services/shorts_preload.dart';
+import '../services/video_controller_disposal.dart';
+import '../services/playback_fallback.dart';
 import 'author_screen.dart';
 import 'content_translation.dart';
 import 'download_button.dart';
@@ -23,6 +27,7 @@ import 'search_screen.dart' deferred as search_screen;
 import 'sniff_sheet.dart';
 import 'web_source_browser.dart';
 import 'web_selection_menu.dart';
+import 'widgets.dart';
 
 /// 播放页：点开直接在线播。
 /// - 播放一律走直链、原生播（ExoPlayer，HLS/mp4 都行；niacg 的链带 Referer 头）；
@@ -40,10 +45,20 @@ class PlayerScreen extends StatefulWidget {
   final VideoItem item;
   final List<VideoItem>? playlist; // 同一批的段列表（有就显示上一段/下一段）
   final Store store;
+  final bool autoplay;
+  final DetailExtras? initialExtras;
   // 本地文件路径（下载管理里点开已下载的视频）：有它就直接播本地文件，
   // 不解析直链、不走官方播放器、不显示画质/下载按钮。
   final String? localFilePath;
-  const PlayerScreen({super.key, required this.item, this.playlist, required this.store, this.localFilePath});
+  const PlayerScreen({
+    super.key,
+    required this.item,
+    this.playlist,
+    required this.store,
+    this.autoplay = true,
+    this.initialExtras,
+    this.localFilePath,
+  });
 
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
@@ -57,6 +72,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   double _speed = 1.0;
   late VideoItem _current;
   bool _liked = false;
+  bool _showComments = false;
+  final _preparationClock = clock.stopwatch();
   // 降权状态（持久保存）：点了图标要亮起，再点取消。之前只有动作、没有状态，
   // 点了图标不亮、再点也不会恢复，用户以为按钮坏了。
   bool _disliked = false;
@@ -64,7 +81,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // 任务 10：官方播放器内嵌 WebView 的页内翻译（和内置浏览器共用 PageTranslator）。
   bool _webTranslateOn = true;
   bool _webTranslating = false;
-  final TranslationAttemptTracker _webTranslationTracker = TranslationAttemptTracker();
+  final TranslationAttemptTracker _webTranslationTracker =
+      TranslationAttemptTracker();
   WebSelectionMenu? _webSelectionMenu;
   String? _webTranslationNote;
   // 画质档位（全屏分辨率菜单用）：当前在播的是哪一档。
@@ -72,6 +90,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
   String? _variantLabel;
   // 无画面看门狗：原生播放器播出声音但画面纹理一直没出帧时自动切官方播放器。
   Timer? _watchdog;
+  Timer? _webDeadline;
+  Timer? _embedPoll;
+  bool _embedPolling = false;
+  PlaybackFallback? _fallback;
+  VideoPlayerController? _initializingController;
+  bool _webLoading = false;
+  int _webProgress = 0;
+  int _playGeneration = 0;
+  String _loadingStep = '正在获取播放地址…';
   // 第 33 条：官方播放器上方那排提示条改成一行瘦条，可关闭；
   // 关掉后留一个小 ⓘ 按钮可 reopen，每段视频重置关闭状态。
   bool _webBarDismissed = false;
@@ -88,33 +115,47 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   void initState() {
-    _fsControls = FullscreenControls(onChanged: () {
-      if (mounted) setState(() {});
-    });
+    _fsControls = FullscreenControls(
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
     super.initState();
     _current = widget.item;
+    ShortsPlaybackGate.setPlayerActive(true);
+    StreamResolver.pauseHiddenRunners();
     _liked = widget.store.likedIds.contains(_current.id);
     _disliked = widget.store.isDisliked(_current);
-    if (widget.localFilePath != null) {
+    if (!widget.autoplay) {
+      _loading = false;
+      _extras = widget.initialExtras;
+    } else if (widget.localFilePath != null) {
       _playLocal();
     } else {
       _play(_current);
       widget.store.addHistory(_current);
-      _prefetchNeighbors();
     }
   }
 
   /// 播本地已下载的文件（下载管理点开）：直接 VideoPlayerController.file，
   /// 不解析直链、不核时长、不嵌官方播放器。
   Future<void> _playLocal() async {
+    final generation = ++_playGeneration;
+    VideoPlayerController? pending;
+    var attached = false;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final c = VideoPlayerController.file(File(widget.localFilePath!));
-      await c.initialize();
-      if (!mounted) return;
+      final c = pending = VideoPlayerController.file(
+        File(widget.localFilePath!),
+      );
+      _initializingController = c;
+      await c.initialize().timeout(const Duration(seconds: 15));
+      if (!mounted || generation != _playGeneration) return;
+      attached = true;
+      if (identical(_initializingController, c)) _initializingController = null;
       setState(() {
         _controller = c;
         _loading = false;
@@ -125,23 +166,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
         await c.seekTo(Duration(seconds: resume));
       }
       await c.setPlaybackSpeed(_speed);
-      await c.play();
+      await c.play().timeout(const Duration(seconds: 3));
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _playGeneration) return;
       setState(() {
         _loading = false;
         _error = '本地文件打不开了，可能已被删掉：${_shortReason(e)}';
       });
+    } finally {
+      if (identical(_initializingController, pending)) {
+        _initializingController = null;
+      }
+      if (!attached) unawaited(disposeVideoController(pending));
     }
-  }
-
-  void _prefetchNeighbors() {
-    final list = widget.playlist;
-    if (list == null) return;
-    final idx = list.indexWhere((v) => v.id == _current.id);
-    if (idx < 0) return;
-    if (idx > 0) unawaited(StreamResolver.prefetch(list[idx - 1]));
-    if (idx < list.length - 1) unawaited(StreamResolver.prefetch(list[idx + 1]));
   }
 
   void _recordProgress() {
@@ -152,11 +189,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _play(VideoItem item) async {
+    final generation = ++_playGeneration;
+    _preparationClock
+      ..reset()
+      ..start();
+    _fallback?.cancel();
+    _watchdog?.cancel();
+    _webDeadline?.cancel();
     _recordProgress();
-    // 预探时补全过的条目（封面/时长补上了）就用补全版。
     item = StreamResolver.enrich(item);
+    final previous = _controller;
+    final pending = _initializingController;
+    final web = _webController;
+    _controller = null;
+    _initializingController = null;
+    _webController = null;
+    if (previous != null) unawaited(disposeVideoController(previous));
+    if (pending != null) unawaited(disposeVideoController(pending));
+    if (web != null) {
+      unawaited(
+        web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
+      );
+    }
     setState(() {
       _loading = true;
+      _loadingStep = '正在获取播放地址…';
       _error = null;
       _current = item;
       _liked = widget.store.likedIds.contains(item.id);
@@ -168,99 +225,148 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _embedSniffed = [];
       _extras = null;
     });
-    // 第 54 条：详情页附加信息（标签/相关视频）和直链解析并行拉，不等它播起来。
     unawaited(_loadExtras(item));
-    await _controller?.dispose();
-    _controller = null;
-    _webController = null;
-    _prefetchNeighbors();
-    final stream = await StreamResolver.resolve(item);
-    if (!mounted) return;
-    _currentStreamUrl = stream?.url;
-    // 第 42 条：解析详情页时可能补上了作者/封面/时长（视频页找发布者），
-    // 播之前把补全版换上，作者行才能显示出来。
-    final enriched = StreamResolver.enrich(item);
-    if (enriched.author.isNotEmpty ||
-        enriched.poster != item.poster ||
-        enriched.durationSec != item.durationSec) {
-      item = enriched;
-      setState(() => _current = enriched);
-    }
-    if (stream == null) {
-      // 没直链：自动切 App 内嵌官方播放器（WebView），不只给外跳按钮当唯一出路。
-      // 用户 2026-11-09 原话：能在本站看就在本站看，不要跑来跑去。
-      _embedOfficial('这段拿不到直链，改用源站官方播放器看');
-      return;
-    }
+    final flow = _fallback = PlaybackFallback();
+    await flow.run(
+      direct: (refresh, lease) async {
+        if (refresh) StreamResolver.clearCacheFor(item.id);
+        final stream = await StreamResolver.resolve(
+          item,
+          includeHiddenCapture: false,
+          forceRefresh: refresh,
+        );
+        if (stream == null) {
+          flow.noteFailure(StreamResolver.lastFailureReason ?? '直链解析失败');
+        }
+        if (stream == null ||
+            !mounted ||
+            generation != _playGeneration ||
+            !lease.isActive) {
+          return false;
+        }
+        final played = await _initializeStream(item, stream, generation, lease);
+        if (!played) {
+          flow.noteFailure(StreamResolver.lastFailureReason ?? '原生播放器初始化失败');
+        }
+        return played;
+      },
+      hidden: (lease) async {
+        final stream = await StreamResolver.resolveViaHidden(
+          item,
+          lease: lease,
+        );
+        if (stream == null ||
+            !mounted ||
+            generation != _playGeneration ||
+            !lease.isActive) {
+          return false;
+        }
+        return _initializeStream(item, stream, generation, lease);
+      },
+      onStage: (stage) {
+        if (!mounted || generation != _playGeneration) return;
+        setState(() {
+          _loadingStep = switch (stage) {
+            PlaybackStage.direct => '正在获取播放地址…',
+            PlaybackStage.refresh => '正在刷新播放地址重试…',
+            PlaybackStage.hidden => '正在嗅取源站视频…',
+            PlaybackStage.official => '正在打开官方播放器…',
+            _ => _loadingStep,
+          };
+        });
+      },
+      official: (reason) {
+        if (mounted && generation == _playGeneration) _embedOfficial(reason);
+      },
+    );
+  }
+
+  Future<bool> _initializeStream(
+    VideoItem item,
+    ResolvedStream stream,
+    int generation,
+    PlaybackLease lease,
+  ) async {
     if (stream.isPreview) {
-      // 解析时已核出是短预览（比如 Eporner 1 分钟带水印预览）：不标成“能直接播”，
-      // 自动切官方播放器并写明是预览。
-      _embedOfficial(_previewText(item, stream.durationSec));
-      return;
+      StreamResolver.lastFailureReason = '直链只有预览';
+      return false;
     }
+    final c = VideoPlayerController.networkUrl(
+      Uri.parse(stream.url),
+      httpHeaders: stream.headers,
+    );
+    final oldPending = _initializingController;
+    _initializingController = c;
+    if (oldPending != null) unawaited(disposeVideoController(oldPending));
+    bool active() => mounted && generation == _playGeneration && lease.isActive;
+    var attached = false;
+    var released = false;
+    void release() {
+      if (released || attached) return;
+      released = true;
+      unawaited(disposeVideoController(c));
+    }
+
+    lease.onCancel(release);
     try {
-      final c = VideoPlayerController.networkUrl(
-        Uri.parse(stream.url),
-        httpHeaders: stream.headers,
-      );
-      await c.initialize();
-      if (!mounted) return;
-      // mp4 在解析时算不出时长，这里用播放器初始化后的真实时长再核一次。
-      // 第 37 条：先纠正离谱的列表时长（比如把图片尺寸 320:180 当成 320:18，
-      // 列表写 320:18、真实只有 15 分钟），再判预览——15 分钟的正片不能因为
-      // 列表写错就被当成“带水印的预览”切走。
+      setState(() => _loadingStep = '正在初始化原生播放器…');
+      await c.initialize().timeout(const Duration(seconds: 15));
+      if (!active()) return false;
       final actualSec = c.value.duration.inSeconds;
-      var listedSec = item.durationSec;
-      if (actualSec > 0 && listedSec > 0 && (listedSec > actualSec * 4 || actualSec > listedSec * 4)) {
+      var enriched = StreamResolver.enrich(item);
+      var listedSec = enriched.durationSec;
+      if (actualSec > 0 &&
+          listedSec > 0 &&
+          (listedSec > actualSec * 4 || actualSec > listedSec * 4)) {
         listedSec = actualSec;
-        item = item.copyWith(durationSec: actualSec);
-        _current = item;
+        enriched = enriched.copyWith(durationSec: actualSec);
       }
-      if (StreamResolver.isPreviewDuration(listedSec: listedSec, actualSec: actualSec)) {
-        await c.dispose();
-        if (!mounted) return;
-        _embedOfficial(_previewText(item, actualSec));
-        return;
+      if (StreamResolver.isPreviewDuration(
+        listedSec: listedSec,
+        actualSec: actualSec,
+      )) {
+        return false;
       }
-      setState(() {
-        _controller = c;
-        _loading = false;
-      });
-      // 续播：上次看到一半的，点开接着看（开头 10 秒内和结尾 10 秒内不跳）。
       final resume = widget.store.watchPosition(item.id);
-      final total = c.value.duration.inSeconds;
-      if (resume > 10 && total - resume > 10) {
+      if (resume > 10 && actualSec - resume > 10) {
         await c.seekTo(Duration(seconds: resume));
       }
       await c.setPlaybackSpeed(_speed);
-      await c.play();
-      // 第 44 条：新一段播起来，全屏控制条重新计时（播的时候 3 秒后藏）。
-      _fsControls.poke(isPlaying: true);
-      // 看门狗 + 画质档位：播起来之后 5 秒再看一眼。
-      // 注意：灰框的真根因是视频区 widget 在真机上抛错（release 下只剩灰框，
-      // 见 main.dart 的 ErrorWidget 兜底注释），不是没尺寸——尺寸在
-      // initialize 时就从轨道元数据里拿到了，有灰框时尺寸也是正常的，
-      // 所以光查尺寸查不出灰框。看门狗只抓真正能从播放器状态看出来的卡死：
-      // 报错、没尺寸、或者 play() 叫了 5 秒还停在 0 秒、没在播、也没在缓冲。
-      // 灰框的自救靠两处：视频区结构改回 v3 验证过的写法 + 标题下面的常驻
-      // “没画面？用官方播放器”按钮（视频区控制条没了也能点）。
+      if (!active()) return false;
+      await c.play().timeout(const Duration(seconds: 3));
+      if (!active()) return false;
+      setState(() {
+        _current = enriched;
+        _controller = c;
+        _currentStreamUrl = stream.url;
+        _loading = false;
+      });
+      attached = true;
       _userPaused = false;
+      _fsControls.poke(isPlaying: true);
       _startWatchdog(c);
       unawaited(_loadVariants());
-    } catch (e) {
-      if (!mounted) return;
-      _embedOfficial('直链播不起来：${_shortReason(e)}');
+      return true;
+    } catch (error) {
+      StreamResolver.lastFailureReason = error is TimeoutException
+          ? '播放器初始化超时'
+          : '播放器初始化失败：${_shortReason(error)}';
+      return false;
+    } finally {
+      lease.removeOnCancel(release);
+      if (identical(_initializingController, c)) _initializingController = null;
+      if (!attached) release();
     }
   }
 
-  /// 看门狗：播起来 5 秒后检查一次，只抓播放器状态能看出来的真卡死——
-  /// 报错、视频轨道没尺寸、或者 play() 叫了 5 秒还停在 0 秒、没在播、
-  /// 也没在缓冲（不是用户自己点的暂停）。满足任一就自动切官方播放器。
+  /// 原生播放后 5 秒检查轨道尺寸和进度；持续缓冲没有进度也要切官方页。
+  /// 用户主动暂停时不触发兜底。
   /// 灰框（widget 抛错）查不出来，靠结构回退 + 常驻逃生按钮自救。
   bool _userPaused = false; // 用户自己点的暂停：看门狗不许把“用户暂停”当卡死。
 
   void _startWatchdog(VideoPlayerController c) {
     _watchdog?.cancel();
+    final startPosition = c.value.position;
     _watchdog = Timer(const Duration(seconds: 5), () {
       if (!mounted || _controller != c || _webController != null) return;
       final v = c.value;
@@ -269,11 +375,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
         return;
       }
       if (!_userPaused &&
-          !v.isPlaying &&
-          !v.isBuffering &&
-          v.position.inSeconds == 0 &&
+          v.position <= startPosition &&
           v.duration.inSeconds > 0) {
-        _embedOfficial('直链播了 5 秒还没动静，已切官方播放器');
+        _embedOfficial('原生播放器连续缓冲未出画面，已切官方播放器');
       }
     });
   }
@@ -298,32 +402,51 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 切画质档位：不断流重进——记下当前位置/倍速，换新地址重建播放器，
   /// 回到原位置继续播。同一档不重复切。
   Future<void> _switchVariant(StreamVariant v) async {
+    _preparationClock
+      ..reset()
+      ..start();
+    final generation = ++_playGeneration;
+    VideoPlayerController? pending;
+    var attached = false;
     final old = _controller;
     if (old == null || v.url == _currentStreamUrl) return;
     final pos = old.value.position;
     final wasPlaying = old.value.isPlaying;
     _watchdog?.cancel();
-    await old.dispose();
-    if (!mounted) return;
+    _controller = null;
+    setState(() => _loading = true);
+    unawaited(disposeVideoController(old));
+    if (!mounted || generation != _playGeneration) return;
     try {
-      final c = VideoPlayerController.networkUrl(Uri.parse(v.url), httpHeaders: v.headers);
-      await c.initialize();
-      if (!mounted) return;
+      final c = pending = VideoPlayerController.networkUrl(
+        Uri.parse(v.url),
+        httpHeaders: v.headers,
+      );
+      _initializingController = c;
+      await c.initialize().timeout(const Duration(seconds: 15));
+      if (!mounted || generation != _playGeneration) return;
+      attached = true;
+      if (identical(_initializingController, c)) _initializingController = null;
       setState(() {
         _controller = c;
         _currentStreamUrl = v.url;
         _variantLabel = v.label;
         _loading = false;
       });
-      await c.seekTo(pos);
+      await c.seekTo(pos).timeout(const Duration(seconds: 3));
       await c.setPlaybackSpeed(_speed);
       if (wasPlaying) await c.play();
       _startWatchdog(c);
       // 第 44 条：切档也是操作，控制条重新计时（播的时候 3 秒后才藏）。
       _fsControls.poke(isPlaying: wasPlaying);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _playGeneration) return;
       _embedOfficial('切画质失败：${_shortReason(e)}');
+    } finally {
+      if (identical(_initializingController, pending)) {
+        _initializingController = null;
+      }
+      if (!attached) unawaited(disposeVideoController(pending));
     }
   }
 
@@ -336,11 +459,43 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 第 32 条：embedUrl 只嵌视频播放器本身（embed 播放页），不嵌整个网站——
   /// 见 VideoItem.embedUrl（pornhub/xhamster/xvideos 各走官方 embed 页）。
   void _embedOfficial(String reason) {
+    if (!_loading && _preparationClock.elapsed >= const Duration(seconds: 20)) {
+      _preparationClock
+        ..reset()
+        ..start();
+    }
+    _fallback?.cancel();
+    StreamResolver.pauseHiddenRunners();
+    _watchdog?.cancel();
+    _webDeadline?.cancel();
+    _embedPoll?.cancel();
+    final native = _controller;
+    final pending = _initializingController;
+    _controller = null;
+    _initializingController = null;
+    if (native != null) unawaited(disposeVideoController(native));
+    if (pending != null) unawaited(disposeVideoController(pending));
+    final previousWeb = _webController;
+    _webController = null;
+    if (previousWeb != null) {
+      unawaited(
+        previousWeb
+            .runJavaScript(
+              'window.stop();document.querySelectorAll("video,audio").forEach(function(v){v.pause();})',
+            )
+            .catchError((Object _) {}),
+      );
+      unawaited(
+        previousWeb
+            .loadRequest(Uri.parse('about:blank'))
+            .catchError((Object _) {}),
+      );
+    }
     final embed = _current.embedUrl;
     if (embed.isEmpty) {
       setState(() {
         _loading = false;
-        _error = '$reason；这段也没有官方播放页可嵌';
+        _error = '$reason；没有可用的官方播放页';
       });
       return;
     }
@@ -361,46 +516,111 @@ class _PlayerScreenState extends State<PlayerScreen> {
         await _translateEmbed(wc);
       },
     );
-    wc.setNavigationDelegate(NavigationDelegate(
-      onPageFinished: (_) async {
-        await _webSelectionMenu?.attach();
-        await _injectAdblock(wc);
-        await _sniffEmbed(wc);
-        // 任务 10：官方播放器内嵌页面也要翻中文（rule34 那页的根因）。
-        await _translateEmbed(wc);
-      },
-      onWebResourceError: (error) {
-        // 第 32 条：主框加载失败别拿空白页充数——写明原因，给重试/去浏览器看。
-        if (error.isForMainFrame == true && mounted) {
-          setState(() => _webError = '官方播放器打不开：${_shortReason(error.description)}');
-        }
-      },
-      onNavigationRequest: (req) {
-        // 官方播放器页内跳转放行；点到站外广告/下载链接时拦住，别把人带走。
-        final u = req.url;
-        if (u.contains('eporner.com') ||
-            u.contains('rule34-videos.com') ||
-            u.contains('niacg.com') ||
-            u.contains('lianzu11.com') ||
-            u.contains('hanime1.me') ||
-            u.contains('hanimeone.me') ||
-            u.contains('xvideos.com') ||
-            u.contains('xhamster.com') ||
-            u.contains('pornhub.com') ||
-            u.contains('spankbang.com') ||
-            u.startsWith('about:blank') ||
-            u.startsWith('data:')) {
+    wc.setNavigationDelegate(
+      NavigationDelegate(
+        onProgress: (progress) {
+          if (mounted && identical(_webController, wc)) {
+            setState(() => _webProgress = progress);
+          }
+        },
+        onPageFinished: (_) async {
+          if (!mounted || !identical(_webController, wc)) return;
+          _webDeadline?.cancel();
+          setState(() {
+            _webLoading = false;
+            _webError = null;
+          });
+          _embedPoll?.cancel();
+          _embedPoll = Timer.periodic(
+            const Duration(seconds: 3),
+            (_) => _pollEmbed(wc),
+          );
+          await _webSelectionMenu?.attach();
+          await _injectAdblock(wc);
+          await _sniffEmbed(wc);
+          // 任务 10：官方播放器内嵌页面也要翻中文（rule34 那页的根因）。
+          await _translateEmbed(wc);
+        },
+        onWebResourceError: (error) {
+          // 第 32 条：主框加载失败别拿空白页充数——写明原因，给重试/去浏览器看。
+          if (error.isForMainFrame == true &&
+              mounted &&
+              identical(_webController, wc)) {
+            _webDeadline?.cancel();
+            setState(() {
+              _webLoading = false;
+              _webError = '官方播放器网络失败：${_shortReason(error.description)}';
+            });
+          }
+        },
+        onNavigationRequest: (req) {
+          // 官方播放器页内跳转放行；点到站外广告/下载链接时拦住，别把人带走。
+          final host = Uri.tryParse(embed)?.host ?? '';
+          if (AdblockService.instance.isBlockedUrl(
+            req.url,
+            firstPartyHost: host,
+          )) {
+            return NavigationDecision.prevent;
+          }
           return NavigationDecision.navigate;
-        }
-        return NavigationDecision.prevent;
-      },
-    ));
-    wc.loadRequest(Uri.parse(embed));
+        },
+      ),
+    );
     _webController = wc;
+    final remaining = const Duration(seconds: 20) - _preparationClock.elapsed;
+    _webDeadline = Timer(
+      remaining <= Duration.zero
+          ? Duration.zero
+          : remaining < const Duration(seconds: 15)
+          ? remaining
+          : const Duration(seconds: 15),
+      () {
+        if (mounted && identical(_webController, wc) && _webLoading) {
+          setState(() {
+            _webLoading = false;
+            _webError = '官方播放器网络加载超时';
+          });
+        }
+      },
+    );
     setState(() {
+      _webLoading = true;
+      _webProgress = 0;
       _loading = false;
       _error = reason;
     });
+    unawaited(
+      wc.loadRequest(Uri.parse(embed)).catchError((Object error) {
+        if (mounted && identical(_webController, wc)) {
+          setState(() {
+            _webLoading = false;
+            _webError = '官方播放器网络失败：${_shortReason(error)}';
+          });
+        }
+      }),
+    );
+  }
+
+  Future<void> _pollEmbed(WebViewController web) async {
+    if (!mounted ||
+        _embedPolling ||
+        !identical(_webController, web) ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
+    _embedPolling = true;
+    try {
+      final result = await Sniffer.sniff(
+        web,
+        pageUrl: _current.pageUrl ?? '',
+      ).timeout(const Duration(seconds: 3));
+      if (mounted && identical(_webController, web)) {
+        setState(() => _embedSniffed = result.items);
+      }
+    } catch (_) {
+    } finally {
+      _embedPolling = false;
+    }
   }
 
   /// 任务 10：官方播放器内嵌 WebView 页内翻译——复用内置浏览器的
@@ -446,9 +666,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       await openInDefaultBrowser(url);
     } on ExternalBrowserFailure catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('无法用默认浏览器打开：${e.message}')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('无法用默认浏览器打开：${e.message}')));
     }
   }
 
@@ -498,9 +717,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
           _current = _current.copyWith(author: r.author);
         }
       });
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
           duration: const Duration(seconds: 6),
-          content: Text(r.items.isEmpty ? r.diagnosis.text : '嗅到 ${r.items.length} 个视频')));
+          content: Text(
+            r.items.isEmpty ? r.diagnosis.text : '嗅到 ${r.items.length} 个视频',
+          ),
+        ),
+      );
     } catch (_) {}
   }
 
@@ -520,8 +744,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// 嗅到的直链直接播（不重新解析）：关掉官方播放器，用原生播放器播这条链。
   Future<void> _playSniffed(String url) async {
-    await _controller?.dispose();
+    _preparationClock
+      ..reset()
+      ..start();
+    final generation = ++_playGeneration;
+    VideoPlayerController? pending;
+    var attached = false;
+    await disposeVideoController(_controller);
     _controller = null;
+    final web = _webController;
+    _embedPoll?.cancel();
+    _webDeadline?.cancel();
+    if (web != null) {
+      unawaited(
+        web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
+      );
+    }
     _webController = null;
     _embedSniffed = [];
     _webError = null;
@@ -530,12 +768,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _error = null;
     });
     try {
-      final c = VideoPlayerController.networkUrl(
+      final c = pending = VideoPlayerController.networkUrl(
         Uri.parse(url),
         httpHeaders: {'Referer': _current.pageUrl ?? ''},
       );
-      await c.initialize();
-      if (!mounted) return;
+      _initializingController = c;
+      await c.initialize().timeout(const Duration(seconds: 15));
+      if (!mounted || generation != _playGeneration) return;
+      attached = true;
+      if (identical(_initializingController, c)) _initializingController = null;
       setState(() {
         _controller = c;
         _currentStreamUrl = url;
@@ -543,11 +784,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
       });
       _userPaused = false;
       await c.setPlaybackSpeed(_speed);
-      await c.play();
+      await c.play().timeout(const Duration(seconds: 3));
       _startWatchdog(c);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _playGeneration) return;
       _embedOfficial('嗅到的地址播不起来：${_shortReason(e)}');
+    } finally {
+      if (identical(_initializingController, pending)) {
+        _initializingController = null;
+      }
+      if (!attached) unawaited(disposeVideoController(pending));
     }
   }
 
@@ -563,16 +809,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// 重试直链：清掉解析缓存（直链地址可能已过期），关掉官方播放器，重新解析播。
   Future<void> _retryDirect() async {
+    if (widget.localFilePath != null) {
+      await _playLocal();
+      return;
+    }
     StreamResolver.clearCacheFor(_current.id);
-    _webController = null;
     await _play(_current);
   }
 
   /// 关掉官方播放器，回到报错界面（可以再重试直链或重新嵌官方）。
   void _closeWeb() {
+    final web = _webController;
+    _embedPoll?.cancel();
+    _webDeadline?.cancel();
+    if (web != null) {
+      unawaited(
+        web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
+      );
+    }
     _webController = null;
     setState(() {
-      _error = _error ?? '已关掉官方播放器';
+      _loading = false;
+      _error ??= '已关掉官方播放器';
     });
   }
 
@@ -580,13 +838,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
   String _shortReason(Object e) {
     final s = e.toString().replaceAll(RegExp(r'\s+'), ' ');
     return s.length > 90 ? '${s.substring(0, 90)}…' : s;
-  }
-
-  /// 预览提示：直链实际时长 + 列表时长都写出来，不假装是正片。
-  String _previewText(VideoItem item, int? actualSec) {
-    final actual = actualSec != null && actualSec > 0 ? _fmt(Duration(seconds: actualSec)) : '1 分钟左右';
-    final listed = item.durationText.isEmpty ? '未知' : item.durationText;
-    return '这条直链只有 $actual，是带水印的预览，不是正片（列表写 $listed）';
   }
 
   /// 第 42 条：作者行——头像（第 58 条：真头像 > 作品封面 > 首字母圆圈，
@@ -606,8 +857,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ? NetworkImage(_current.avatarOrCover)
                 : null,
             child: _current.avatarOrCover.isEmpty
-                ? Text(author.isNotEmpty ? author[0].toUpperCase() : '?',
-                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))
+                ? Text(
+                    author.isNotEmpty ? author[0].toUpperCase() : '?',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  )
                 : null,
           ),
         ),
@@ -619,10 +875,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(author,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold)),
+                Text(
+                  author,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
                 // 第 54 条：作者视频数（Hanime 卡片写“90 个视频”）。
                 // 源站视频页没给这个数时写“视频数未知”，不要编。
                 // 2026-11-09 实测：xvideos/pornhub/eporner/r34 视频页都没有，
@@ -644,20 +906,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
             if (mounted) setState(() {});
           },
           style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              minimumSize: Size.zero,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-          child: Text(followed ? '已关注 ✓' : '+ 关注',
-              style: const TextStyle(color: Colors.pinkAccent, fontSize: 14)),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            minimumSize: Size.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          child: Text(
+            followed ? '已关注 ✓' : '+ 关注',
+            style: const TextStyle(color: Colors.pinkAccent, fontSize: 14),
+          ),
         ),
       ],
     );
   }
 
   void _openAuthor(String author) {
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => AuthorScreen(author: author, store: widget.store),
-    ));
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AuthorScreen(author: author, store: widget.store),
+      ),
+    );
   }
 
   /// 第 54 条：详情页附加信息（标签/相关视频）。切段了就丢弃旧结果，
@@ -674,10 +941,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Future<void> _openTag(String tag) async {
     await search_screen.loadLibrary();
     if (!mounted) return;
-    Navigator.of(context).pushReplacement(MaterialPageRoute(
-      builder: (_) => search_screen.SearchScreen(
-          store: widget.store, initialQuery: tag),
-    ));
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) =>
+            search_screen.SearchScreen(store: widget.store, initialQuery: tag),
+      ),
+    );
   }
 
   /// 观看数格式化：187200 -> 18.7万；969 -> 969；0 -> ''（未知不显示数字）。
@@ -686,17 +955,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (v >= 10000) return '${(v / 10000).toStringAsFixed(1)}万次';
     return '$v次';
   }
-
-  /// 备选按钮文案（通用规则）：有广告的站如实说，没广告的直接说官方播放器。
-  /// 按钮点开是在 App 里嵌官方播放器，不踢出到外部浏览器。
-  String get _fallbackButtonLabel => StreamResolver.sourcePageHasAds(_current.source)
-      ? '用官方播放器看（源站页面有广告）'
-      : '用官方播放器看（无广告）';
-
-  /// 报错区里的一行版说明（视频框只有约 220px 高，放不下两行说明）。
-  String get _fallbackNoteShort => StreamResolver.sourcePageHasAds(_current.source)
-      ? '广告是源站页面加的，视频本身没广告。'
-      : '官方站本身没广告，直接嵌官方播放器播。';
 
   void _playNext(int delta) {
     final list = widget.playlist;
@@ -708,10 +966,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   Future<void> _toggleFullscreen() async {
     if (_isFullscreen) {
-      await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+      ]);
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     } else {
-      await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     }
     if (!mounted) return;
@@ -728,12 +991,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   void dispose() {
+    _playGeneration++;
+    _embedPoll?.cancel();
+    _fallback?.cancel();
+    _webDeadline?.cancel();
+    disposeVideoController(_initializingController);
+    _webController?.loadRequest(Uri.parse('about:blank'));
+    ShortsPlaybackGate.setPlayerActive(false);
+    StreamResolver.resumeHiddenRunners();
     _fsControls.dispose();
     _watchdog?.cancel();
     _recordProgress();
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    _controller?.dispose();
+    disposeVideoController(_controller);
     super.dispose();
   }
 
@@ -741,134 +1012,138 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget build(BuildContext context) {
     final c = _controller;
     // 第 43 条：全屏时系统返回先退全屏，不直接退出播放页。
-    return PopScope(
-      canPop: !_isFullscreen,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _isFullscreen) _toggleFullscreen();
-      },
-      child: Scaffold(
-      backgroundColor: Colors.black,
-      appBar: _isFullscreen
-          ? null
-          : AppBar(
-              backgroundColor: Colors.black,
-              iconTheme: const IconThemeData(color: Colors.white),
-              title: Text(_current.title, maxLines: 2, overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white, fontSize: 15)),
-              actions: [
-                // 任务 12：显示层翻译控制（显示原文 / 重试），只改显示不动 model。
-                const TranslationControls(),
-                // 下载入口（第 27 条）：详情页点一下就开始下；播本地文件时没有。
-                if (widget.localFilePath == null) DownloadButton(item: _current),
-                // 第 52 条：在内置浏览器打开源站页面（点一下直接进这条视频的源站页，
-                // 不用先切官方播放器再找入口）；播本地文件时没有源站页。
-                if (widget.localFilePath == null &&
-                    (_current.pageUrl ?? '').isNotEmpty)
-                  IconButton(
-                    icon: const Icon(Icons.open_in_browser, color: Colors.white),
-                    tooltip: '在浏览器打开源站页面',
-                    onPressed: () {
-                      Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) => WebSourceBrowser(
-                          title: _current.title,
-                          url: _current.pageUrl ?? '',
-                          sourceId: _current.source,
-                          store: widget.store,
+    return TranslationPage(
+      enabled: widget.store.translateEnabled,
+      onEnabledChanged: widget.store.setTranslateEnabled,
+      child: PopScope(
+        canPop: !_isFullscreen,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && _isFullscreen) _toggleFullscreen();
+        },
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          appBar: _isFullscreen
+              ? null
+              : AppBar(
+                  backgroundColor: Colors.black,
+                  iconTheme: const IconThemeData(color: Colors.white),
+                  title: Text(
+                    _current.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 15),
+                  ),
+                  actions: [
+                    if (widget.localFilePath == null)
+                      DownloadButton(item: _current),
+                    PopupMenuButton<String>(
+                      onSelected: (action) async {
+                        if (action == 'browser') {
+                          await Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => WebSourceBrowser(
+                                title: _current.title,
+                                url: _current.pageUrl ?? '',
+                                sourceId: _current.source,
+                                store: widget.store,
+                              ),
+                            ),
+                          );
+                        } else if (action == 'external') {
+                          await _openExternal(_current.pageUrl ?? '');
+                        } else if (action == 'dislike') {
+                          final value = await widget.store.toggleDislike(
+                            _current,
+                          );
+                          if (mounted) setState(() => _disliked = value);
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        if ((_current.pageUrl ?? '').isNotEmpty)
+                          const PopupMenuItem(
+                            value: 'browser',
+                            child: Text('在内置浏览器打开'),
+                          ),
+                        if ((_current.pageUrl ?? '').isNotEmpty)
+                          const PopupMenuItem(
+                            value: 'external',
+                            child: Text('用默认浏览器打开'),
+                          ),
+                        PopupMenuItem(
+                          value: 'dislike',
+                          child: Text(_disliked ? '取消不喜欢' : '不喜欢这类推荐'),
                         ),
-                      ));
-                    },
-                  ),
-                // 任务 11：用系统默认浏览器（1DM）打开当前页；只加入口，不强制跳出。
-                if (widget.localFilePath == null &&
-                    (_current.pageUrl ?? '').isNotEmpty)
-                  IconButton(
-                    icon: const Icon(Icons.launch, color: Colors.white),
-                    tooltip: '用默认浏览器打开',
-                    onPressed: () => _openExternal(_current.pageUrl ?? ''),
-                  ),
-                IconButton(
-                  icon: Icon(_liked ? Icons.favorite : Icons.favorite_border, color: _liked ? Colors.red : Colors.white),
-                  onPressed: () async {
-                    await widget.store.toggleLike(_current);
-                    setState(() => _liked = !_liked);
-                  },
+                      ],
+                    ),
+                  ],
                 ),
-                IconButton(
-                  icon: Icon(
-                      _disliked ? Icons.thumb_down : Icons.thumb_down_outlined,
-                      color: _disliked ? Colors.pinkAccent : Colors.white70),
-                  tooltip: '不喜欢这类推荐',
-                  onPressed: () async {
-                    final messenger = ScaffoldMessenger.of(context);
-                    final now = await widget.store.toggleDislike(_current);
-                    if (!mounted) return;
-                    setState(() => _disliked = now);
-                    messenger.showSnackBar(
-                      SnackBar(
-                          content:
-                              Text(now ? '已降权这类推荐' : '已取消降权')),
-                    );
-                  },
-                ),
-              ],
-            ),
-      // 第 43 条：全屏时视频区直接占满屏幕——之前套的 16:9 外框在横屏下
-      // 比屏幕高，底部控制条被裁到屏外（截图里只有大播放键、没有控制条
-      // 就是这么来的），视频本身也被裁成放大裁切的样子。
-      body: _isFullscreen
-          ? _buildVideoArea(c)
-          : Column(
-              children: [
-                AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: Container(
-                    color: Colors.black,
-                    // 注意：这里不要加 Clip.hardEdge——v3 没加时在这台手机上播得好好的，
-                    // v4 加上它之后详情页开始出灰框（灰框真根因见 main.dart 注释：
-                    // 视频区 widget 抛错、release 下只剩灰框）。报错区已经收紧到能
-                    // 塞进 16:9 框里，不用裁剪兜底。
-                    child: _buildVideoArea(c),
+          // 第 43 条：全屏时视频区直接占满屏幕——之前套的 16:9 外框在横屏下
+          // 比屏幕高，底部控制条被裁到屏外（截图里只有大播放键、没有控制条
+          // 就是这么来的），视频本身也被裁成放大裁切的样子。
+          body: _isFullscreen
+              ? _buildVideoArea(c)
+              : SingleChildScrollView(
+                  key: const PageStorageKey('player-page-scroll'),
+                  child: Column(
+                    children: [
+                      AspectRatio(
+                        key: const ValueKey('player-video'),
+                        aspectRatio: 16 / 9,
+                        child: ColoredBox(
+                          color: Colors.black,
+                          child: _buildVideoArea(c),
+                        ),
+                      ),
+                      _buildInfo(),
+                    ],
                   ),
                 ),
-                Expanded(child: _buildInfo()),
-              ],
-            ),
-    ),
+        ),
+      ),
     );
   }
 
   Widget _buildVideoArea(VideoPlayerController? c) {
     // 内嵌官方播放器优先渲染（修死代码 bug：之前 _error 非空就永远走报错分支，
     // WebView 永远渲染不出来，点“在源站看”什么都没发生）。
+    if (_webController != null && _webError != null) {
+      return _failureCard(_webError!);
+    }
     if (_webController != null) {
       final content = Column(
         children: [
-          GestureDetector(
-            onLongPress: () async {
-              final action = await _webSelectionMenu?.show(context);
-              if (action == null || !mounted) return;
-              final selection = _webSelectionMenu?.lastSelection;
-              switch (action) {
-                case 'copy':
-                case 'copy-link':
-                  final value = action == 'copy-link'
-                      ? selection?.link
-                      : selection?.text;
-                  if (value != null && value.isNotEmpty) {
-                    await Clipboard.setData(ClipboardData(text: value));
-                  }
-                case 'external':
-                  if (selection?.link case final link?) {
-                    await _openExternal(link);
-                  }
-                case 'translate':
-                  _webTranslationTracker.clearAll();
-                  if (_webController != null) {
-                    await _translateEmbed(_webController!);
-                  }
-              }
-            },
-            child: Expanded(child: WebViewWidget(controller: _webController!)),
+          if (_webLoading)
+            LinearProgressIndicator(
+              value: _webProgress > 0 ? _webProgress / 100 : null,
+            ),
+          Expanded(
+            child: GestureDetector(
+              onLongPress: () async {
+                final action = await _webSelectionMenu?.show(context);
+                if (action == null || !mounted) return;
+                final selection = _webSelectionMenu?.lastSelection;
+                switch (action) {
+                  case 'copy':
+                  case 'copy-link':
+                    final value = action == 'copy-link'
+                        ? selection?.link
+                        : selection?.text;
+                    if (value != null && value.isNotEmpty) {
+                      await Clipboard.setData(ClipboardData(text: value));
+                    }
+                  case 'external':
+                    if (selection?.link case final link?) {
+                      await _openExternal(link);
+                    }
+                  case 'translate':
+                    _webTranslationTracker.clearAll();
+                    if (_webController != null) {
+                      await _translateEmbed(_webController!);
+                    }
+                }
+              },
+              child: WebViewWidget(controller: _webController!),
+            ),
           ),
           // 任务 10：翻译状态/失败原因在这条里写明，关了就是关了。
           if (_webTranslationNote != null || !_webTranslateOn)
@@ -887,10 +1162,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                   ),
                   IconButton(
-                    icon: Icon(Icons.translate,
-                        color: _webTranslateOn ? Colors.pinkAccent : Colors.white70,
-                        size: 18),
-                    tooltip: _webTranslateOn ? '内嵌页翻译已开（点一下关）' : '内嵌页翻译已关（点一下开）',
+                    icon: Icon(
+                      Icons.translate,
+                      color: _webTranslateOn
+                          ? Colors.pinkAccent
+                          : Colors.white70,
+                      size: 18,
+                    ),
+                    tooltip: _webTranslateOn
+                        ? '内嵌页翻译已开（点一下关）'
+                        : '内嵌页翻译已关（点一下开）',
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(),
                     onPressed: () async {
@@ -911,7 +1192,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
             Container(
               width: double.infinity,
               color: const Color(0xFF2A2A35),
-              padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2, right: 4),
+              padding: const EdgeInsets.only(
+                left: 12,
+                top: 2,
+                bottom: 2,
+                right: 4,
+              ),
               child: Row(
                 children: [
                   Expanded(
@@ -919,27 +1205,39 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       _error ?? '正在用源站官方播放器播',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
                     ),
                   ),
                   TextButton(
                     onPressed: _retryDirect,
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     child: const Text('重试直链', style: TextStyle(fontSize: 12)),
                   ),
                   // 第 43 条：官方播放器也要能进/出全屏（之前这条路根本没有全屏键）。
                   IconButton(
-                    icon: Icon(_isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen, color: Colors.white70, size: 18),
+                    icon: Icon(
+                      _isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+                      color: Colors.white70,
+                      size: 18,
+                    ),
                     tooltip: _isFullscreen ? '退出全屏' : '全屏',
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(),
                     onPressed: _toggleFullscreen,
                   ),
                   IconButton(
-                    icon: const Icon(Icons.close, color: Colors.white70, size: 18),
+                    icon: const Icon(
+                      Icons.close,
+                      color: Colors.white70,
+                      size: 18,
+                    ),
                     tooltip: '收起提示',
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(),
@@ -952,31 +1250,49 @@ class _PlayerScreenState extends State<PlayerScreen> {
             Container(
               width: double.infinity,
               color: const Color(0xFF2A2A35),
-              padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2, right: 4),
+              padding: const EdgeInsets.only(
+                left: 12,
+                top: 2,
+                bottom: 2,
+                right: 4,
+              ),
               child: Row(
                 children: [
                   TextButton.icon(
                     onPressed: () => setState(() => _webBarDismissed = false),
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                    icon: const Icon(Icons.info_outline, size: 14, color: Colors.white54),
-                    label: const Text('官方播放器', style: TextStyle(color: Colors.white54, fontSize: 12)),
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(
+                      Icons.info_outline,
+                      size: 14,
+                      color: Colors.white54,
+                    ),
+                    label: const Text(
+                      '官方播放器',
+                      style: TextStyle(color: Colors.white54, fontSize: 12),
+                    ),
                   ),
                   const Spacer(),
                   // 第 40 条：手动嗅探入口常驻（没出嗅探条时点一下，嗅不到就明说）。
                   TextButton(
                     onPressed: _sniffEmbedOnce,
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     child: const Text('嗅探', style: TextStyle(fontSize: 12)),
                   ),
                   // 第 43 条：官方播放器也要能进/出全屏。
                   IconButton(
-                    icon: Icon(_isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen, color: Colors.white70, size: 18),
+                    icon: Icon(
+                      _isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+                      color: Colors.white70,
+                      size: 18,
+                    ),
                     tooltip: _isFullscreen ? '退出全屏' : '全屏',
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(),
@@ -985,10 +1301,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   TextButton(
                     onPressed: _closeWeb,
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                    child: const Text('关掉官方播放器', style: TextStyle(fontSize: 12)),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: const Text(
+                      '关掉官方播放器',
+                      style: TextStyle(fontSize: 12),
+                    ),
                   ),
                 ],
               ),
@@ -999,38 +1319,52 @@ class _PlayerScreenState extends State<PlayerScreen> {
             Container(
               width: double.infinity,
               color: const Color(0xFF3A1F1F),
-              padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2, right: 4),
+              padding: const EdgeInsets.only(
+                left: 12,
+                top: 2,
+                bottom: 2,
+                right: 4,
+              ),
               child: Row(
                 children: [
                   Expanded(
-                    child: Text(_webError!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                    child: Text(
+                      _webError!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
+                    ),
                   ),
                   TextButton(
                     onPressed: _retryDirect,
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     child: const Text('重试直链', style: TextStyle(fontSize: 12)),
                   ),
                   TextButton(
                     onPressed: () {
-                      Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) => WebSourceBrowser(
-                          title: _current.title,
-                          url: _current.pageUrl ?? '',
-                          sourceId: _current.source,
-                          store: widget.store,
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => WebSourceBrowser(
+                            title: _current.title,
+                            url: _current.pageUrl ?? '',
+                            sourceId: _current.source,
+                            store: widget.store,
+                          ),
                         ),
-                      ));
+                      );
                     },
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     child: const Text('去浏览器看', style: TextStyle(fontSize: 12)),
                   ),
                 ],
@@ -1041,28 +1375,41 @@ class _PlayerScreenState extends State<PlayerScreen> {
             Container(
               width: double.infinity,
               color: const Color(0xFF1F2A1F),
-              padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2, right: 4),
+              padding: const EdgeInsets.only(
+                left: 12,
+                top: 2,
+                bottom: 2,
+                right: 4,
+              ),
               child: Row(
                 children: [
                   Expanded(
-                    child: Text('嗅到 ${_embedSniffed.length} 个视频',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                    child: Text(
+                      '嗅到 ${_embedSniffed.length} 个视频',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
+                    ),
                   ),
                   TextButton(
                     onPressed: () => SniffSheet.show(
                       context,
                       items: _embedSniffed,
-                      pageTitle: _embedPageTitle.isEmpty ? _current.title : _embedPageTitle,
+                      pageTitle: _embedPageTitle.isEmpty
+                          ? _current.title
+                          : _embedPageTitle,
                       sourceId: _current.source,
                       pageUrl: _current.pageUrl ?? '',
                       store: widget.store,
                     ),
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     child: const Text('查看', style: TextStyle(fontSize: 12)),
                   ),
                   TextButton(
@@ -1071,9 +1418,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       if (best != null) _playSniffed(best.url);
                     },
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     child: const Text('播', style: TextStyle(fontSize: 12)),
                   ),
                   TextButton(
@@ -1095,9 +1443,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       );
                     },
                     style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     child: const Text('下载', style: TextStyle(fontSize: 12)),
                   ),
                 ],
@@ -1115,7 +1464,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
             top: 8,
             right: 8,
             child: Container(
-              decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+              decoration: const BoxDecoration(
+                color: Colors.black54,
+                shape: BoxShape.circle,
+              ),
               child: IconButton(
                 icon: const Icon(Icons.fullscreen_exit, color: Colors.white),
                 tooltip: '退出全屏',
@@ -1127,64 +1479,30 @@ class _PlayerScreenState extends State<PlayerScreen> {
       );
     }
     if (_loading) {
-      return const Center(child: CircularProgressIndicator(color: Colors.pinkAccent));
-    }
-    if (_error != null) {
-      // 报错区必须塞进 16:9 的视频框里（手机上约 220px 高）：图标、文字、
-      // 按钮全部收紧，超长报错截两行，说明只留一行。之前图标 48 + 三行报错 +
-      // 两行说明 + 大按钮，内容比框高，居中溢出后按钮直接画到下面的标题上。
       return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.error_outline, color: Colors.white54, size: 32),
-              const SizedBox(height: 6),
-              Text(_error!,
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white70, fontSize: 13)),
-              if (_current.embedUrl.isNotEmpty) ...[
-                const SizedBox(height: 6),
-                Text(_fallbackNoteShort,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white54, fontSize: 12)),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: ElevatedButton(
-                        onPressed: _retryDirect,
-                        child: const Text('重试'),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () => _embedOfficial('已切换到源站官方播放器'),
-                        child: Text(_fallbackButtonLabel),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(color: Colors.pinkAccent),
+            const SizedBox(height: 10),
+            Text(_loadingStep, style: const TextStyle(color: Colors.white70)),
+          ],
         ),
       );
     }
+    if (_error != null) return _failureCard(_error!);
     if (c == null || !c.value.isInitialized) {
-      return const Center(child: Text('播放器还没准备好', style: TextStyle(color: Colors.white54)));
+      return const Center(
+        child: Text('播放器还没准备好', style: TextStyle(color: Colors.white54)),
+      );
     }
     // 尺寸异常时不建 Stack：宽/高为 0 或非法时，VideoPlayer/AspectRatio
     // 在真机布局里可能炸掉整块视频区（灰框的根因就是视频区 widget 抛错），
     // 直接显示“还没准备好”，等下一帧状态正常了再建。
     if (c.value.size.width <= 0 || c.value.size.height <= 0) {
-      return const Center(child: Text('播放器还没准备好', style: TextStyle(color: Colors.white54)));
+      return const Center(
+        child: Text('播放器还没准备好', style: TextStyle(color: Colors.white54)),
+      );
     }
     final ar = c.value.aspectRatio;
     final safeAr = ar.isFinite && ar > 0 ? ar : 16 / 9;
@@ -1219,7 +1537,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (!c.value.isPlaying)
           const Icon(Icons.play_circle_fill, color: Colors.white70, size: 72),
         Positioned(
-          left: 0, right: 0, bottom: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
           child: AnimatedOpacity(
             // 第 44 条：全屏播的时候 3 秒无操作自动藏控制条；竖屏常显。
             opacity: (!_isFullscreen || _fsControls.visible) ? 1.0 : 0.0,
@@ -1227,61 +1547,71 @@ class _PlayerScreenState extends State<PlayerScreen> {
             child: IgnorePointer(
               ignoring: _isFullscreen && !_fsControls.visible,
               child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter,
-                  colors: [Colors.transparent, Colors.black87]),
-            ),
-            child: Column(
-              children: [
-                VideoProgressIndicator(c, allowScrubbing: true,
-                    colors: const VideoProgressColors(playedColor: Colors.pinkAccent, bufferedColor: Colors.white30, backgroundColor: Colors.white24)),
-                Row(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Colors.black87],
+                  ),
+                ),
+                child: Column(
                   children: [
-                    IconButton(
-                      icon: Icon(c.value.isPlaying ? Icons.pause : Icons.play_arrow, color: Colors.white),
-                      onPressed: () {
-                        final wasPlaying = c.value.isPlaying;
-                        setState(() {
-                          if (wasPlaying) {
-                            _userPaused = true;
-                            c.pause();
-                          } else {
-                            _userPaused = false;
-                            c.play();
-                          }
-                          _fsControls.poke(isPlaying: !wasPlaying);
-                        });
-                      },
-                    ),
-                    Text(
-                      '${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                    const Spacer(),
-                    // 画质：多档才显示，当前档标 ✓。切档不断流重进（记位置、倍速）。
-                    if (_variants.length > 1) _qualityButton(),
-                    // 画面出不来时一键切官方播放器（灰框自救，不用退出重进）。
-                    // 播本地文件时没有官方播放器可切。
-                    if (widget.localFilePath == null)
-                      TextButton(
-                        onPressed: () => _embedOfficial('已切换到源站官方播放器'),
-                        style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                        child: const Text('官方播', style: TextStyle(color: Colors.white, fontSize: 12)),
+                    VideoProgressIndicator(
+                      c,
+                      allowScrubbing: true,
+                      colors: const VideoProgressColors(
+                        playedColor: Colors.pinkAccent,
+                        bufferedColor: Colors.white30,
+                        backgroundColor: Colors.white24,
                       ),
-                    _speedButton(),
-                    IconButton(
-                      icon: Icon(_isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen, color: Colors.white),
-                      tooltip: _isFullscreen ? '退出全屏' : '全屏',
-                      onPressed: _toggleFullscreen,
+                    ),
+                    Row(
+                      children: [
+                        IconButton(
+                          icon: Icon(
+                            c.value.isPlaying ? Icons.pause : Icons.play_arrow,
+                            color: Colors.white,
+                          ),
+                          onPressed: () {
+                            final wasPlaying = c.value.isPlaying;
+                            setState(() {
+                              if (wasPlaying) {
+                                _userPaused = true;
+                                c.pause();
+                              } else {
+                                _userPaused = false;
+                                c.play();
+                              }
+                              _fsControls.poke(isPlaying: !wasPlaying);
+                            });
+                          },
+                        ),
+                        Text(
+                          '${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                          ),
+                        ),
+                        const Spacer(),
+                        // 画质：多档才显示，当前档标 ✓。切档不断流重进（记位置、倍速）。
+                        _qualityButton(),
+                        _speedButton(),
+                        IconButton(
+                          icon: Icon(
+                            _isFullscreen
+                                ? Icons.fullscreen_exit
+                                : Icons.fullscreen,
+                            color: Colors.white,
+                          ),
+                          tooltip: _isFullscreen ? '退出全屏' : '全屏',
+                          onPressed: _toggleFullscreen,
+                        ),
+                      ],
                     ),
                   ],
                 ),
-              ],
-            ),
               ),
             ),
           ),
@@ -1290,20 +1620,75 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
+  Widget _failureCard(String reason) => Center(
+    child: SingleChildScrollView(
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              reason,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+            ),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 6,
+              children: [
+                TextButton(onPressed: _retryDirect, child: const Text('重试直链')),
+                TextButton(
+                  onPressed: () => Navigator.of(context).maybePop(),
+                  child: const Text('返回'),
+                ),
+                TextButton(
+                  onPressed: () => _openExternal(_current.pageUrl ?? ''),
+                  child: const Text('在浏览器打开'),
+                ),
+                TextButton(
+                  onPressed: () => _playNext(1),
+                  child: const Text('下一条'),
+                ),
+                if (_webError != null)
+                  TextButton(
+                    onPressed: () => _embedOfficial('正在重试官方播放器'),
+                    child: const Text('重试官方播放器'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
   /// 画质菜单：当前档标 ✓，点别的档不断流重进。
   Widget _qualityButton() {
-    final label = _variantLabel ?? '画质';
+    final label =
+        _variantLabel ??
+        (_current.resolution.isNotEmpty
+            ? _current.resolution
+            : (_controller?.value.size.height ?? 0) > 0
+            ? '${_controller!.value.size.height.round()}p'
+            : '画质未知');
     return PopupMenuButton<StreamVariant>(
       tooltip: '分辨率',
       onSelected: _switchVariant,
       itemBuilder: (_) => _variants
-          .map((v) => PopupMenuItem<StreamVariant>(
+          .map(
+            (v) => PopupMenuItem<StreamVariant>(
               value: v,
-              child: Text('${v.label}${v.label == _variantLabel ? ' ✓' : ''}')))
+              child: Text('${v.label}${v.label == _variantLabel ? ' ✓' : ''}'),
+            ),
+          )
           .toList(),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6),
-        child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12)),
+        child: Text(
+          label,
+          style: const TextStyle(color: Colors.white, fontSize: 12),
+        ),
       ),
     );
   }
@@ -1311,7 +1696,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget _speedButton() {
     const speeds = [0.5, 1.0, 1.25, 1.5, 2.0];
     return PopupMenuButton<double>(
-      icon: Text('${_speed}x', style: const TextStyle(color: Colors.white, fontSize: 13)),
+      tooltip: '播放设置 · 倍速 ${_speed}x',
+      icon: const Icon(Icons.settings, color: Colors.white),
       onSelected: (v) async {
         setState(() {
           _speed = v;
@@ -1321,124 +1707,174 @@ class _PlayerScreenState extends State<PlayerScreen> {
         await _controller?.setPlaybackSpeed(v);
       },
       itemBuilder: (_) => speeds
-          .map((s) => PopupMenuItem<double>(value: s, child: Text('${s}x${s == _speed ? ' ✓' : ''}')))
+          .map(
+            (s) => PopupMenuItem<double>(
+              value: s,
+              child: Text('${s}x${s == _speed ? ' ✓' : ''}'),
+            ),
+          )
           .toList(),
     );
   }
 
   Widget _buildInfo() {
-    final list = widget.playlist;
-    final idx = list == null ? -1 : list.indexWhere((v) => v.id == _current.id);
-    return TranslationPage(
-      enabled: widget.store.translateEnabled,
-      child: SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
+    final list = widget.playlist ?? const <VideoItem>[];
+    final idx = list.indexWhere((item) => item.id == _current.id);
+    final cached = widget.store.loadFeedCache().$1;
+    final seen = <String>{_current.id};
+    final related = (_extras?.related.isNotEmpty ?? false)
+        ? _extras!.related
+        : [...list, ...cached]
+              .where(
+                (item) =>
+                    seen.add(item.id) &&
+                    (item.source == _current.source ||
+                        item.author.isNotEmpty &&
+                            item.author == _current.author ||
+                        item.keywords.any(_current.keywords.contains)),
+              )
+              .take(18)
+              .toList();
+    return Padding(
+      padding: const EdgeInsets.all(12),
       child: Column(
+        key: const ValueKey('player-info'),
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 任务 12：标题/标签直接显示译文，原文仍在 _current（搜索/收藏全用原文）。
-          TranslatedText(_current.title, style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 8),
-          // 第 42 条：作者行（TikTok 那样：头像 + 名字 + 关注，点头像/名字进作者页）。
-          if (_current.author.isNotEmpty) ...[
-            _authorRow(),
-            const SizedBox(height: 8),
-          ],
-          Wrap(
-            spacing: 8,
-            children: [
-              _chip(_current.source),
-              if (_current.batch.isNotEmpty) _chip(_current.batch),
-              if (_current.resolution.isNotEmpty) _chip(_current.resolution),
-              if (_current.durationText.isNotEmpty) _chip('时长 ${_current.durationText}'),
-              // 第 54 条：主视频点赞率（源站给了才显示，没给不编一个）。
-              if (_current.likeRate > 0) _chip('点赞 ${_current.likeRate}%'),
-            ],
+          TranslatedText(
+            _current.title,
+            key: const ValueKey('player-title'),
+            style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold),
           ),
-          // 第 54 条：标签（可点进搜索）。extras 没回来之前先用搜索时带的
-          // keywords（eporner 的 keywords 就是标签）；都拿不到、且 extras
-          // 已回来确认没有，才写“标签未知”。
-          if (_detailTags().isNotEmpty) ...[
-            const SizedBox(height: 12),
+          const TranslationControls(),
+          TranslatedText(
+            _current.description.isEmpty ? '暂无简介' : _current.description,
+            key: const ValueKey('player-description'),
+          ),
+          const SizedBox(height: 10),
+          if (_current.author.isNotEmpty) _authorRow() else const Text('作者未知'),
+          const SizedBox(height: 8),
+          Text('车号：${_current.batch.isEmpty ? _current.id : _current.batch}'),
+          Text(
+            '查看数：${_current.views > 0 ? _formatViews(_current.views) : '未知'}',
+          ),
+          FilledButton.icon(
+            key: const ValueKey('player-favorite'),
+            icon: Icon(_liked ? Icons.bookmark : Icons.bookmark_border),
+            label: Text(_liked ? '已加入收藏夹' : '加入收藏夹'),
+            onPressed: () async {
+              await widget.store.toggleLike(_current);
+              if (mounted) {
+                setState(
+                  () => _liked = widget.store.likedIds.contains(_current.id),
+                );
+              }
+            },
+          ),
+          if (_detailTags().isNotEmpty)
+            Wrap(
+              spacing: 6,
+              children: [
+                for (final tag in _detailTags())
+                  ActionChip(
+                    label: TranslatedText(tag),
+                    onPressed: () => _openTag(tag),
+                  ),
+              ],
+            ),
+          if (list.length > 1)
+            Row(
+              children: [
+                TextButton(
+                  onPressed: idx > 0 ? () => _playNext(-1) : null,
+                  child: const Text('上一条'),
+                ),
+                Text('第 ${idx < 0 ? 1 : idx + 1} / ${list.length} 条'),
+                TextButton(
+                  onPressed: idx >= 0 && idx < list.length - 1
+                      ? () => _playNext(1)
+                      : null,
+                  child: const Text('下一条'),
+                ),
+              ],
+            ),
+          if (widget.localFilePath == null)
             Wrap(
               spacing: 8,
-              runSpacing: 8,
-              children: _detailTags()
-                  .map((t) => ActionChip(
-                        label: TranslatedText(t, style: const TextStyle(fontSize: 12)),
-                        backgroundColor: const Color(0xFF2A2A35),
-                        labelStyle: const TextStyle(color: Colors.white70),
-                        onPressed: () => _openTag(t),
-                      ))
-                  .toList(),
+              children: [
+                OutlinedButton(
+                  onPressed: () => _embedOfficial('已切换到官方播放器'),
+                  child: const Text('没画面？用官方播放器'),
+                ),
+                TextButton(onPressed: _retryDirect, child: const Text('重试直链')),
+              ],
             ),
-          ] else if (_extras != null) ...[
-            const SizedBox(height: 12),
-            const Text('标签未知', style: TextStyle(color: Colors.white54, fontSize: 12)),
-          ],
           const SizedBox(height: 16),
-          if (list != null && list.length > 1)
-            Row(
-              children: [
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: idx > 0 ? () => _playNext(-1) : null,
-                    child: const Text('上一段'),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: idx >= 0 && idx < list.length - 1 ? () => _playNext(1) : null,
-                    child: const Text('下一段'),
-                  ),
-                ),
-              ],
-            ),
-          // 常驻逃生口：原生播出灰框/没画面时，视频区里的控制条也可能一起没了，
-          // 用户在视频区点不到任何按钮——这里（标题下面）永远有一排“官方播放器 /
-          // 重试直链”，一点就切，不用退出重进。点开是在 App 里嵌官方播放器，
-          // 不踢出到外部浏览器。已经在官方播放器里时不重复显示（视频区里已有按钮）。
-          if (_current.embedUrl.isNotEmpty && _webController == null) ...[
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () => _embedOfficial('已切换到源站官方播放器'),
-                    child: const Text('没画面？用官方播放器'),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: _retryDirect,
-                    child: const Text('重试直链'),
-                  ),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 8),
-          Text(
-            '第 ${idx >= 0 ? idx + 1 : 1} / ${list?.length ?? 1} 段',
-            style: const TextStyle(color: Colors.white54, fontSize: 12),
+          const Text(
+            '相关影片',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
           ),
-          // 第 54 条：相关视频（源站页面有的，详情页也要有；点进详情）。
-          // extras 没回来之前不显示（避免先闪“暂无”再出列表）。
-          if (_extras != null) ...[
-            const SizedBox(height: 20),
-            const Text('相关视频',
-                style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 4),
-            if (_extras!.related.isEmpty)
-              const Text('暂无相关视频（源站页面没给）',
-                  style: TextStyle(color: Colors.white54, fontSize: 12))
-            else
-              ..._extras!.related.map(_relatedRow),
-          ],
+          SizedBox(
+            key: const ValueKey('player-related-row'),
+            height: 112,
+            child: related.isEmpty
+                ? const Center(child: Text('暂无相关影片'))
+                : ListView.builder(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: related.length,
+                    itemBuilder: (context, index) => SizedBox(
+                      width: 310,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: _relatedRow(related[index]),
+                      ),
+                    ),
+                  ),
+          ),
+          Row(
+            key: const ValueKey('player-related-tabs'),
+            children: [
+              TextButton(
+                onPressed: () => setState(() => _showComments = false),
+                child: Text(
+                  '相关影片',
+                  style: TextStyle(
+                    color: !_showComments ? Colors.pinkAccent : Colors.white70,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: () => setState(() => _showComments = true),
+                child: Text(
+                  '评论',
+                  style: TextStyle(
+                    color: _showComments ? Colors.pinkAccent : Colors.white70,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (_showComments)
+            const Padding(padding: EdgeInsets.all(24), child: Text('暂无评论'))
+          else
+            GridView.builder(
+              key: const ValueKey('player-related-grid'),
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 12,
+                mainAxisExtent: 205,
+              ),
+              itemCount: related.length,
+              itemBuilder: (context, index) => VideoCard(
+                item: related[index],
+                store: widget.store,
+                onTap: () => _play(related[index]),
+              ),
+            ),
         ],
-      ),
       ),
     );
   }
@@ -1476,15 +1912,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
               child: v.poster.isEmpty
                   ? Container(
                       color: const Color(0xFF2A2A35),
-                      child: const Icon(Icons.play_arrow, color: Colors.white54),
+                      child: const Icon(
+                        Icons.play_arrow,
+                        color: Colors.white54,
+                      ),
                     )
                   : ClipRRect(
                       borderRadius: BorderRadius.circular(6),
-                      child: Image.network(v.poster,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => Container(
-                              color: const Color(0xFF2A2A35),
-                              child: const Icon(Icons.play_arrow, color: Colors.white54))),
+                      child: QualityImage(url: v.poster),
                     ),
             ),
             const SizedBox(width: 10),
@@ -1492,19 +1927,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(v.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 13)),
+                  TranslatedText(
+                    v.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                  ),
                   const SizedBox(height: 4),
-                  Text(meta.isEmpty ? '时长/观看数未知' : meta.join(' · '),
-                      style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                  Text(
+                    meta.isEmpty ? '时长/观看数未知' : meta.join(' · '),
+                    style: const TextStyle(color: Colors.white54, fontSize: 12),
+                  ),
                   if (v.author.isNotEmpty) ...[
                     const SizedBox(height: 2),
-                    Text(v.author,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                    Text(
+                      v.author,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 12,
+                      ),
+                    ),
                   ],
                 ],
               ),
@@ -1514,12 +1958,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
   }
-
-  Widget _chip(String text) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        decoration: BoxDecoration(color: const Color(0xFF2A2A35), borderRadius: BorderRadius.circular(6)),
-        child: Text(text, style: const TextStyle(color: Colors.white70, fontSize: 12)),
-      );
 
   String _fmt(Duration d) {
     final m = d.inMinutes;

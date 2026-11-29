@@ -16,6 +16,7 @@ import '../services/sniffer.dart';
 import '../transfer/hls_playlist.dart';
 import '../transfer/mp4_probe.dart';
 import '../services/store.dart';
+import '../services/shorts_preload.dart';
 import '../services/stream_resolver.dart';
 import '../services/translator.dart';
 import '../services/page_translator.dart';
@@ -128,7 +129,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   // 轮询攒下来的 video 元素实测元数据（地址归一化后记，供下次嗅探时传入）。
   final _pollDomMeta = <String, DomVideoMeta>{};
   // 拉播放列表用的 UA（与 Sniffer._ua 一致）。
-  static const _ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+  static const _ua =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
   // 上次发给原生会话的地址（去 # 后比较，防同一页反复 navigate）。
   String _nativeUrl = '';
@@ -145,6 +147,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     SearchHistory.load().then((h) {
       if (mounted) setState(() => _history = h);
     });
+    // The selection menu reads its controller during construction; initialize
+    // the controller first so opening any source browser is safe.
+    _controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted);
     _selectionMenu = WebSelectionMenu(
       _controller,
       onExternal: (url) => _openExternal(url),
@@ -154,9 +160,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
         await _maybeTranslate();
       },
     );
-    _controller = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setNavigationDelegate(NavigationDelegate(
+    _controller.setNavigationDelegate(
+      NavigationDelegate(
         onPageStarted: (_) {
           if (mounted) setState(() => _loading = true);
           // 尽早注入拦截 JS（fetch/XHR 覆盖越早越好；页面还没准备好时会抛错，
@@ -185,8 +190,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
             return NavigationDecision.navigate;
           }
           final firstParty = Uri.tryParse(_currentUrl)?.host ?? '';
-          if (AdblockService.instance
-              .isBlockedUrl(url, firstPartyHost: firstParty)) {
+          if (AdblockService.instance.isBlockedUrl(
+            url,
+            firstPartyHost: firstParty,
+          )) {
             if (mounted) setState(() => _blockedCount++);
             return NavigationDecision.prevent;
           }
@@ -267,20 +274,22 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               if (stripped != _nativeUrl) {
                 _nativeUrl = stripped;
                 _nativeSniffed = [];
-      _enrichedNativeUrls.clear();
-      _nativeMetaCache.clear();
+                _enrichedNativeUrls.clear();
+                _nativeMetaCache.clear();
                 unawaited(_bridge.navigateTo(u, binding));
               }
             }
           }
         },
-      ));
+      ),
+    );
     // Hanime1 镜像常被验证拦住：要开 hanime1.me 就直接先切到能进的 hanimeone.me，
     // 不让用户对着验证页发懵；hanimeone.me 打不开时 _tryMirror 再切回来。
     final initialHost = Uri.tryParse(widget.url)?.host ?? '';
     _triedHosts.add(initialHost);
-    final initialLoadUrl =
-        initialHost == 'hanime1.me' ? HanimeSource.mirrorUrl(widget.url) : widget.url;
+    final initialLoadUrl = initialHost == 'hanime1.me'
+        ? HanimeSource.mirrorUrl(widget.url)
+        : widget.url;
     if (initialHost == 'hanime1.me') {
       final mirror = initialLoadUrl;
       _triedHosts.add(Uri.parse(mirror).host);
@@ -292,17 +301,49 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     // 集成：原生无头会话并行跑同一地址（可见浏览器不动，旧嗅探当保底）。
     // 会话起不来也不炸浏览器（桥内部吞错）；翻译代理页不跟（onUrlChange 里拦）。
     _nativeUrl = _stripFragment(initialLoadUrl);
-    unawaited(_bridge.startSession(
-      initialLoadUrl,
-      SourceRegistry.bindingForHost(
-          Uri.tryParse(initialLoadUrl)?.host ?? ''),
-    ));
+    unawaited(
+      _bridge.startSession(
+        initialLoadUrl,
+        SourceRegistry.bindingForHost(Uri.tryParse(initialLoadUrl)?.host ?? ''),
+      ),
+    );
+    ShortsPlaybackGate.playerActive.addListener(_onPlaybackGate);
     // 第 53 条：轮询 performance 攒候选地址（3 秒一次，轻量 JS，不扫 HTML）。
-    _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) => _pollSniff());
+    _pollTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => _pollSniff(),
+    );
+  }
+
+  void _onPlaybackGate() {
+    if (ShortsPlaybackGate.playerActive.value) {
+      unawaited(_bridge.stopSession());
+      _pollTimer?.cancel();
+      unawaited(
+        _controller
+            .runJavaScript(
+              'window.stop();document.querySelectorAll("video,audio").forEach(function(v){v.pause();})',
+            )
+            .catchError((Object _) {}),
+      );
+    } else {
+      unawaited(
+        _bridge.startSession(
+          _currentUrl,
+          SourceRegistry.bindingForHost(Uri.tryParse(_currentUrl)?.host ?? ''),
+        ),
+      );
+      _pollTimer?.cancel();
+      _pollTimer = Timer.periodic(
+        const Duration(seconds: 3),
+        (_) => _pollSniff(),
+      );
+    }
   }
 
   @override
   void dispose() {
+    ShortsPlaybackGate.playerActive.removeListener(_onPlaybackGate);
     _pollTimer?.cancel();
     // 集成：浏览器关掉就销毁原生会话（MainActivity 侧只停实例、不取消 scope，
     // 下次再开浏览器还能起新会话）。
@@ -319,7 +360,9 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   Future<void> _pollSniff() async {
     if (!mounted || _sniffDisabled) return;
     try {
-      final raw = await _controller.runJavaScriptReturningResult(Sniffer.pollJs);
+      final raw = await _controller.runJavaScriptReturningResult(
+        Sniffer.pollJs,
+      );
       final decoded = jsonDecode(raw.toString()) as Map<String, dynamic>;
       var changed = false;
       for (final v in (decoded['videos'] as List?) ?? []) {
@@ -397,9 +440,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     );
     if (resolved == null) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('输入为空')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('输入为空')));
       return;
     }
     final history = _history;
@@ -489,8 +531,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
             mainAxisSize: MainAxisSize.min,
             children: [
               ListTile(
-                title: const Text('搜索历史',
-                    style: TextStyle(color: Colors.white)),
+                title: const Text(
+                  '搜索历史',
+                  style: TextStyle(color: Colors.white),
+                ),
                 trailing: TextButton(
                   onPressed: () async {
                     await history.clear();
@@ -506,8 +550,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               if (entries.isEmpty)
                 const Padding(
                   padding: EdgeInsets.all(24),
-                  child: Text('还没有搜索历史',
-                      style: TextStyle(color: Colors.white54)),
+                  child: Text(
+                    '还没有搜索历史',
+                    style: TextStyle(color: Colors.white54),
+                  ),
                 )
               else
                 Flexible(
@@ -523,23 +569,28 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                           color: Colors.red,
                           alignment: Alignment.centerRight,
                           padding: const EdgeInsets.only(right: 16),
-                          child:
-                              const Icon(Icons.delete, color: Colors.white),
+                          child: const Icon(Icons.delete, color: Colors.white),
                         ),
                         onDismissed: (_) async {
                           await history.remove(e.url);
                           if (mounted) setState(() {});
                         },
                         child: ListTile(
-                          title: Text(e.label,
-                              style: const TextStyle(color: Colors.white),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis),
-                          subtitle: Text(e.url,
-                              style: const TextStyle(
-                                  color: Colors.white54, fontSize: 12),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis),
+                          title: Text(
+                            e.label,
+                            style: const TextStyle(color: Colors.white),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            e.url,
+                            style: const TextStyle(
+                              color: Colors.white54,
+                              fontSize: 12,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                           onTap: () async {
                             await history.add(e.label, e.url);
                             if (sheetContext.mounted) {
@@ -626,8 +677,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
       bandwidth: cur.bandwidth ?? dart.bandwidth,
       estimatedSizeBytes: cur.estimatedSizeBytes ?? dart.estimatedSizeBytes,
       metaNote: cur.metaNote ?? dart.metaNote,
-      segmentCount:
-          cur.segmentCount > 0 ? cur.segmentCount : dart.segmentCount,
+      segmentCount: cur.segmentCount > 0 ? cur.segmentCount : dart.segmentCount,
     );
   }
 
@@ -682,8 +732,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
         if (attempts > 3) {
           // 给过 3 次机会还拿不到：记成已富化，原因写到条目上，别永远未知。
           _enrichedNativeUrls.add(key);
-          final failed =
-              cur.copyWith(metaNote: cur.metaNote ?? '播放列表拉取失败');
+          final failed = cur.copyWith(metaNote: cur.metaNote ?? '播放列表拉取失败');
           if (_metaDiffers(failed, cur)) changed = true;
           _nativeMetaCache[key] = failed;
           next.add(failed);
@@ -810,15 +859,16 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
       final durationSec = meta.durationSec ?? m.durationSec;
       final estimatedSizeBytes =
           (meta.bandwidth != null && durationSec != null && durationSec > 0)
-              ? meta.bandwidth! ~/ 8 * durationSec
-              : m.estimatedSizeBytes;
+          ? meta.bandwidth! ~/ 8 * durationSec
+          : m.estimatedSizeBytes;
       return m.copyWith(
         resolution: meta.resolution ?? m.resolution,
         bandwidth: meta.bandwidth ?? m.bandwidth,
         estimatedSizeBytes: estimatedSizeBytes ?? m.estimatedSizeBytes,
         durationSec: durationSec,
-        segmentCount:
-            meta.segmentCount > 0 ? meta.segmentCount : m.segmentCount,
+        segmentCount: meta.segmentCount > 0
+            ? meta.segmentCount
+            : m.segmentCount,
         metaNote: meta.metaNote ?? m.metaNote,
       );
     } catch (_) {
@@ -854,18 +904,20 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
           }
         }
         if (dartMeta != null) {
-          out.add(m.copyWith(
-            resolution: dartMeta.resolution ?? m.resolution,
-            bandwidth: dartMeta.bandwidth ?? m.bandwidth,
-            estimatedSizeBytes:
-                dartMeta.estimatedSizeBytes ?? m.estimatedSizeBytes,
-            durationSec: dartMeta.durationSec ?? m.durationSec,
-            sizeBytes: dartMeta.sizeBytes ?? m.sizeBytes,
-            metaNote: dartMeta.metaNote ?? m.metaNote,
-            segmentCount: dartMeta.segmentCount > 0
-                ? dartMeta.segmentCount
-                : m.segmentCount,
-          ));
+          out.add(
+            m.copyWith(
+              resolution: dartMeta.resolution ?? m.resolution,
+              bandwidth: dartMeta.bandwidth ?? m.bandwidth,
+              estimatedSizeBytes:
+                  dartMeta.estimatedSizeBytes ?? m.estimatedSizeBytes,
+              durationSec: dartMeta.durationSec ?? m.durationSec,
+              sizeBytes: dartMeta.sizeBytes ?? m.sizeBytes,
+              metaNote: dartMeta.metaNote ?? m.metaNote,
+              segmentCount: dartMeta.segmentCount > 0
+                  ? dartMeta.segmentCount
+                  : m.segmentCount,
+            ),
+          );
           continue;
         }
       }
@@ -891,9 +943,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
       await openInDefaultBrowser(url);
     } on ExternalBrowserFailure catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('无法用默认浏览器打开：${e.message}')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('无法用默认浏览器打开：${e.message}')));
     }
   }
 
@@ -909,8 +960,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
         if (value != null && value.isNotEmpty) {
           await Clipboard.setData(ClipboardData(text: value));
           if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('已复制')));
+            ScaffoldMessenger.of(context)
+                .showSnackBar(const SnackBar(content: Text('已复制')));
           }
         }
       case 'external':
@@ -976,7 +1027,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
 
   String get _cleanPageTitle {
     var t = VideoItem.repairMojibake(_pageTitle);
-    t = t.replaceAll(RegExp(r'\s*[-|]\s*(Hanime1|HanimeOne).*$', caseSensitive: false), '');
+    t = t.replaceAll(
+      RegExp(r'\s*[-|]\s*(Hanime1|HanimeOne).*$', caseSensitive: false),
+      '',
+    );
     return t.trim().isEmpty ? widget.title : t.trim();
   }
 
@@ -993,9 +1047,11 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
       referer: host.isEmpty ? '' : 'https://$host/',
     );
     if (!mounted) return;
-    await Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => PlayerScreen(item: item, store: widget.store),
-    ));
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => PlayerScreen(item: item, store: widget.store),
+      ),
+    );
   }
 
   /// 嗅到的清单里质量最好的那条（分辨率/码率/大小优先）；blob 和下不了的不要。
@@ -1050,7 +1106,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               Navigator.of(context).pop();
             },
           ),
-          title: Text(widget.title, style: const TextStyle(color: Colors.white, fontSize: 15)),
+          title: Text(
+            widget.title,
+            style: const TextStyle(color: Colors.white, fontSize: 15),
+          ),
           actions: [
             IconButton(
               icon: const Icon(Icons.arrow_forward, color: Colors.white),
@@ -1074,8 +1133,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               icon: Badge(
                 isLabelVisible: _translateOn,
                 backgroundColor: Colors.pinkAccent,
-                child: Icon(Icons.translate,
-                    color: _translateOn ? Colors.pinkAccent : Colors.white70),
+                child: Icon(
+                  Icons.translate,
+                  color: _translateOn ? Colors.pinkAccent : Colors.white70,
+                ),
               ),
               tooltip: _translateOn ? '翻译成中文（已开，点一下切回原文）' : '翻译成中文（已关，点一下打开）',
               onPressed: _toggleTranslate,
@@ -1118,7 +1179,9 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                               label: '打开播放页',
                               onPressed: () async {
                                 _accumulated.clear();
-                                await _controller.loadRequest(Uri.parse(playerUrl));
+                                await _controller.loadRequest(
+                                  Uri.parse(playerUrl),
+                                );
                               },
                             ),
                     ),
@@ -1154,8 +1217,9 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                   SourceRegistry.enable(b.id);
                 }
                 if (!mounted) return;
-                final nowDisabled =
-                    !sniffEnabledFor(SourceRegistry.bindingFor(b.id));
+                final nowDisabled = !sniffEnabledFor(
+                  SourceRegistry.bindingFor(b.id),
+                );
                 setState(() {
                   _sniffDisabled = nowDisabled;
                   if (nowDisabled) {
@@ -1173,14 +1237,17 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                   await _bridge.startSession(
                     _currentUrl,
                     SourceRegistry.bindingForHost(
-                        Uri.tryParse(_currentUrl)?.host ?? ''),
+                      Uri.tryParse(_currentUrl)?.host ?? '',
+                    ),
                   );
                 }
                 messenger.showSnackBar(
                   SnackBar(
-                    content: Text(nowDisabled
-                        ? '已停用${b.displayName}的嗅探（回滚）'
-                        : '已恢复${b.displayName}的嗅探'),
+                    content: Text(
+                      nowDisabled
+                          ? '已停用${b.displayName}的嗅探（回滚）'
+                          : '已恢复${b.displayName}的嗅探',
+                    ),
                   ),
                 );
                 if (!nowDisabled) await _sniffVideo();
@@ -1201,8 +1268,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                 return [
                   PopupMenuItem(
                     value: 'toggle-sniff',
-                    child: Text(
-                        b.enabled ? '停用该源嗅探（回滚）' : '恢复该源嗅探'),
+                    child: Text(b.enabled ? '停用该源嗅探（回滚）' : '恢复该源嗅探'),
                   ),
                 ];
               },
@@ -1226,15 +1292,16 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                     child: TextField(
                       controller: _addressController,
                       focusNode: _addressFocus,
-                      style:
-                          const TextStyle(color: Colors.white, fontSize: 14),
+                      style: const TextStyle(color: Colors.white, fontSize: 14),
                       decoration: InputDecoration(
                         hintText: '搜索或输入网址',
                         hintStyle: const TextStyle(color: Colors.white38),
                         filled: true,
                         fillColor: const Color(0xFF2A2A35),
                         contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 8),
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(8),
                           borderSide: BorderSide.none,
@@ -1251,26 +1318,31 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                     tooltip: '搜索引擎（当前：${_engine.displayName}）',
                     onSelected: _switchEngine,
                     itemBuilder: (_) => SearchEngine.values
-                        .map((e) => PopupMenuItem(
-                              value: e,
-                              child: Row(
-                                children: [
-                                  if (e == _engine)
-                                    const Icon(Icons.check, size: 16),
-                                  if (e == _engine)
-                                    const SizedBox(width: 6),
-                                  Text(e.displayName),
-                                ],
-                              ),
-                            ))
+                        .map(
+                          (e) => PopupMenuItem(
+                            value: e,
+                            child: Row(
+                              children: [
+                                if (e == _engine)
+                                  const Icon(Icons.check, size: 16),
+                                if (e == _engine) const SizedBox(width: 6),
+                                Text(e.displayName),
+                              ],
+                            ),
+                          ),
+                        )
                         .toList(),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 8),
+                        horizontal: 8,
+                        vertical: 8,
+                      ),
                       child: Text(
                         _engine.displayName,
                         style: const TextStyle(
-                            color: Colors.white70, fontSize: 13),
+                          color: Colors.white70,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
                   ),
@@ -1282,8 +1354,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               Container(
                 width: double.infinity,
                 color: const Color(0xFF3A2A1A),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 4,
+                ),
                 child: Row(
                   children: [
                     const Expanded(
@@ -1297,8 +1371,11 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                       child: const Text('重试'),
                     ),
                     IconButton(
-                      icon: const Icon(Icons.close,
-                          color: Colors.amber, size: 18),
+                      icon: const Icon(
+                        Icons.close,
+                        color: Colors.amber,
+                        size: 18,
+                      ),
                       tooltip: '关闭',
                       onPressed: () =>
                           setState(() => _searchUnavailable = false),
@@ -1311,20 +1388,29 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               Container(
                 width: double.infinity,
                 color: const Color(0xFF3A2A2A),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
                 child: const Text(
                   '该源嗅探已停用（回滚开关），只当浏览器用',
                   style: TextStyle(color: Colors.orange, fontSize: 12),
                 ),
               ),
-            if (_loading) const LinearProgressIndicator(color: Colors.pinkAccent),
+            if (_loading)
+              const LinearProgressIndicator(color: Colors.pinkAccent),
             if (_mirrorNote.isNotEmpty)
               Container(
                 width: double.infinity,
                 color: const Color(0xFF2A2A35),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: Text(_mirrorNote, style: const TextStyle(color: Colors.amber, fontSize: 12)),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                child: Text(
+                  _mirrorNote,
+                  style: const TextStyle(color: Colors.amber, fontSize: 12),
+                ),
               ),
             // 任务 11：长按 WebView 弹中文菜单（系统英文菜单改不了语言）。
             Expanded(
@@ -1340,7 +1426,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               Container(
                 width: double.infinity,
                 color: const Color(0xFF1F2A1F),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
                 child: Row(
                   children: [
                     Expanded(
@@ -1348,7 +1437,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                         '嗅到 ${_mergedSniffed().length} 个视频${_bestSniffed() == null ? '（浏览器内播放，拿不到地址）' : ''}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white70, fontSize: 13),
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
                     TextButton(
@@ -1387,7 +1479,9 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                           );
                           if (!mounted) return;
                           messenger.showSnackBar(
-                            const SnackBar(content: Text('开始下载，去「我的 · 下载管理」看进度')),
+                            const SnackBar(
+                              content: Text('开始下载，去「我的 · 下载管理」看进度'),
+                            ),
                           );
                         },
                       ),

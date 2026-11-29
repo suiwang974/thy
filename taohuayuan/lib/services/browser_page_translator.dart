@@ -70,7 +70,10 @@ class BrowserPageTranslator {
         if (e is! Map) continue;
         final id = e['id'];
         final text = e['text'];
-        if (id is String && text is String && id.isNotEmpty && text.isNotEmpty) {
+        if (id is String &&
+            text is String &&
+            id.isNotEmpty &&
+            text.isNotEmpty) {
           out.add(PageTextNode(id, text));
         }
       }
@@ -101,14 +104,16 @@ class BrowserPageTranslator {
           .get(
             uri,
             headers: const <String, String>{
-              'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+              'User-Agent':
+                  'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
                   'Chrome/120.0 Mobile Safari/537.36',
             },
           )
-          .timeout(const Duration(seconds: 12));
+          .timeout(PageTranslator.providerTimeout);
       if (response.statusCode != 200) {
         throw BrowserTranslationFailure(
-            'Google 翻译接口返回 HTTP ${response.statusCode}');
+          'Google 翻译接口返回 HTTP ${response.statusCode}',
+        );
       }
       final body = utf8.decode(response.bodyBytes);
       final data = jsonDecode(body);
@@ -159,7 +164,11 @@ class BrowserPageTranslator {
           } on BrowserTranslationFailure {
             // googleapis 不通（国内网络常见），走桃花源自己的 6 接口兜底链。
             try {
-              translated = await PageTranslator.translateOne(text, client: httpClient);
+              translated = await PageTranslator.translateOne(
+                text,
+                client: httpClient,
+                skipProviders: const {'google-gtx'},
+              );
             } on PageTranslationException catch (e) {
               translated = null;
               _lastReason = e.message;

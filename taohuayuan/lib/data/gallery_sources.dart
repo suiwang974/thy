@@ -34,6 +34,7 @@ class GalleryResult {
   final String? error;
   final bool hasNext;
   final int page;
+  final int? totalPages;
   const GalleryResult({
     required this.sourceId,
     required this.sourceName,
@@ -41,6 +42,7 @@ class GalleryResult {
     this.error,
     this.hasNext = false,
     this.page = 1,
+    this.totalPages,
   });
 }
 
@@ -143,7 +145,11 @@ Future<dynamic> _getJson(
   String? referer,
   Map<String, String>? extraHeaders,
 }) async {
-  final body = await _getText(url, referer: referer, extraHeaders: extraHeaders);
+  final body = await _getText(
+    url,
+    referer: referer,
+    extraHeaders: extraHeaders,
+  );
   try {
     return jsonDecode(body);
   } catch (_) {
@@ -189,12 +195,20 @@ class NhentaiGallerySource extends GallerySource {
       // CDN 接口拿不到就用默认的 i1–i4 / t1–t4。
     }
     _imageServers = _imageServers.isEmpty
-        ? ['https://i1.nhentai.net', 'https://i2.nhentai.net',
-           'https://i3.nhentai.net', 'https://i4.nhentai.net']
+        ? [
+            'https://i1.nhentai.net',
+            'https://i2.nhentai.net',
+            'https://i3.nhentai.net',
+            'https://i4.nhentai.net',
+          ]
         : _imageServers;
     _thumbServers = _thumbServers.isEmpty
-        ? ['https://t1.nhentai.net', 'https://t2.nhentai.net',
-           'https://t3.nhentai.net', 'https://t4.nhentai.net']
+        ? [
+            'https://t1.nhentai.net',
+            'https://t2.nhentai.net',
+            'https://t3.nhentai.net',
+            'https://t4.nhentai.net',
+          ]
         : _thumbServers;
   }
 
@@ -216,7 +230,8 @@ class NhentaiGallerySource extends GallerySource {
     return GalleryItem(
       id: '${r['id']}',
       title: _cleanText(
-          (r['english_title'] ?? r['japanese_title'] ?? '${r['id']}') as String),
+        (r['english_title'] ?? r['japanese_title'] ?? '${r['id']}') as String,
+      ),
       subtitle: _cleanText((r['japanese_title'] ?? '') as String),
       cover: thumb.isEmpty ? '' : '$thumbServer/$thumb',
       pageCount: (r['num_pages'] as num?)?.toInt() ?? 0,
@@ -227,11 +242,11 @@ class NhentaiGallerySource extends GallerySource {
   }
 
   GalleryItem _toItem(Map<String, dynamic> r) => parseSearchItem(
-        r,
-        thumbServer: _thumbServers.isEmpty
-            ? 'https://t1.nhentai.net'
-            : _thumbServers[0],
-      );
+    r,
+    thumbServer: _thumbServers.isEmpty
+        ? 'https://t1.nhentai.net'
+        : _thumbServers[0],
+  );
 
   Future<GalleryResult> _listing(String query, String sort, int page) async {
     await _ensureCdn();
@@ -251,6 +266,7 @@ class NhentaiGallerySource extends GallerySource {
       sourceName: name,
       items: items,
       page: page,
+      totalPages: totalPages,
       hasNext: totalPages != null ? page < totalPages : items.isNotEmpty,
     );
   }
@@ -275,7 +291,8 @@ class NhentaiGallerySource extends GallerySource {
     }
     final titleMap = (d['title'] as Map?) ?? const {};
     final title = _cleanText(
-        (titleMap['english'] ?? titleMap['pretty'] ?? '${d['id']}') as String);
+      (titleMap['english'] ?? titleMap['pretty'] ?? '${d['id']}') as String,
+    );
     final tags = (d['tags'] as List?) ?? const [];
     final authors = <String>[];
     final tagNames = <String>[];
@@ -288,21 +305,17 @@ class NhentaiGallerySource extends GallerySource {
     }
     final pages = (d['pages'] as List?) ?? const [];
     final coverPath = ((d['cover'] as Map?)?['path'] ?? '') as String;
-    final thumbPath = ((d['thumbnail'] as Map?)?['path'] ??
-        (d['thumbnail'] ?? '')) as String;
+    final thumbPath =
+        ((d['thumbnail'] as Map?)?['path'] ?? (d['thumbnail'] ?? '')) as String;
     final cover = coverPath.isNotEmpty
         ? '${_thumbServers[0]}/$coverPath'
         : thumbPath.isNotEmpty
-            ? '${_thumbServers[0]}/$thumbPath'
-            : '';
+        ? '${_thumbServers[0]}/$thumbPath'
+        : '';
     // 详情 JSON 没有 tag_ids 时，从 tags 里 type=language 的那条取语言。
     var language = _languageOf((d['tag_ids'] as List?) ?? const []);
     if (language.isEmpty) {
-      const langNames = {
-        'chinese': '中文',
-        'japanese': '日文',
-        'english': '英文',
-      };
+      const langNames = {'chinese': '中文', 'japanese': '日文', 'english': '英文'};
       for (final t in tags.whereType<Map>()) {
         if ((t['type'] ?? '') == 'language') {
           language = langNames[(t['name'] ?? '') as String] ?? '';
@@ -324,9 +337,7 @@ class NhentaiGallerySource extends GallerySource {
     );
     return GalleryDetail(
       item: item,
-      chapters: [
-        GalleryChapter(id: '_', title: '全部', count: item.pageCount),
-      ],
+      chapters: [GalleryChapter(id: '_', title: '全部', count: item.pageCount)],
     );
   }
 
@@ -395,6 +406,9 @@ class XiurenGallerySource extends GallerySource {
       id: '${p['id']}',
       title: title,
       cover: cover,
+      originalUrl: cover,
+      publishedAtMs:
+          DateTime.tryParse('${p['date'] ?? ''}')?.millisecondsSinceEpoch ?? 0,
       tags: tags,
       pageCount: countMatch != null
           ? int.tryParse(countMatch.group(1)!) ?? 0
@@ -429,23 +443,27 @@ class XiurenGallerySource extends GallerySource {
 
   @override
   Future<GalleryResult> search(String query, {int page = 1}) => _listing(
-        Uri.parse('$_api/posts').replace(queryParameters: {
-          'search': query.trim(),
-          'per_page': '20',
-          'page': '$page',
-          '_embed': 'wp:term,wp:featuredmedia',
-        }),
-      );
+    Uri.parse('$_api/posts').replace(
+      queryParameters: {
+        'search': query.trim(),
+        'per_page': '20',
+        'page': '$page',
+        '_embed': 'wp:term,wp:featuredmedia',
+      },
+    ),
+  );
 
   @override
   Future<GalleryResult> home({int page = 1}) => _listing(
-        Uri.parse('$_api/posts').replace(queryParameters: {
-          'per_page': '20',
-          'page': '$page',
-          'orderby': 'date',
-          '_embed': 'wp:term,wp:featuredmedia',
-        }),
-      );
+    Uri.parse('$_api/posts').replace(
+      queryParameters: {
+        'per_page': '20',
+        'page': '$page',
+        'orderby': 'date',
+        '_embed': 'wp:term,wp:featuredmedia',
+      },
+    ),
+  );
 
   @override
   Future<GalleryDetail> detail(String id) async {
@@ -537,14 +555,16 @@ class GelbooruGallerySource extends GallerySource {
       if (src == null || src.isEmpty) continue;
       final cover = _absUrl(src, _base);
       final alt = _cleanText(titleRe.firstMatch(imgTag)?.group(1) ?? '');
-      items.add(GalleryItem(
-        id: postId,
-        title: alt.isEmpty ? 'Gelbooru #$postId' : alt,
-        cover: cover,
-        pageCount: 1,
-        source: 'gelbooru',
-        url: '$_base/index.php?page=post&s=view&id=$postId',
-      ));
+      items.add(
+        GalleryItem(
+          id: postId,
+          title: alt.isEmpty ? 'Gelbooru #$postId' : alt,
+          cover: cover,
+          pageCount: 1,
+          source: 'gelbooru',
+          url: '$_base/index.php?page=post&s=view&id=$postId',
+        ),
+      );
     }
     return items;
   }
@@ -598,11 +618,13 @@ class GelbooruGallerySource extends GallerySource {
     );
     final original = parseOriginalImage(html);
     if (original.isEmpty) throw const GalleryException('Gelbooru 图片不存在');
-    final titleMatch =
-        RegExp(r'<title>(.*?)</title>', dotAll: true).firstMatch(html);
+    final titleMatch = RegExp(
+      r'<title>(.*?)</title>',
+      dotAll: true,
+    ).firstMatch(html);
     var title = titleMatch != null
         ? _cleanText(titleMatch.group(1)!)
-            .replaceAll(RegExp(r'\s*-\s*Image View\s*$'), '')
+              .replaceAll(RegExp(r'\s*-\s*Image View\s*$'), '')
         : '';
     if (title.isEmpty) title = 'Gelbooru #$id';
     final item = GalleryItem(
@@ -672,49 +694,52 @@ class WnacgGallerySource extends GallerySource {
   }
 
   /// 列表页解析（纯函数，供单元测试用 fixture 直接验）。
-  static List<GalleryItem> parseList(String html, {String origin = 'https://www.wnacg.com'}) {
+  static List<GalleryItem> parseList(
+    String html, {
+    String origin = 'https://www.wnacg.com',
+  }) {
     final items = <GalleryItem>[];
     final seen = <String>{};
     // 每张卡以 <li class="li gallary_item"> 开头。
     final blocks = html.split('<li class="li gallary_item">').skip(1);
     for (final block in blocks) {
-      final idMatch = RegExp(r'/photos-index-aid-(\d+)\.html').firstMatch(block);
+      final idMatch = RegExp(r'/photos-index-aid-(\d+)\.html')
+          .firstMatch(block);
       if (idMatch == null) continue;
       final galleryId = idMatch.group(1)!;
       if (!seen.add(galleryId)) continue;
       final imgMatch = RegExp(
-              r'<img[^>]*?(?:data-original|src)="([^"]+)"',
-              caseSensitive: false)
-          .firstMatch(block);
+        r'<img[^>]*?(?:data-original|src)="([^"]+)"',
+        caseSensitive: false,
+      ).firstMatch(block);
       final titleMatch = RegExp(
-              r'<a[^>]*href="/photos-index-aid-\d+\.html"[^>]*title="([^"]*)"',
-              caseSensitive: false)
-          .firstMatch(block);
+        r'<a[^>]*href="/photos-index-aid-\d+\.html"[^>]*title="([^"]*)"',
+        caseSensitive: false,
+      ).firstMatch(block);
       final titleText = RegExp(
-              r'<div class="title">\s*<a[^>]*>(.*?)</a>',
-              caseSensitive: false,
-              dotAll: true)
-          .firstMatch(block);
-      final countMatch =
-          RegExp(r'(\d+)\s*張圖片').firstMatch(block);
+        r'<div class="title">\s*<a[^>]*>(.*?)</a>',
+        caseSensitive: false,
+        dotAll: true,
+      ).firstMatch(block);
+      final countMatch = RegExp(r'(\d+)\s*張圖片').firstMatch(block);
       final title = titleMatch != null
           ? _cleanText(titleMatch.group(1)!)
           : titleText != null
-              ? _cleanText(titleText.group(1)!)
-              : 'WNACG #$galleryId';
-      final cover = imgMatch != null
-          ? _absUrl(imgMatch.group(1)!, origin)
-          : '';
-      items.add(GalleryItem(
-        id: galleryId,
-        title: title.isEmpty ? 'WNACG #$galleryId' : title,
-        cover: cover,
-        pageCount: countMatch != null
-            ? int.tryParse(countMatch.group(1)!) ?? 0
-            : 0,
-        source: 'wnacg',
-        url: '$origin/photos-index-aid-$galleryId.html',
-      ));
+          ? _cleanText(titleText.group(1)!)
+          : 'WNACG #$galleryId';
+      final cover = imgMatch != null ? _absUrl(imgMatch.group(1)!, origin) : '';
+      items.add(
+        GalleryItem(
+          id: galleryId,
+          title: title.isEmpty ? 'WNACG #$galleryId' : title,
+          cover: cover,
+          pageCount: countMatch != null
+              ? int.tryParse(countMatch.group(1)!) ?? 0
+              : 0,
+          source: 'wnacg',
+          url: '$origin/photos-index-aid-$galleryId.html',
+        ),
+      );
     }
     return items;
   }
@@ -722,9 +747,10 @@ class WnacgGallerySource extends GallerySource {
   /// 章节页 mReader.initData({...}) 里的 page_url 数组（纯函数，
   /// 供单元测试用 fixture 直接验）。
   static List<String> parseChapterImageUrls(String html) {
-    final initMatch =
-        RegExp(r'mReader\.initData\(\s*\{', caseSensitive: false)
-            .firstMatch(html);
+    final initMatch = RegExp(
+      r'mReader\.initData\(\s*\{',
+      caseSensitive: false,
+    ).firstMatch(html);
     if (initMatch == null) return const [];
     final start = initMatch.end - 1;
     var depth = 0;
@@ -753,11 +779,14 @@ class WnacgGallerySource extends GallerySource {
     if (depth != 0) return const [];
     final raw = html.substring(start, end + 1);
     final urls = <String>[];
-    final pageUrlMatch = RegExp(r'"page_url"\s*:\s*\[(.*?)\]', dotAll: true)
-        .firstMatch(raw);
+    final pageUrlMatch = RegExp(
+      r'"page_url"\s*:\s*\[(.*?)\]',
+      dotAll: true,
+    ).firstMatch(raw);
     if (pageUrlMatch != null) {
-      for (final m
-          in RegExp(r'"(https?://[^"]+)"').allMatches(pageUrlMatch.group(1)!)) {
+      for (final m in RegExp(
+        r'"(https?://[^"]+)"',
+      ).allMatches(pageUrlMatch.group(1)!)) {
         final url = m.group(1)!;
         if (!urls.contains(url)) urls.add(url);
       }
@@ -765,18 +794,15 @@ class WnacgGallerySource extends GallerySource {
     return urls;
   }
 
-  List<GalleryItem> _parseList(String html) =>
-      parseList(html, origin: _origin);
+  List<GalleryItem> _parseList(String html) => parseList(html, origin: _origin);
 
   @override
   Future<GalleryResult> search(String query, {int page = 1}) async {
     final q = query.trim();
     final path = q.isEmpty
-        ? (page <= 1
-            ? '/albums.html'
-            : '/albums-index-page-$page.html')
+        ? (page <= 1 ? '/albums.html' : '/albums-index-page-$page.html')
         : '/search/?q=${Uri.encodeQueryComponent(q)}'
-            '&f=_all&s=create_time_DESC&syn=yes&p=$page';
+              '&f=_all&s=create_time_DESC&syn=yes&p=$page';
     final html = await _fetch(path);
     final items = _parseList(html);
     return GalleryResult(
@@ -795,36 +821,33 @@ class WnacgGallerySource extends GallerySource {
   Future<GalleryDetail> detail(String id) async {
     final html = await _fetch('/photos-index-aid-$id.html?order=asc&mode=list');
     final titleMatch = RegExp(
-            r'<div class="userwrap">.*?<h2>(.*?)</h2>',
-            caseSensitive: false,
-            dotAll: true)
-        .firstMatch(html);
+      r'<div class="userwrap">.*?<h2>(.*?)</h2>',
+      caseSensitive: false,
+      dotAll: true,
+    ).firstMatch(html);
     final title = titleMatch != null
         ? _cleanText(titleMatch.group(1)!)
         : 'WNACG #$id';
-    final labels = RegExp(
-            r'<label>(.*?)</label>',
-            caseSensitive: false,
-            dotAll: true)
-        .allMatches(html)
-        .map((m) => _cleanText(m.group(1)!))
-        .where((t) => t.isNotEmpty)
-        .toList();
+    final labels =
+        RegExp(r'<label>(.*?)</label>', caseSensitive: false, dotAll: true)
+            .allMatches(html)
+            .map((m) => _cleanText(m.group(1)!))
+            .where((t) => t.isNotEmpty)
+            .toList();
     final countMatch = RegExp(r'(\d+)\s*張圖片').firstMatch(html);
     final item = GalleryItem(
       id: id,
       title: title,
       tags: labels,
-      pageCount:
-          countMatch != null ? int.tryParse(countMatch.group(1)!) ?? 0 : 0,
+      pageCount: countMatch != null
+          ? int.tryParse(countMatch.group(1)!) ?? 0
+          : 0,
       source: id,
       url: '$_origin/photos-index-aid-$id.html',
     );
     return GalleryDetail(
       item: item,
-      chapters: [
-        GalleryChapter(id: '_', title: '全部', count: item.pageCount),
-      ],
+      chapters: [GalleryChapter(id: '_', title: '全部', count: item.pageCount)],
     );
   }
 
@@ -860,8 +883,7 @@ class EHentaiGallerySource extends GallerySource {
   static const _base = 'https://e-hentai.org';
   static const _api = 'https://api.e-hentai.org/api.php';
 
-  Future<List<Map<String, dynamic>>> _gdata(
-      List<List<dynamic>> gidlist) async {
+  Future<List<Map<String, dynamic>>> _gdata(List<List<dynamic>> gidlist) async {
     final headers = <String, String>{
       'User-Agent': _ua,
       'Content-Type': 'application/json',
@@ -869,13 +891,15 @@ class EHentaiGallerySource extends GallerySource {
     late final http.Response res;
     try {
       res = await http
-          .post(Uri.parse(_api),
-              headers: headers,
-              body: jsonEncode({
-                'method': 'gdata',
-                'gidlist': gidlist,
-                'namespace': 1,
-              }))
+          .post(
+            Uri.parse(_api),
+            headers: headers,
+            body: jsonEncode({
+              'method': 'gdata',
+              'gidlist': gidlist,
+              'namespace': 1,
+            }),
+          )
           .timeout(const Duration(seconds: 25));
     } catch (e) {
       throw GalleryException('E-Hentai API 请求失败：$e');
@@ -892,8 +916,7 @@ class EHentaiGallerySource extends GallerySource {
   static List<List<dynamic>> parsePairs(String html) {
     final pairs = <List<dynamic>>[];
     final seen = <int>{};
-    for (final m
-        in RegExp(r'/g/(\d+)/([0-9a-f]{10})').allMatches(html)) {
+    for (final m in RegExp(r'/g/(\d+)/([0-9a-f]{10})').allMatches(html)) {
       final gid = int.tryParse(m.group(1)!);
       if (gid == null || !seen.add(gid)) continue;
       pairs.add([gid, m.group(2)!]);
@@ -915,7 +938,10 @@ class EHentaiGallerySource extends GallerySource {
       id: '$gid/$token',
       title: _cleanText((m['title'] ?? '') as String),
       subtitle: _cleanText((m['title_jpn'] ?? '') as String),
-      cover: ((m['thumb'] ?? '') as String).replaceAll('s.exhentai.org', 'ehgt.org'),
+      cover: ((m['thumb'] ?? '') as String).replaceAll(
+        's.exhentai.org',
+        'ehgt.org',
+      ),
       author: artists.join('、'),
       tags: tags,
       pageCount: (m['filecount'] as num?)?.toInt() ?? 0,
@@ -929,8 +955,8 @@ class EHentaiGallerySource extends GallerySource {
   static List<String> parseImagePageLinks(String html, String gid) {
     final links = <String>[];
     for (final m in RegExp(
-            r'/s/[0-9a-f]{10}/' + RegExp.escape(gid) + r'-(\d+)')
-        .allMatches(html)) {
+      r'/s/[0-9a-f]{10}/' + RegExp.escape(gid) + r'-(\d+)',
+    ).allMatches(html)) {
       final n = int.tryParse(m.group(1)!);
       if (n == null) continue;
       final link = '$_base${m.group(0)!}';
@@ -946,8 +972,7 @@ class EHentaiGallerySource extends GallerySource {
     return _absUrl(_unescapeHtml(m.group(1)!), _base);
   }
 
-  Future<GalleryResult> _fromPairs(
-      List<List<dynamic>> pairs, int page) async {
+  Future<GalleryResult> _fromPairs(List<List<dynamic>> pairs, int page) async {
     if (pairs.isEmpty) {
       return GalleryResult(sourceId: id, sourceName: name, page: page);
     }
@@ -991,15 +1016,13 @@ class EHentaiGallerySource extends GallerySource {
     final gid = int.tryParse(parts[0]);
     if (gid == null) throw const GalleryException('E-Hentai 画廊编号无效');
     final metas = await _gdata([
-      [gid, parts[1]]
+      [gid, parts[1]],
     ]);
     if (metas.isEmpty) throw const GalleryException('E-Hentai 画廊不存在');
     final item = parseMeta(metas[0]);
     return GalleryDetail(
       item: item,
-      chapters: [
-        GalleryChapter(id: '_', title: '全部', count: item.pageCount),
-      ],
+      chapters: [GalleryChapter(id: '_', title: '全部', count: item.pageCount)],
     );
   }
 
@@ -1048,7 +1071,7 @@ class YandereGallerySource extends GallerySource {
   @override
   bool get directCapable => false;
   @override
-  String get statusNote => 'VM 下连不上（2026-11-28 实测 000），待手机验';
+  String get statusNote => '该源暂时不可用';
 
   static const _base = 'https://yande.re';
 
@@ -1064,8 +1087,12 @@ class YandereGallerySource extends GallerySource {
           ? 'yande.re #${p['id']}'
           : tags.take(8).join(' '),
       cover: (p['preview_url'] ?? p['sample_url'] ?? '') as String,
+      originalUrl: (p['file_url'] ?? p['sample_url'] ?? '') as String,
+      width: (p['width'] as num?)?.toInt(),
+      height: (p['height'] as num?)?.toInt(),
       tags: tags,
       pageCount: 1,
+      likes: (p['fav_count'] as num?)?.toInt() ?? 0,
       source: 'yandere',
       url: '$_base/post/show/${p['id']}',
     );
@@ -1080,8 +1107,7 @@ class YandereGallerySource extends GallerySource {
       referer: '$_base/',
     );
     if (data is! List) throw const GalleryException('yande.re 返回的数据无效');
-    final items =
-        data.whereType<Map<String, dynamic>>().map(_toItem).toList();
+    final items = data.whereType<Map<String, dynamic>>().map(_toItem).toList();
     return GalleryResult(
       sourceId: id,
       sourceName: name,
@@ -1096,8 +1122,7 @@ class YandereGallerySource extends GallerySource {
       _listing(query.trim(), page);
 
   @override
-  Future<GalleryResult> home({int page = 1}) =>
-      _listing('order:score', page);
+  Future<GalleryResult> home({int page = 1}) => _listing('order:score', page);
 
   @override
   Future<GalleryDetail> detail(String id) async {
@@ -1157,7 +1182,7 @@ class DanbooruGallerySource extends GallerySource {
   @override
   bool get directCapable => false;
   @override
-  String get statusNote => 'VM 下连不上（2026-11-28 实测 000），待手机验';
+  String get statusNote => '该源暂时不可用';
 
   static const _api = 'https://danbooru.donmai.us';
   static const _uaDan = 'HentaiPark (Danbooru image source)';
@@ -1180,16 +1205,21 @@ class DanbooruGallerySource extends GallerySource {
         .split(RegExp(r'\s+'))
         .where((t) => t.isNotEmpty)
         .toList();
-    final title = [...characters, ...copyright]
-        .map((t) => t.replaceAll('_', ' '))
-        .join('、');
+    final title = [
+      ...characters,
+      ...copyright,
+    ].map((t) => t.replaceAll('_', ' ')).join('、');
     return GalleryItem(
       id: '${p['id']}',
       title: title.isEmpty ? 'Danbooru ${p['id']}' : title,
       cover: (p['preview_file_url'] ?? p['large_file_url'] ?? '') as String,
+      originalUrl: (p['file_url'] ?? p['large_file_url'] ?? '') as String,
+      width: (p['image_width'] as num?)?.toInt(),
+      height: (p['image_height'] as num?)?.toInt(),
       author: artist.map((t) => t.replaceAll('_', ' ')).join('、'),
       tags: [...artist, ...characters, ...copyright, ...general],
       pageCount: 1,
+      likes: (p['fav_count'] as num?)?.toInt() ?? 0,
       source: 'danbooru',
       url: '$_api/posts/${p['id']}',
     );
@@ -1237,8 +1267,7 @@ class DanbooruGallerySource extends GallerySource {
       _listing(query.trim(), page);
 
   @override
-  Future<GalleryResult> home({int page = 1}) =>
-      _listing('order:rank', page);
+  Future<GalleryResult> home({int page = 1}) => _listing('order:rank', page);
 
   @override
   Future<GalleryDetail> detail(String id) async {
@@ -1299,10 +1328,9 @@ class JmGallerySource extends GallerySource {
   @override
   bool get directCapable => false;
   @override
-  String get statusNote => '直连被拦（VM 下 403），图片需解密还原，待隐藏 WebView 管线（批次 E）';
+  String get statusNote => '该源暂时不可用';
 
-  static const _pending =
-      '禁漫天堂直连被拦（VM 下 403），且图片需解密还原，待隐藏 WebView 管线（批次 E）做好后再接';
+  static const _pending = '该源暂时不可用，请稍后重试';
 
   @override
   Future<GalleryResult> search(String query, {int page = 1}) async {
@@ -1330,15 +1358,15 @@ class JmGallerySource extends GallerySource {
 
 /// 全部图集源：中文站优先，再加 nhentai、E-Hentai、Danbooru 系。
 List<GallerySource> allGallerySources() => [
-      NhentaiGallerySource(),
-      WnacgGallerySource(),
-      JmGallerySource(),
-      XiurenGallerySource(),
-      EHentaiGallerySource(),
-      DanbooruGallerySource(),
-      GelbooruGallerySource(),
-      YandereGallerySource(),
-    ];
+  NhentaiGallerySource(),
+  WnacgGallerySource(),
+  JmGallerySource(),
+  XiurenGallerySource(),
+  EHentaiGallerySource(),
+  DanbooruGallerySource(),
+  GelbooruGallerySource(),
+  YandereGallerySource(),
+];
 
 /// 按分区取源：本子（同人志/漫画）、美图（写真/插画）、CG。
 List<GallerySource> gallerySourcesByCategory(GalleryCategory category) {

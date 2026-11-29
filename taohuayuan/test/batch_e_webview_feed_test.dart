@@ -70,13 +70,13 @@ void main() {
         id: 'niacg-1',
         title: 'test',
         source: 'niacg',
-        pageUrl: 'https://www.niacg.com/showinfo-21-1-0.html',
+        pageUrl: 'https://www.xpicvid.org/showinfo-21-1-0.html',
       ),
     );
     expect(media?.url, 'https://media.example/video.mp4');
     expect(
       media?.headers['Referer'],
-      'https://www.niacg.com/showinfo-21-1-0.html',
+      'https://www.xpicvid.org/showinfo-21-1-0.html',
     );
     expect(session.sniffs, 1);
   });
@@ -129,7 +129,7 @@ void main() {
       expect(niacg.items.first.author, 'AlphaG');
       expect(
         niacg.items.first.pageUrl,
-        'https://www.niacg.com/showinfo-21-123456-0.html',
+        'https://www.xpicvid.org/showinfo-21-123456-0.html',
       );
 
       final lianzu = await runner.search(Lianzu11Source(), '足');
@@ -158,7 +158,7 @@ void main() {
       );
       final r = await runner.fetchFeed(NiacgSource());
       expect(r.items.length, 2);
-      expect(session.loaded.single, 'https://www.niacg.com/');
+      expect(session.loaded.single, 'https://www.xpicvid.org/');
     });
 
     test('年龄确认页自动点击后拿到真页面；验证页特征识别', () async {

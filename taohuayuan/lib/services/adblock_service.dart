@@ -41,93 +41,165 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 优先于拦截；
 /// - 其余按「域名及父域名后缀」匹配（`||ads.example.com^` 拦掉它全部子域名）。
 class AdblockService {
-AdblockService._();
-static final AdblockService instance = AdblockService._();
+  AdblockService._();
+  static final AdblockService instance = AdblockService._();
 
-static const _prefsLastUpdated = 'taohuayuan_adblock_updated';
-static const _prefsEnabled = 'taohuayuan_adblock_enabled_sources';
-static const _prefsDisabled = 'taohuayuan_adblock_disabled_sources';
-static const _hostsFile = 'adblock-hosts.txt';
-static const _autoUpdateInterval = Duration(days: 7);
+  static const _prefsLastUpdated = 'taohuayuan_adblock_updated';
+  static const _prefsEnabled = 'taohuayuan_adblock_enabled_sources';
+  static const _prefsDisabled = 'taohuayuan_adblock_disabled_sources';
+  static const _hostsFile = 'adblock-hosts.txt';
+  static const _autoUpdateInterval = Duration(days: 7);
 
-/// 本 App 的 10 个源站域名：站内 cosmetic 规则只留这些站的；
-/// 更新时解析也只收这些站的站内规则。
-static const appHosts = {
-'eporner.com',
-'rule34video.com',
-'xvideos.com',
-'xhamster.com',
-'pornhub.com',
-'spankbang.com',
-'niacg.com',
-'lianzu11.com',
-'hanime1.me',
-'hanimeone.me',
-};
+  /// 本 App 的 10 个源站域名：站内 cosmetic 规则只留这些站的；
+  /// 更新时解析也只收这些站的站内规则。
+  static const appHosts = {
+    'eporner.com',
+    'rule34video.com',
+    'xvideos.com',
+    'xhamster.com',
+    'pornhub.com',
+    'spankbang.com',
+    'xpicvid.org',
+    'lianzu11.com',
+    'hanime1.me',
+    'hanimeone.me',
+  };
 
-/// 1DM 备份里的规则源（2026-11-09 备份原文：名字、URL、启用状态）。
-/// 启用状态默认跟备份一致；用户可以在「我的」里开关。
-static const kFilterSources = [
-('1DM filters', 'https://www.apps2sd.info/idm/filters.txt', true),
-('EasyList', 'https://easylist.to/easylist/easylist.txt', true),
-('uBlock filters',
-'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt', true),
-('AdGuard Base filter',
-'https://filters.adtidy.org/extension/ublock/filters/2_without_easylist.txt', true),
-('EasyPrivacy', 'https://easylist.to/easylist/easyprivacy.txt', true),
-("Peter Lowe's Ad and tracking server list",
-'https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=1&mimetype=plaintext', true),
-('AakList (Anti-Adblock Killer)',
-'https://raw.githubusercontent.com/reek/anti-adblock-killer/master/anti-adblock-killer-filters.txt', true),
-('Adblock Warning Removal List',
-'https://easylist-downloads.adblockplus.org/antiadblockfilters.txt', true),
-('uBlock filters – Unbreak',
-'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt', true),
-('AdGuard Mobile Ads filter',
-'https://filters.adtidy.org/extension/ublock/filters/11.txt', true),
-('uBlock filters – Resource abuse',
-'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/resource-abuse.txt', true),
-('AdGuard Annoyances',
-'https://filters.adtidy.org/extension/ublock/filters/14.txt', true),
-("Fanboy's Annoyance List", 'https://secure.fanboy.co.nz/fanboy-annoyance.txt', true),
-('uBlock filters – Annoyances',
-'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances.txt', true),
-("Fanboy's Indian filter", 'https://secure.fanboy.co.nz/fanboy-indian.txt', true),
-('AdGuard Turkish filter', 'https://filters.adtidy.org/windows/filters/13.txt?id=13', true),
-('ABPindo Indonesian filter',
-'https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt', true),
-('AdGuard Russian filter', 'https://filters.adtidy.org/windows/filters/1.txt?id=1', true),
-('AdGuard Spanish/Portuguese filter',
-'https://filters.adtidy.org/extension/ublock/filters/9.txt', true),
-('EasyList German filter', 'https://easylist-downloads.adblockplus.org/easylistgermany.txt', true),
-('OISD Abp Full', 'https://abp.oisd.nl', true),
-('FFAdblock (Anti-Adblock Killer)',
-'https://raw.githubusercontent.com/bogachenko/fuckfuckadblock/master/fuckfuckadblock.txt', true),
-('uBlock filters – Badware risks',
-'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt', false),
-('uBlock filters – Privacy',
-'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt', false),
-('Online Malicious URL Blocklist',
-'https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt', false),
-('Easylist Cookie List', 'https://secure.fanboy.co.nz/fanboy-cookiemonster.txt', false),
-('1Hosts (Lite)', 'https://badmojr.github.io/1Hosts/Lite/hosts.txt', false),
-];
+  /// 1DM 备份里的规则源（2026-11-09 备份原文：名字、URL、启用状态）。
+  /// 启用状态默认跟备份一致；用户可以在「我的」里开关。
+  static const kFilterSources = [
+    ('1DM filters', 'https://www.apps2sd.info/idm/filters.txt', true),
+    ('EasyList', 'https://easylist.to/easylist/easylist.txt', true),
+    (
+      'uBlock filters',
+      'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt',
+      true,
+    ),
+    (
+      'AdGuard Base filter',
+      'https://filters.adtidy.org/extension/ublock/filters/2_without_easylist.txt',
+      true,
+    ),
+    ('EasyPrivacy', 'https://easylist.to/easylist/easyprivacy.txt', true),
+    (
+      "Peter Lowe's Ad and tracking server list",
+      'https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=1&mimetype=plaintext',
+      true,
+    ),
+    (
+      'AakList (Anti-Adblock Killer)',
+      'https://raw.githubusercontent.com/reek/anti-adblock-killer/master/anti-adblock-killer-filters.txt',
+      true,
+    ),
+    (
+      'Adblock Warning Removal List',
+      'https://easylist-downloads.adblockplus.org/antiadblockfilters.txt',
+      true,
+    ),
+    (
+      'uBlock filters – Unbreak',
+      'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt',
+      true,
+    ),
+    (
+      'AdGuard Mobile Ads filter',
+      'https://filters.adtidy.org/extension/ublock/filters/11.txt',
+      true,
+    ),
+    (
+      'uBlock filters – Resource abuse',
+      'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/resource-abuse.txt',
+      true,
+    ),
+    (
+      'AdGuard Annoyances',
+      'https://filters.adtidy.org/extension/ublock/filters/14.txt',
+      true,
+    ),
+    (
+      "Fanboy's Annoyance List",
+      'https://secure.fanboy.co.nz/fanboy-annoyance.txt',
+      true,
+    ),
+    (
+      'uBlock filters – Annoyances',
+      'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances.txt',
+      true,
+    ),
+    (
+      "Fanboy's Indian filter",
+      'https://secure.fanboy.co.nz/fanboy-indian.txt',
+      true,
+    ),
+    (
+      'AdGuard Turkish filter',
+      'https://filters.adtidy.org/windows/filters/13.txt?id=13',
+      true,
+    ),
+    (
+      'ABPindo Indonesian filter',
+      'https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt',
+      true,
+    ),
+    (
+      'AdGuard Russian filter',
+      'https://filters.adtidy.org/windows/filters/1.txt?id=1',
+      true,
+    ),
+    (
+      'AdGuard Spanish/Portuguese filter',
+      'https://filters.adtidy.org/extension/ublock/filters/9.txt',
+      true,
+    ),
+    (
+      'EasyList German filter',
+      'https://easylist-downloads.adblockplus.org/easylistgermany.txt',
+      true,
+    ),
+    ('OISD Abp Full', 'https://abp.oisd.nl', true),
+    (
+      'FFAdblock (Anti-Adblock Killer)',
+      'https://raw.githubusercontent.com/bogachenko/fuckfuckadblock/master/fuckfuckadblock.txt',
+      true,
+    ),
+    (
+      'uBlock filters – Badware risks',
+      'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt',
+      false,
+    ),
+    (
+      'uBlock filters – Privacy',
+      'https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt',
+      false,
+    ),
+    (
+      'Online Malicious URL Blocklist',
+      'https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt',
+      false,
+    ),
+    (
+      'Easylist Cookie List',
+      'https://secure.fanboy.co.nz/fanboy-cookiemonster.txt',
+      false,
+    ),
+    ('1Hosts (Lite)', 'https://badmojr.github.io/1Hosts/Lite/hosts.txt', false),
+  ];
 
-Set<String> _hosts = {};
-Set<String> _hotHosts = {};
-Set<String> _allowHosts = {};
-List<String> _cosmetic = [];
-bool _ready = false;
-int _seedHostCount = 0;
-DateTime? _lastUpdated;
-// 每个源上次更新的结果（源名 -> 状态文案），「我的」里显示。
-final Map<String, String> sourceStatus = {};
+  Set<String> _hosts = {};
+  Set<String> _hotHosts = {};
+  Set<String> _allowHosts = {};
+  List<String> _cosmetic = [];
+  bool _ready = false;
+  int _seedHostCount = 0;
+  DateTime? _lastUpdated;
+  // 每个源上次更新的结果（源名 -> 状态文案），「我的」里显示。
+  final Map<String, String> sourceStatus = {};
 
-bool get isReady => _ready;
-int get blockedHostCount => _hosts.length;
-int get hotHostCount => _hotHosts.length;
-int get seedHostCount => _seedHostCount;
-DateTime? get lastUpdated => _lastUpdated;
+  bool get isReady => _ready;
+  int get blockedHostCount => _hosts.length;
+  int get hotHostCount => _hotHosts.length;
+  int get seedHostCount => _seedHostCount;
+  DateTime? get lastUpdated => _lastUpdated;
 
   /// 供单元测试用：直接装入解析好的规则，不走 asset/文件/网络。
   @visibleForTesting
@@ -145,124 +217,134 @@ DateTime? get lastUpdated => _lastUpdated;
     _ready = true;
   }
 
-/// 启动时调一次：先读种子（离线可用），再读本地已更新过的全量文件；
-/// 超过 7 天没更新就后台拉一次（不阻塞启动，失败不报错）。
-Future<void> init() async {
-await _loadSeed();
-await _loadCachedUpdate();
-_ready = true;
-final prefs = await SharedPreferences.getInstance();
-final ms = prefs.getInt(_prefsLastUpdated)?? 0;
-_lastUpdated = ms > 0? DateTime.fromMillisecondsSinceEpoch(ms): null;
-if (_lastUpdated == null ||
-DateTime.now().difference(_lastUpdated!) > _autoUpdateInterval) {
-unawaited(updateRules().then((_) {}).catchError((_) {}));
-}
-}
+  /// 启动时调一次：先读种子（离线可用），再读本地已更新过的全量文件；
+  /// 超过 7 天没更新就后台拉一次（不阻塞启动，失败不报错）。
+  Future<void> init() async {
+    await _loadSeed();
+    await _loadCachedUpdate();
+    _ready = true;
+    final prefs = await SharedPreferences.getInstance();
+    final ms = prefs.getInt(_prefsLastUpdated) ?? 0;
+    _lastUpdated = ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms) : null;
+    if (_lastUpdated == null ||
+        DateTime.now().difference(_lastUpdated!) > _autoUpdateInterval) {
+      unawaited(updateRules().then((_) {}).catchError((_) {}));
+    }
+  }
 
-Future<void> _loadSeed() async {
-try {
-final raw = await rootBundle.loadString('assets/adblock-seed.json');
-final data = jsonDecode(raw) as Map<String, dynamic>;
-_hosts = ((data['hosts'] as List?)?? []).map((e) => e.toString()).toSet();
-_hotHosts = ((data['hotHosts'] as List?)?? []).map((e) => e.toString()).toSet();
-_allowHosts =
-((data['allowHosts'] as List?)?? []).map((e) => e.toString()).toSet();
-_cosmetic = ((data['cosmetic'] as List?)?? []).map((e) => e.toString()).toList();
-_seedHostCount = _hosts.length;
-} catch (_) {
-_hosts = {};
-_hotHosts = {};
-_allowHosts = {};
-_cosmetic = [];
-}
-}
+  Future<void> _loadSeed() async {
+    try {
+      final raw = await rootBundle.loadString('assets/adblock-seed.json');
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      _hosts = ((data['hosts'] as List?) ?? [])
+          .map((e) => e.toString())
+          .toSet();
+      _hotHosts = ((data['hotHosts'] as List?) ?? [])
+          .map((e) => e.toString())
+          .toSet();
+      _allowHosts = ((data['allowHosts'] as List?) ?? [])
+          .map((e) => e.toString())
+          .toSet();
+      _cosmetic = ((data['cosmetic'] as List?) ?? [])
+          .map((e) => e.toString())
+          .toList();
+      _seedHostCount = _hosts.length;
+    } catch (_) {
+      _hosts = {};
+      _hotHosts = {};
+      _allowHosts = {};
+      _cosmetic = [];
+    }
+  }
 
-Future<File> _hostsCacheFile() async {
-final dir = await getApplicationDocumentsDirectory();
-return File('${dir.path}/$_hostsFile');
-}
+  Future<File> _hostsCacheFile() async {
+    final dir = await getApplicationDocumentsDirectory();
+    return File('${dir.path}/$_hostsFile');
+  }
 
-Future<void> _loadCachedUpdate() async {
-try {
-final f = await _hostsCacheFile();
-if (!await f.exists()) return;
-final lines = await f.readAsLines();
-if (lines.isEmpty) return;
-_hosts = {..._hosts,...lines.map((e) => e.trim()).where((e) => e.isNotEmpty)};
-} catch (_) {}
-}
+  Future<void> _loadCachedUpdate() async {
+    try {
+      final f = await _hostsCacheFile();
+      if (!await f.exists()) return;
+      final lines = await f.readAsLines();
+      if (lines.isEmpty) return;
+      _hosts = {
+        ..._hosts,
+        ...lines.map((e) => e.trim()).where((e) => e.isNotEmpty),
+      };
+    } catch (_) {}
+  }
 
-/// 某个源开没开（默认跟 1DM 备份一致）。
-Future<bool> isSourceEnabled(String name) async {
-final prefs = await SharedPreferences.getInstance();
-final disabled = prefs.getStringList(_prefsDisabled)?? [];
-if (disabled.contains(name)) return false;
-final enabled = prefs.getStringList(_prefsEnabled)?? [];
-if (enabled.contains(name)) return true;
-final found = kFilterSources.where((s) => s.$1 == name).toList();
-return found.isEmpty? true: found.first.$3;
-}
+  /// 某个源开没开（默认跟 1DM 备份一致）。
+  Future<bool> isSourceEnabled(String name) async {
+    final prefs = await SharedPreferences.getInstance();
+    final disabled = prefs.getStringList(_prefsDisabled) ?? [];
+    if (disabled.contains(name)) return false;
+    final enabled = prefs.getStringList(_prefsEnabled) ?? [];
+    if (enabled.contains(name)) return true;
+    final found = kFilterSources.where((s) => s.$1 == name).toList();
+    return found.isEmpty ? true : found.first.$3;
+  }
 
-Future<void> setSourceEnabled(String name, bool enabled) async {
-final prefs = await SharedPreferences.getInstance();
-final disabled = (prefs.getStringList(_prefsDisabled)?? []).toSet();
-final enabledList = (prefs.getStringList(_prefsEnabled)?? []).toSet();
-if (enabled) {
-disabled.remove(name);
-enabledList.add(name);
-} else {
-enabledList.remove(name);
-disabled.add(name);
-}
-await prefs.setStringList(_prefsDisabled, disabled.toList());
-await prefs.setStringList(_prefsEnabled, enabledList.toList());
-}
+  Future<void> setSourceEnabled(String name, bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    final disabled = (prefs.getStringList(_prefsDisabled) ?? []).toSet();
+    final enabledList = (prefs.getStringList(_prefsEnabled) ?? []).toSet();
+    if (enabled) {
+      disabled.remove(name);
+      enabledList.add(name);
+    } else {
+      enabledList.remove(name);
+      disabled.add(name);
+    }
+    await prefs.setStringList(_prefsDisabled, disabled.toList());
+    await prefs.setStringList(_prefsEnabled, enabledList.toList());
+  }
 
-/// 是否拦这个域名（第一方豁免：host 是 firstPartyHost 本身或其子域名就不拦）。
-/// allowHosts（播放器白名单）优先于拦截。
-bool isBlockedHost(String host, {String? firstPartyHost}) {
-final h = host.toLowerCase().trim();
-if (h.isEmpty) return false;
-if (firstPartyHost!= null && firstPartyHost.isNotEmpty) {
-final fp = firstPartyHost.toLowerCase();
-if (h == fp || h.endsWith('.$fp')) return false;
-}
-if (_matchesSuffix(h, _allowHosts)) return false;
-return _matchesSuffix(h, _hosts);
-}
+  /// 是否拦这个域名（第一方豁免：host 是 firstPartyHost 本身或其子域名就不拦）。
+  /// allowHosts（播放器白名单）优先于拦截。
+  bool isBlockedHost(String host, {String? firstPartyHost}) {
+    final h = host.toLowerCase().trim();
+    if (h.isEmpty) return false;
+    if (firstPartyHost != null && firstPartyHost.isNotEmpty) {
+      final fp = firstPartyHost.toLowerCase();
+      if (h == fp || h.endsWith('.$fp')) return false;
+    }
+    if (_matchesSuffix(h, _allowHosts)) return false;
+    return _matchesSuffix(h, _hosts);
+  }
 
-/// 是否拦这个 URL（第一方豁免同上；解析不出 host 的不拦）。
-bool isBlockedUrl(String url, {String? firstPartyHost}) {
-final host = Uri.tryParse(url)?.host?? '';
-if (host.isEmpty) return false;
-return isBlockedHost(host, firstPartyHost: firstPartyHost);
-}
+  /// 是否拦这个 URL（第一方豁免同上；解析不出 host 的不拦）。
+  bool isBlockedUrl(String url, {String? firstPartyHost}) {
+    final host = Uri.tryParse(url)?.host ?? '';
+    if (host.isEmpty) return false;
+    return isBlockedHost(host, firstPartyHost: firstPartyHost);
+  }
 
-static bool _matchesSuffix(String host, Set<String> set) {
-var h = host;
-while (true) {
-if (set.contains(h)) return true;
-final dot = h.indexOf('.');
-if (dot < 0) return false;
-h = h.substring(dot + 1);
-}
-}
+  static bool _matchesSuffix(String host, Set<String> set) {
+    var h = host;
+    while (true) {
+      if (set.contains(h)) return true;
+      final dot = h.indexOf('.');
+      if (dot < 0) return false;
+      h = h.substring(dot + 1);
+    }
+  }
 
-/// 注入到 WebView 的 JS（每次页面加载后跑一次）：
-/// - 按 ## 选择器藏广告元素（MutationObserver 跟踪后加载的）；
-/// - fetch/XHR 发往 hotHosts 里的域名直接 abort（同步判定，不等网络）；
-/// - window.open 到广告域名的直接拦掉（弹窗广告）。
-/// 注意：JS 里只带 hotHosts（多源交集的小集合），全量 hosts 只在 Dart 层
-/// 拦顶层跳转用；首屏 HTML 里内嵌的广告子资源在注入前可能已经发出去了，
-/// 这是 webview_flutter 做不到原生拦截的上限（见类注释）。
-String get injectionJs {
-final hot = _hotHosts.map((h) => "'$h'").join(',');
-final css = _cosmetic
-.map((s) => s.replaceAll("'", "\\'"))
-.map((s) => "$s{display:none!important}")
-.join('\n');
-return '''
+  /// 注入到 WebView 的 JS（每次页面加载后跑一次）：
+  /// - 按 ## 选择器藏广告元素（MutationObserver 跟踪后加载的）；
+  /// - fetch/XHR 发往 hotHosts 里的域名直接 abort（同步判定，不等网络）；
+  /// - window.open 到广告域名的直接拦掉（弹窗广告）。
+  /// 注意：JS 里只带 hotHosts（多源交集的小集合），全量 hosts 只在 Dart 层
+  /// 拦顶层跳转用；首屏 HTML 里内嵌的广告子资源在注入前可能已经发出去了，
+  /// 这是 webview_flutter 做不到原生拦截的上限（见类注释）。
+  String get injectionJs {
+    final hot = _hotHosts.map((h) => "'$h'").join(',');
+    final css = _cosmetic
+        .map((s) => s.replaceAll("'", "\\'"))
+        .map((s) => "$s{display:none!important}")
+        .join('\n');
+    return '''
 (function(){
 try {
 var blocked = new Set([$hot]);
@@ -299,57 +381,65 @@ hide();
 } catch(e){}
 })();
 ''';
-}
+  }
 
-/// 拉取全部启用的源并更新（手动点「更新规则」或启动时过期自动拉）。
-/// 逐源记状态（成功多少条 / 失败原因），失败的源不影响其他源；
-/// 返回 (成功源数, 失败源数, 新增拦截域名数)。
-Future<({int ok, int failed, int added})> updateRules() async {
-var ok = 0;
-var failed = 0;
-final merged = <String>{..._hosts};
-final extraCosmetic = <String>[];
-final before = merged.length;
-for (final (name, url, _) in kFilterSources) {
-if (!await isSourceEnabled(name)) continue;
-try {
-final res = await http
-.get(Uri.parse(url), headers: {'User-Agent': 'TaohuayuanAdblock/1.0'})
-.timeout(const Duration(seconds: 20));
-if (res.statusCode!= 200) {
-sourceStatus[name] = '失败：HTTP ${res.statusCode}';
-failed++;
-continue;
-}
-final parsed = await compute(_parseFilterText, res.body);
-merged.addAll(parsed.hosts);
-_allowHosts.addAll(parsed.allow);
-for (final c in parsed.cosmetic) {
-if (extraCosmetic.length < 500 &&!extraCosmetic.contains(c)) {
-extraCosmetic.add(c);
-}
-}
-sourceStatus[name] = '已更新：${parsed.hosts.length} 条域名';
-ok++;
-} catch (e) {
-sourceStatus[name] = '失败：${e.toString().split('\n').first}';
-failed++;
-}
-}
-if (ok > 0) {
-_hosts = merged;
-if (extraCosmetic.isNotEmpty) _cosmetic = [..._cosmetic,...extraCosmetic];
-try {
-final f = await _hostsCacheFile();
-final sorted = merged.toList()..sort();
-await f.writeAsString(sorted.join('\n'));
-} catch (_) {}
-_lastUpdated = DateTime.now();
-final prefs = await SharedPreferences.getInstance();
-await prefs.setInt(_prefsLastUpdated, _lastUpdated!.millisecondsSinceEpoch);
-}
-return (ok: ok, failed: failed, added: merged.length - before);
-}
+  /// 拉取全部启用的源并更新（手动点「更新规则」或启动时过期自动拉）。
+  /// 逐源记状态（成功多少条 / 失败原因），失败的源不影响其他源；
+  /// 返回 (成功源数, 失败源数, 新增拦截域名数)。
+  Future<({int ok, int failed, int added})> updateRules() async {
+    var ok = 0;
+    var failed = 0;
+    final merged = <String>{..._hosts};
+    final extraCosmetic = <String>[];
+    final before = merged.length;
+    for (final (name, url, _) in kFilterSources) {
+      if (!await isSourceEnabled(name)) continue;
+      try {
+        final res = await http
+            .get(
+              Uri.parse(url),
+              headers: {'User-Agent': 'TaohuayuanAdblock/1.0'},
+            )
+            .timeout(const Duration(seconds: 20));
+        if (res.statusCode != 200) {
+          sourceStatus[name] = '失败：HTTP ${res.statusCode}';
+          failed++;
+          continue;
+        }
+        final parsed = await compute(_parseFilterText, res.body);
+        merged.addAll(parsed.hosts);
+        _allowHosts.addAll(parsed.allow);
+        for (final c in parsed.cosmetic) {
+          if (extraCosmetic.length < 500 && !extraCosmetic.contains(c)) {
+            extraCosmetic.add(c);
+          }
+        }
+        sourceStatus[name] = '已更新：${parsed.hosts.length} 条域名';
+        ok++;
+      } catch (e) {
+        sourceStatus[name] = '失败：${e.toString().split('\n').first}';
+        failed++;
+      }
+    }
+    if (ok > 0) {
+      _hosts = merged;
+      if (extraCosmetic.isNotEmpty) {
+        _cosmetic = [..._cosmetic, ...extraCosmetic];
+      }
+      try {
+        final f = await _hostsCacheFile();
+        final sorted = merged.toList()..sort();
+        await f.writeAsString(sorted.join('\n'));
+      } catch (_) {}
+      _lastUpdated = DateTime.now();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(
+        _prefsLastUpdated,
+        _lastUpdated!.millisecondsSinceEpoch,
+      );
+    }
+    return (ok: ok, failed: failed, added: merged.length - before);
+  }
 }
 
 /// 供单元测试直接验 + compute 后台解析用：一段规则文本 -> 域名/白名单/隐藏选择器。
@@ -360,66 +450,68 @@ return (ok: ok, failed: failed, added: merged.length - before);
 /// - `##+js` 脚本注入、`#$#` 等高级语法不支持（WebView 注入跑不了 uBO 脚本）；
 /// - 通配符、带路径/参数的规则不要（域名拦截器吃不了）。
 ({Set<String> hosts, Set<String> allow, List<String> cosmetic}) parseFilterText(
-String text) {
-final hosts = <String>{};
-final allow = <String>{};
-final cosmetic = <String>[];
-bool hostOk(String h) {
-h = h.trim().toLowerCase();
-if (h.isEmpty || h.contains('*') || h.contains('/') || h.contains('?')) {
-return false;
-}
-if (h.startsWith('.') || h.endsWith('.') || h.contains('..')) return false;
-if (!RegExp(r'^[a-z0-9._-]+$').hasMatch(h)) return false;
-return h.contains('.');
-}
+  String text,
+) {
+  final hosts = <String>{};
+  final allow = <String>{};
+  final cosmetic = <String>[];
+  bool hostOk(String h) {
+    h = h.trim().toLowerCase();
+    if (h.isEmpty || h.contains('*') || h.contains('/') || h.contains('?')) {
+      return false;
+    }
+    if (h.startsWith('.') || h.endsWith('.') || h.contains('..')) return false;
+    if (!RegExp(r'^[a-z0-9._-]+$').hasMatch(h)) return false;
+    return h.contains('.');
+  }
 
-for (final raw in text.split('\n')) {
-final line = raw.trim();
-if (line.isEmpty || line.startsWith('!') || line.startsWith('[')) continue;
-if (line.contains('##')) {
-final idx = line.indexOf('##');
-final left = line.substring(0, idx);
-final sel = line.substring(idx + 2).trim();
-if (sel.isEmpty || sel.contains('+js') || sel.startsWith('#')) continue;
-if (sel.length > 120 || sel.contains('{')) continue;
-if (left.isEmpty) {
-if (cosmetic.length < 1500) cosmetic.add(sel);
-} else {
-for (final d in left.split(RegExp(r'[,\s]+'))) {
-final dom = d.trim().toLowerCase().replaceAll(RegExp(r'^~+'), '');
-if (AdblockService.appHosts.contains(dom) ||
-AdblockService.appHosts.any((a) => dom.endsWith('.$a'))) {
-if (cosmetic.length < 2000) cosmetic.add(sel);
-break;
-}
-}
-}
-continue;
-}
-if (line.startsWith('@@')) {
-final m = RegExp(r'@@\|\|([^/^$*]+)').firstMatch(line);
-if (m!= null && hostOk(m.group(1)!)) allow.add(m.group(1)!.toLowerCase());
-continue;
-}
-if (line.startsWith('||')) {
-var rest = line.substring(2);
-if (rest.contains('\$')) {
-final parts = rest.split('\$');
-rest = parts.first;
-if (parts.skip(1).join('\$').contains('domain=')) continue;
-}
-final host = RegExp(r'^[^/^]+').firstMatch(rest)?.group(0)?? '';
-if (hostOk(host)) hosts.add(host.toLowerCase());
-continue;
-}
-final m = RegExp(r'^(?:127\.0\.0\.1|0\.0\.0\.0)\s+(\S+)').firstMatch(line);
-if (m!= null && hostOk(m.group(1)!)) hosts.add(m.group(1)!.toLowerCase());
-}
-return (hosts: hosts, allow: allow, cosmetic: cosmetic);
+  for (final raw in text.split('\n')) {
+    final line = raw.trim();
+    if (line.isEmpty || line.startsWith('!') || line.startsWith('[')) continue;
+    if (line.contains('##')) {
+      final idx = line.indexOf('##');
+      final left = line.substring(0, idx);
+      final sel = line.substring(idx + 2).trim();
+      if (sel.isEmpty || sel.contains('+js') || sel.startsWith('#')) continue;
+      if (sel.length > 120 || sel.contains('{')) continue;
+      if (left.isEmpty) {
+        if (cosmetic.length < 1500) cosmetic.add(sel);
+      } else {
+        for (final d in left.split(RegExp(r'[,\s]+'))) {
+          final dom = d.trim().toLowerCase().replaceAll(RegExp(r'^~+'), '');
+          if (AdblockService.appHosts.contains(dom) ||
+              AdblockService.appHosts.any((a) => dom.endsWith('.$a'))) {
+            if (cosmetic.length < 2000) cosmetic.add(sel);
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    if (line.startsWith('@@')) {
+      final m = RegExp(r'@@\|\|([^/^$*]+)').firstMatch(line);
+      if (m != null && hostOk(m.group(1)!)) {
+        allow.add(m.group(1)!.toLowerCase());
+      }
+      continue;
+    }
+    if (line.startsWith('||')) {
+      var rest = line.substring(2);
+      if (rest.contains('\$')) {
+        final parts = rest.split('\$');
+        rest = parts.first;
+        if (parts.skip(1).join('\$').contains('domain=')) continue;
+      }
+      final host = RegExp(r'^[^/^]+').firstMatch(rest)?.group(0) ?? '';
+      if (hostOk(host)) hosts.add(host.toLowerCase());
+      continue;
+    }
+    final m = RegExp(r'^(?:127\.0\.0\.1|0\.0\.0\.0)\s+(\S+)').firstMatch(line);
+    if (m != null && hostOk(m.group(1)!)) hosts.add(m.group(1)!.toLowerCase());
+  }
+  return (hosts: hosts, allow: allow, cosmetic: cosmetic);
 }
 
 /// compute 用的顶层函数（不能是方法）。
-({Set<String> hosts, Set<String> allow, List<String> cosmetic}) _parseFilterText(
-String text) =>
-parseFilterText(text);
+({Set<String> hosts, Set<String> allow, List<String> cosmetic})
+_parseFilterText(String text) => parseFilterText(text);

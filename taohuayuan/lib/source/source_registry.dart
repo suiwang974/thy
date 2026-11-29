@@ -72,8 +72,8 @@ const List<AdapterKind> _defaultPath = [
 ];
 
 Map<AdapterKind, bool> _allEnabled() => {
-      for (final k in AdapterKind.values) k: true,
-    };
+  for (final k in AdapterKind.values) k: true,
+};
 
 class SourceRegistry {
   static final List<SourceBinding> _bindings = [
@@ -172,10 +172,10 @@ class SourceRegistry {
     SourceBinding(
       id: 'niacg',
       displayName: 'Niacg',
-      hosts: ['niacg.com', 'www.niacg.com'],
+      hosts: ['xpicvid.org', 'www.xpicvid.org', 'niacg.com', 'www.niacg.com'],
       adapterPath: _defaultPath,
       searchMode: SearchMode.sniffOnly,
-      entryUrl: 'https://www.niacg.com/',
+      entryUrl: 'https://www.xpicvid.org/',
       flags: _allEnabled(),
       rollbackKey: 'niacg-v1',
     ),

@@ -550,17 +550,17 @@ class NiacgSource extends Source {
 
   @override
   String webSearchUrl(String query) =>
-      'https://www.niacg.com/e/search/?searchget=1&keyboard=${Uri.encodeComponent(query)}&show=title&classid=21';
+      'https://www.xpicvid.org/e/search/?searchget=1&keyboard=${Uri.encodeComponent(query)}&show=title&classid=21';
 
   @override
   String webSearchUrlPage(String query, int page) =>
-      'https://www.niacg.com/e/search/?searchget=1&keyboard=${Uri.encodeComponent(query)}&show=title&classid=21&page=$page';
+      'https://www.xpicvid.org/e/search/?searchget=1&keyboard=${Uri.encodeComponent(query)}&show=title&classid=21&page=$page';
 
   @override
   List<VideoItem> parseWebSearchHtml(String html) => parseSearchHtml(html);
 
   @override
-  String get webHomeUrl => 'https://www.niacg.com/';
+  String get webHomeUrl => 'https://www.xpicvid.org/';
 
   /// 供单元测试直接验：搜索页 HTML -> 条目。
   /// 第 45 条：真页的 <a> 里 title 属性可能在 href 前面（旧正则要求 href 在
@@ -593,7 +593,7 @@ class NiacgSource extends Source {
           title: niacgTitle,
           author: _niacgAuthorFromTitle(niacgTitle),
           source: 'niacg',
-          pageUrl: 'https://www.niacg.com${m.group(1)}',
+          pageUrl: 'https://www.xpicvid.org${m.group(1)}',
         ),
       );
     }
@@ -602,7 +602,7 @@ class NiacgSource extends Source {
 
   Future<SourceResult> _fetchSearchPage(String query, int page) async {
     final uri = Uri.parse(
-      'https://www.niacg.com/e/search/?searchget=1&keyboard=${Uri.encodeComponent(query)}&show=title&classid=21&page=$page',
+      'https://www.xpicvid.org/e/search/?searchget=1&keyboard=${Uri.encodeComponent(query)}&show=title&classid=21&page=$page',
     );
     final res = await http
         .get(uri, headers: {'User-Agent': _ua})
@@ -1303,17 +1303,26 @@ class RedGifsSource extends Source {
       _fetch(page: page, order: 'latest');
 
   Future<SourceResult> _fetch({
-    String query = '', int page = 1, String order = 'trending',
+    String query = '',
+    int page = 1,
+    String order = 'trending',
   }) async {
     final watch = Stopwatch()..start();
     try {
       final items = await _api.listing(query: query, page: page, order: order);
-      return SourceResult(sourceId: id, sourceName: name, items: items,
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: items,
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     } catch (_) {
-      return SourceResult(sourceId: id, sourceName: name,
-          error: 'RedGifs 暂不可用，请检查代理或在内置浏览器里打开',
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'RedGifs 暂不可用，请检查代理或在内置浏览器里打开',
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     }
   }
 }
@@ -1345,13 +1354,12 @@ class Kfan2Source extends Source {
   String get webHomeUrl => 'https://www.kfan2.com/';
 
   /// 供单元测试直接验：搜索/首页 HTML -> 条目（标题取 img alt 或卡片文字）。
-  static List<VideoItem> parse(String html) =>
-      HtmlSearchSource.parseHtml(
-        html,
-        'https://www.kfan2.com',
-        'kfan2',
-        r'/v/[A-Za-z0-9]+',
-      );
+  static List<VideoItem> parse(String html) => HtmlSearchSource.parseHtml(
+    html,
+    'https://www.kfan2.com',
+    'kfan2',
+    r'/v/[A-Za-z0-9]+',
+  );
 
   @override
   Future<SourceResult> search(String query) => searchPage(query, 1);
@@ -1366,17 +1374,27 @@ class Kfan2Source extends Source {
           .get(uri, headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 25));
       if (res.statusCode != 200) {
-        return SourceResult(sourceId: id, sourceName: name,
-            error: '看番暂不可用（HTTP ${res.statusCode}）',
-            elapsedMs: watch.elapsedMilliseconds);
+        return SourceResult(
+          sourceId: id,
+          sourceName: name,
+          error: '看番暂不可用（HTTP ${res.statusCode}）',
+          elapsedMs: watch.elapsedMilliseconds,
+        );
       }
       final items = parse(_decodeBody(res));
-      return SourceResult(sourceId: id, sourceName: name, items: items,
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: items,
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     } catch (_) {
-      return SourceResult(sourceId: id, sourceName: name,
-          error: '看番暂不可用，请检查网络或在内置浏览器里打开',
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: '看番暂不可用，请检查网络或在内置浏览器里打开',
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     }
   }
 
@@ -1391,17 +1409,27 @@ class Kfan2Source extends Source {
           .get(uri, headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 25));
       if (res.statusCode != 200) {
-        return SourceResult(sourceId: id, sourceName: name,
-            error: '看番暂不可用（HTTP ${res.statusCode}）',
-            elapsedMs: watch.elapsedMilliseconds);
+        return SourceResult(
+          sourceId: id,
+          sourceName: name,
+          error: '看番暂不可用（HTTP ${res.statusCode}）',
+          elapsedMs: watch.elapsedMilliseconds,
+        );
       }
       final items = parse(_decodeBody(res));
-      return SourceResult(sourceId: id, sourceName: name, items: items,
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: items,
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     } catch (_) {
-      return SourceResult(sourceId: id, sourceName: name,
-          error: '看番暂不可用，请检查网络或在内置浏览器里打开',
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: '看番暂不可用，请检查网络或在内置浏览器里打开',
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     }
   }
 }
@@ -1434,13 +1462,12 @@ class Hub91Source extends Source {
   String get webHomeUrl => 'https://91hubw.com/';
 
   /// 供单元测试直接验：搜索/首页 HTML -> 条目。
-  static List<VideoItem> parse(String html) =>
-      HtmlSearchSource.parseHtml(
-        html,
-        'https://91hubw.com',
-        '91hub',
-        r'/video/\d+/',
-      );
+  static List<VideoItem> parse(String html) => HtmlSearchSource.parseHtml(
+    html,
+    'https://91hubw.com',
+    '91hub',
+    r'/video/\d+/',
+  );
 
   @override
   Future<SourceResult> search(String query) => searchPage(query, 1);
@@ -1450,23 +1477,34 @@ class Hub91Source extends Source {
     final uri = page <= 1
         ? Uri.parse(webSearchUrl(query))
         : Uri.parse(
-            'https://91hubw.com/search/${Uri.encodeComponent(query)}/page/$page/');
+            'https://91hubw.com/search/${Uri.encodeComponent(query)}/page/$page/',
+          );
     try {
       final res = await http
           .get(uri, headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 25));
       if (res.statusCode != 200) {
-        return SourceResult(sourceId: id, sourceName: name,
-            error: '91Hub 暂不可用（HTTP ${res.statusCode}）',
-            elapsedMs: watch.elapsedMilliseconds);
+        return SourceResult(
+          sourceId: id,
+          sourceName: name,
+          error: '91Hub 暂不可用（HTTP ${res.statusCode}）',
+          elapsedMs: watch.elapsedMilliseconds,
+        );
       }
       final items = parse(_decodeBody(res));
-      return SourceResult(sourceId: id, sourceName: name, items: items,
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: items,
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     } catch (_) {
-      return SourceResult(sourceId: id, sourceName: name,
-          error: '91Hub 暂不可用，请检查网络或在内置浏览器里打开',
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: '91Hub 暂不可用，请检查网络或在内置浏览器里打开',
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     }
   }
 
@@ -1481,17 +1519,27 @@ class Hub91Source extends Source {
           .get(uri, headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 25));
       if (res.statusCode != 200) {
-        return SourceResult(sourceId: id, sourceName: name,
-            error: '91Hub 暂不可用（HTTP ${res.statusCode}）',
-            elapsedMs: watch.elapsedMilliseconds);
+        return SourceResult(
+          sourceId: id,
+          sourceName: name,
+          error: '91Hub 暂不可用（HTTP ${res.statusCode}）',
+          elapsedMs: watch.elapsedMilliseconds,
+        );
       }
       final items = parse(_decodeBody(res));
-      return SourceResult(sourceId: id, sourceName: name, items: items,
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: items,
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     } catch (_) {
-      return SourceResult(sourceId: id, sourceName: name,
-          error: '91Hub 暂不可用，请检查网络或在内置浏览器里打开',
-          elapsedMs: watch.elapsedMilliseconds);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: '91Hub 暂不可用，请检查网络或在内置浏览器里打开',
+        elapsedMs: watch.elapsedMilliseconds,
+      );
     }
   }
 }

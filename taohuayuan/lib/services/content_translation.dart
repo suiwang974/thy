@@ -35,7 +35,9 @@ String normalizeContentTarget(String? locale) {
   final l = locale?.toLowerCase().trim() ?? '';
   if (l.isEmpty) return 'zh-CN';
   if (l.startsWith('zh')) {
-    if (l.contains('hant') || l.contains('tw') || l.contains('hk')) return 'zh-TW';
+    if (l.contains('hant') || l.contains('tw') || l.contains('hk')) {
+      return 'zh-TW';
+    }
     return 'zh-CN';
   }
   return l.split(RegExp(r'[_-]')).first;
@@ -45,9 +47,10 @@ String normalizeContentTarget(String? locale) {
 bool isTranslatableContent(String text) {
   final value = text.trim();
   if (!RegExp(r'\p{L}', unicode: true).hasMatch(value)) return false;
-  if (RegExp(r'^(?:https?://|magnet:|data:|www\.)\S+$',
-          caseSensitive: false)
-      .hasMatch(value)) {
+  if (RegExp(
+    r'^(?:https?://|magnet:|data:|www\.)\S+$',
+    caseSensitive: false,
+  ).hasMatch(value)) {
     return false;
   }
   if (RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(value)) return false;
@@ -74,6 +77,7 @@ class ContentTranslationQueue extends ChangeNotifier {
   static const int maxQueued = 32;
   static const int maxCached = 512;
   static const Duration rateLimitCooldown = Duration(seconds: 30);
+  static const Duration requestTimeout = Duration(seconds: 20);
 
   final ContentTranslate _translate;
   final int maxTextLength;
@@ -86,8 +90,7 @@ class ContentTranslationQueue extends ChangeNotifier {
   int _revision = 0;
 
   int get revision => _revision;
-  bool get rateLimited =>
-      _rateLimitedUntil?.isAfter(DateTime.now()) ?? false;
+  bool get rateLimited => _rateLimitedUntil?.isAfter(DateTime.now()) ?? false;
   bool get hasCapacity => _queue.length < maxQueued;
   int get queued => _queue.length;
   int get cacheSize => _cache.length;
@@ -124,9 +127,7 @@ class ContentTranslationQueue extends ChangeNotifier {
   }) {
     final waiter = _Waiter(isActive);
     final target = normalizeContentTarget(locale);
-    if (text.trim().isEmpty ||
-        text.length > maxTextLength ||
-        !waiter.active) {
+    if (text.trim().isEmpty || text.length > maxTextLength || !waiter.active) {
       return Future.value();
     }
     if (!isTranslatableContent(text)) return Future.value(text);
@@ -137,6 +138,7 @@ class ContentTranslationQueue extends ChangeNotifier {
     final existing = _pending[key];
     if (existing != null) {
       existing.waiters.add(waiter);
+      waiter.arm(_discardInactive);
       return waiter.result.future;
     }
     _discardInactive();
@@ -144,6 +146,7 @@ class ContentTranslationQueue extends ChangeNotifier {
     final job = _Job(key, waiter, client);
     _pending[key] = job;
     _queue.add(job);
+    waiter.arm(_discardInactive);
     _schedulePump();
     return waiter.result.future;
   }
@@ -182,8 +185,7 @@ class ContentTranslationQueue extends ChangeNotifier {
         job.key.text,
         job.key.target,
         job.client,
-      ))
-          ?.trim();
+      ).timeout(requestTimeout))?.trim();
       if (translated == null || translated.isEmpty) {
         translated = null;
       } else {
@@ -215,6 +217,7 @@ class ContentTranslationQueue extends ChangeNotifier {
 
   void _complete(_Job job, String? text) {
     for (final waiter in job.waiters) {
+      waiter.timer?.cancel();
       if (!waiter.result.isCompleted) {
         waiter.result.complete(waiter.active ? text : null);
       }
@@ -249,10 +252,19 @@ class _Waiter {
   _Waiter(this.isActive);
   final bool Function()? isActive;
   final Completer<String?> result = Completer<String?>();
+  Timer? timer;
+  bool expired = false;
+  void arm(void Function() discard) {
+    timer = Timer(ContentTranslationQueue.requestTimeout, () {
+      expired = true;
+      if (!result.isCompleted) result.complete(null);
+      discard();
+    });
+  }
 
   bool get active {
     try {
-      return isActive?.call() ?? true;
+      return !expired && (isActive?.call() ?? true);
     } catch (_) {
       return false;
     }

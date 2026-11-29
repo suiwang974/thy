@@ -1,92 +1,551 @@
-// 图集入口 UI：首页三区（本子 / 美图 / CG）→ 源列表 → 画廊详情 → 看图页。
-// 看图：PageView 左右滑 + InteractiveViewer 双指缩放，图片走原图直链。
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 
 import '../data/gallery_sources.dart';
 import '../models/gallery_item.dart';
+import '../services/store.dart';
+import '../services/gallery_preview.dart';
 import 'widgets.dart';
+import 'content_translation.dart';
 
-/// 图集首页：三个分区，一个入口。分区卡片点进去是该分区的源列表。
-class GalleryHomeScreen extends StatelessWidget {
-  const GalleryHomeScreen({super.key});
+const gallerySections = <(String, GalleryCategory, String)>[
+  ('最新COS', GalleryCategory.photo, 'cosplay'),
+  ('最新套图', GalleryCategory.photo, ''),
+  ('本本推荐', GalleryCategory.doujin, ''),
+  ('最新CG', GalleryCategory.cg, ''),
+];
 
-  static const _sections = [
-    ('本子', GalleryCategory.doujin, '同人志、漫画：nhentai、绅士漫画、禁漫天堂、E-Hentai'),
-    ('美图', GalleryCategory.photo, '写真、插画：秀人网、Danbooru、Gelbooru、yande.re'),
-    ('CG', GalleryCategory.cg, 'CG 图集：nhentai、Gelbooru、yande.re'),
-  ];
+class GalleryHomeScreen extends StatefulWidget {
+  const GalleryHomeScreen({super.key, this.store, this.sources});
+  final Store? store;
+  final List<GallerySource>? sources;
+  @override
+  State<GalleryHomeScreen> createState() => _GalleryHomeScreenState();
+}
+
+class _GalleryHomeScreenState extends State<GalleryHomeScreen> {
+  final Map<String, List<(GallerySource, GalleryItem)>> _items = {};
+  final Set<String> _loading = {};
+  final Map<String, String> _errors = {};
+  final Map<String, int?> _lastPages = {};
+  Store? _store;
+  List<GallerySource> get _sources => widget.sources ?? allGallerySources();
+
+  @override
+  void initState() {
+    super.initState();
+    _store = widget.store;
+    if (_store == null) {
+      unawaited(
+        Store.load().then((store) {
+          if (mounted) setState(() => _store = store);
+        }),
+      );
+    }
+    for (final section in gallerySections) {
+      unawaited(_loadSection(section));
+    }
+  }
+
+  Future<void> _loadSection((String, GalleryCategory, String) section) async {
+    final (title, category, query) = section;
+    setState(() {
+      _loading.add(title);
+      _errors.remove(title);
+    });
+    final sources = _sources
+        .where((source) => source.category == category)
+        .toList();
+    final rows = <(GallerySource, GalleryItem)>[];
+    var allTotalsKnown = sources.isNotEmpty;
+    var lastPage = 1;
+    await Future.wait(
+      sources.map((source) async {
+        try {
+          final result =
+              await (query.isEmpty ? source.home() : source.search(query))
+                  .timeout(const Duration(seconds: 12));
+          if (result.totalPages == null) {
+            allTotalsKnown = false;
+          } else if (result.totalPages! > lastPage) {
+            lastPage = result.totalPages!;
+          }
+          rows.addAll(result.items.take(12).map((item) => (source, item)));
+          if (mounted && rows.isNotEmpty) {
+            setState(() => _items[title] = List.of(rows));
+          }
+        } catch (_) {
+          allTotalsKnown = false;
+          /* Another source may still supply this shelf. */
+        }
+      }),
+    );
+    if (!mounted) return;
+    setState(() {
+      _items[title] = rows;
+      _lastPages[title] = allTotalsKnown ? lastPage : null;
+      _loading.remove(title);
+      if (rows.isEmpty) _errors[title] = '该分区暂时不可用，请重试';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => _GalleryTranslationPage(
+    enabled: _store?.translateEnabled ?? false,
+    onEnabledChanged: (enabled) => _store?.setTranslateEnabled(enabled),
+    child: Scaffold(
+      appBar: AppBar(
+        title: const Text('图库'),
+        actions: const [TranslationControls()],
+      ),
+      body: RefreshIndicator(
+        onRefresh: () => Future.wait(gallerySections.map(_loadSection)),
+        child: ListView(
+          key: const PageStorageKey('gallery-home-scroll'),
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            for (final section in gallerySections) ...[
+              SectionTitle(
+                section.$1,
+                subtitle: '→ 右侧幻灯片查看更多 →',
+                trailing: TextButton(
+                  key: ValueKey('gallery-more-${section.$1}'),
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => GallerySectionScreen(
+                        title: section.$1,
+                        category: section.$2,
+                        query: section.$3,
+                        sources: _sources,
+                        initialItems: _items[section.$1] ?? const [],
+                        initialLastPage: _lastPages[section.$1],
+                        store: _store,
+                      ),
+                    ),
+                  ),
+                  child: const Text('查看更多…'),
+                ),
+              ),
+              if ((_items[section.$1] ?? []).isEmpty)
+                SizedBox(
+                  height: 250,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: _loading.contains(section.$1)
+                          ? const LinearProgressIndicator()
+                          : Column(
+                              children: [
+                                Text(_errors[section.$1] ?? '暂无图集'),
+                                TextButton(
+                                  onPressed: () => _loadSection(section),
+                                  child: const Text('重试'),
+                                ),
+                              ],
+                            ),
+                    ),
+                  ),
+                )
+              else
+                SizedBox(
+                  height: 250,
+                  child: ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    scrollDirection: Axis.horizontal,
+                    itemCount: _items[section.$1]!.length,
+                    itemBuilder: (context, index) {
+                      final (source, item) = _items[section.$1]![index];
+                      return SizedBox(
+                        width: (MediaQuery.sizeOf(context).width / 3).clamp(
+                          125,
+                          220,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: GalleryCard(
+                            item: item,
+                            source: source,
+                            onTap: () => _openOriginal(context, source, item),
+                            onLongPress: () =>
+                                _openGalleryAuthor(context, source, item),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+            ],
+            const SizedBox(height: 20),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class GallerySectionScreen extends StatefulWidget {
+  const GallerySectionScreen({
+    super.key,
+    required this.title,
+    required this.category,
+    this.query = '',
+    this.initialItems = const [],
+    this.initialLastPage,
+    this.sources,
+    this.store,
+  });
+  final String title;
+  final GalleryCategory category;
+  final String query;
+  final List<(GallerySource, GalleryItem)> initialItems;
+  final int? initialLastPage;
+  final List<GallerySource>? sources;
+  final Store? store;
+  @override
+  State<GallerySectionScreen> createState() => _GallerySectionScreenState();
+}
+
+class _GallerySectionScreenState extends State<GallerySectionScreen> {
+  late List<(GallerySource, GalleryItem)> _items;
+  String _category = '全部';
+  String _sort = '最新';
+  int _page = 1;
+  int _generation = 0;
+  bool _loading = false;
+  bool _hasNext = false;
+  int? _lastPage;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _items = List.of(widget.initialItems);
+    _lastPage = widget.initialLastPage;
+    if (_items.isEmpty) {
+      unawaited(_load());
+    } else {
+      _hasNext = true;
+    }
+  }
+
+  Future<void> _load() async {
+    final generation = ++_generation;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final category = switch (_category) {
+      '本子' => GalleryCategory.doujin,
+      'CG' => GalleryCategory.cg,
+      'COS' || '套图' => GalleryCategory.photo,
+      _ => widget.category,
+    };
+    final query = _category == 'COS'
+        ? 'cosplay'
+        : _category == '全部'
+        ? widget.query
+        : '';
+    final sources = (widget.sources ?? allGallerySources()).where(
+      (source) => source.category == category,
+    );
+    final rows = <(GallerySource, GalleryItem)>[];
+    var hasNext = false;
+    var allTotalsKnown = sources.isNotEmpty;
+    var lastPage = 1;
+    await Future.wait(
+      sources.map((source) async {
+        try {
+          final result =
+              await (query.isEmpty
+                      ? source.home(page: _page)
+                      : source.search(query, page: _page))
+                  .timeout(const Duration(seconds: 12));
+          hasNext = hasNext || result.hasNext;
+          if (result.totalPages == null) {
+            allTotalsKnown = false;
+          } else if (result.totalPages! > lastPage) {
+            lastPage = result.totalPages!;
+          }
+          rows.addAll(result.items.map((item) => (source, item)));
+        } catch (_) {
+          allTotalsKnown = false;
+          /* Surface one clear section error after all sources fail. */
+        }
+      }),
+    );
+    if (!mounted || generation != _generation) return;
+    setState(() {
+      _items = rows;
+      _hasNext = hasNext;
+      _lastPage = allTotalsKnown ? lastPage : null;
+      _loading = false;
+      if (rows.isEmpty) _error = '该页暂无内容，请重试或切换类别';
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('图集')),
-      body: ListView(
-        padding: const EdgeInsets.all(12),
-        children: [
-          for (final (title, category, desc) in _sections)
-            _SectionCard(title: title, category: category, desc: desc),
-          const SizedBox(height: 8),
-          const Text(
-            '哔咔漫画需要账号登录，本批不接。禁漫天堂直连被拦，待隐藏 WebView 管线（批次 E）。',
-            style: TextStyle(fontSize: 12, color: Colors.grey),
-          ),
-        ],
+    final rows = List<(GallerySource, GalleryItem)>.of(_items);
+    if (_sort == '标题') rows.sort((a, b) => a.$2.title.compareTo(b.$2.title));
+    if (_sort == '页数') {
+      rows.sort((a, b) => b.$2.pageCount.compareTo(a.$2.pageCount));
+    }
+    return _GalleryTranslationPage(
+      enabled: widget.store?.translateEnabled,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(widget.title),
+          actions: const [TranslationControls()],
+        ),
+        body: CustomScrollView(
+          key: const PageStorageKey('gallery-section-scroll'),
+          slivers: [
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        key: const ValueKey('gallery-category-filter'),
+                        initialValue: _category,
+                        decoration: const InputDecoration(labelText: '类别'),
+                        items: [
+                          for (final label in ['全部', 'COS', '套图', '本子', 'CG'])
+                            DropdownMenuItem(value: label, child: Text(label)),
+                        ],
+                        onChanged: (value) {
+                          setState(() {
+                            _category = value ?? '全部';
+                            _page = 1;
+                            _lastPage = null;
+                          });
+                          _load();
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        key: const ValueKey('gallery-sort-filter'),
+                        initialValue: _sort,
+                        decoration: const InputDecoration(labelText: '排序'),
+                        items: [
+                          for (final label in ['最新', '标题', '页数'])
+                            DropdownMenuItem(value: label, child: Text(label)),
+                        ],
+                        onChanged: (value) =>
+                            setState(() => _sort = value ?? '最新'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_loading)
+              const SliverToBoxAdapter(child: LinearProgressIndicator()),
+            if (_error != null)
+              SliverToBoxAdapter(
+                child: Column(
+                  children: [
+                    Text(_error!),
+                    TextButton(onPressed: _load, child: const Text('重试')),
+                  ],
+                ),
+              ),
+            SliverPadding(
+              padding: const EdgeInsets.all(12),
+              sliver: SliverGrid.builder(
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: MediaQuery.sizeOf(context).shortestSide >= 600
+                      ? 3
+                      : 2,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 12,
+                  childAspectRatio: 0.65,
+                ),
+                itemCount: rows.length,
+                itemBuilder: (context, index) {
+                  final (source, item) = rows[index];
+                  return GalleryCard(
+                    item: item,
+                    source: source,
+                    onTap: () => _openOriginal(context, source, item),
+                    onLongPress: () =>
+                        _openGalleryAuthor(context, source, item),
+                  );
+                },
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: Wrap(
+                alignment: WrapAlignment.center,
+                children: [
+                  for (
+                    var page = ((_page - 1) ~/ 10) * 10 + 1;
+                    page <= ((_page - 1) ~/ 10) * 10 + 10;
+                    page++
+                  )
+                    TextButton(
+                      onPressed: _loading || (page > _page && !_hasNext)
+                          ? null
+                          : () {
+                              _page = page;
+                              _load();
+                            },
+                      child: Text(
+                        '$page',
+                        style: TextStyle(
+                          color: page == _page ? Colors.pinkAccent : null,
+                        ),
+                      ),
+                    ),
+                  TextButton(
+                    onPressed: !_loading && _hasNext
+                        ? () {
+                            _page++;
+                            _load();
+                          }
+                        : null,
+                    child: const Text('下一页'),
+                  ),
+                  Tooltip(
+                    message: _lastPage == null ? '源站未提供总页数' : '最后一页：$_lastPage',
+                    child: TextButton(
+                      onPressed:
+                          !_loading && _lastPage != null && _page < _lastPage!
+                          ? () {
+                              _page = _lastPage!;
+                              _load();
+                            }
+                          : null,
+                      child: const Text('尾页'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
-class _SectionCard extends StatelessWidget {
-  final String title;
-  final GalleryCategory category;
-  final String desc;
-  const _SectionCard({
-    required this.title,
-    required this.category,
-    required this.desc,
+void _openGalleryAuthor(
+  BuildContext context,
+  GallerySource source,
+  GalleryItem item,
+) {
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => item.author.isEmpty
+          ? GalleryDetailScreen(source: source, item: item)
+          : GalleryAuthorScreen(source: source, item: item),
+    ),
+  );
+}
+
+class GalleryAuthorScreen extends StatefulWidget {
+  const GalleryAuthorScreen({
+    super.key,
+    required this.source,
+    required this.item,
   });
+  final GallerySource source;
+  final GalleryItem item;
+  @override
+  State<GalleryAuthorScreen> createState() => _GalleryAuthorScreenState();
+}
+
+class _GalleryAuthorScreenState extends State<GalleryAuthorScreen> {
+  late Future<GalleryResult> _result;
+  @override
+  void initState() {
+    super.initState();
+    _result = widget.source
+        .search(widget.item.author)
+        .timeout(const Duration(seconds: 12));
+  }
 
   @override
-  Widget build(BuildContext context) {
-    final sources = gallerySourcesByCategory(category);
-    return Card(
-      margin: const EdgeInsets.only(bottom: 12),
-      child: InkWell(
-        onTap: () {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) =>
-                  GallerySourceListScreen(title: title, sources: sources),
-            ),
-          );
-        },
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(title, style: Theme.of(context).textTheme.titleLarge),
-              const SizedBox(height: 4),
-              Text(desc, style: const TextStyle(color: Colors.grey)),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
+  Widget build(BuildContext context) => _GalleryTranslationPage(
+    child: Scaffold(
+      appBar: AppBar(
+        title: Text(widget.item.author),
+        actions: const [TranslationControls()],
+      ),
+      body: CustomScrollView(
+        slivers: [
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (final s in sources)
-                    Chip(
-                      label: Text(s.name),
-                      visualDensity: VisualDensity.compact,
+                  TranslatedText(widget.item.title),
+                  Text('作者：${widget.item.author}'),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => GalleryDetailScreen(
+                          source: widget.source,
+                          item: widget.item,
+                        ),
+                      ),
                     ),
+                    child: const Text('查看此图详情'),
+                  ),
+                  const Text('作者相关图片'),
                 ],
               ),
-            ],
+            ),
           ),
-        ),
+          FutureBuilder<GalleryResult>(
+            future: _result,
+            builder: (context, value) {
+              if (value.connectionState == ConnectionState.waiting) {
+                return const SliverToBoxAdapter(
+                  child: LinearProgressIndicator(),
+                );
+              }
+              if (value.hasError) {
+                return SliverToBoxAdapter(
+                  child: TextButton(
+                    onPressed: () => setState(
+                      () => _result = widget.source.search(widget.item.author),
+                    ),
+                    child: const Text('加载失败，重试'),
+                  ),
+                );
+              }
+              final items = value.data?.items ?? [];
+              return SliverPadding(
+                padding: const EdgeInsets.all(12),
+                sliver: SliverGrid.builder(
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount:
+                        MediaQuery.sizeOf(context).shortestSide >= 600 ? 3 : 2,
+                    crossAxisSpacing: 12,
+                    mainAxisSpacing: 12,
+                    childAspectRatio: 0.65,
+                  ),
+                  itemCount: items.length,
+                  itemBuilder: (context, index) => GalleryCard(
+                    item: items[index],
+                    source: widget.source,
+                    onTap: () =>
+                        _openOriginal(context, widget.source, items[index]),
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
       ),
-    );
-  }
+    ),
+  );
 }
 
 /// 一个分区里的源列表。点源进画廊列表；直连不通的源显示原因，点进去也
@@ -102,34 +561,38 @@ class GallerySourceListScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(title)),
-      body: ListView.separated(
-        padding: const EdgeInsets.all(12),
-        itemCount: sources.length,
-        separatorBuilder: (_, _) => const SizedBox(height: 8),
-        itemBuilder: (context, i) {
-          final source = sources[i];
-          return ListTile(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-              side: BorderSide(color: Colors.grey.shade300),
-            ),
-            title: Text(source.name),
-            subtitle: source.directCapable
-                ? Text(source.homepage)
-                : Text(source.statusNote,
-                    style: const TextStyle(color: Colors.orange)),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () {
-              Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => GalleryListScreen(source: source),
-                ),
-              );
-            },
-          );
-        },
+    return _GalleryTranslationPage(
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(title),
+          actions: const [TranslationControls()],
+        ),
+        body: ListView.separated(
+          padding: const EdgeInsets.all(12),
+          itemCount: sources.length,
+          separatorBuilder: (_, _) => const SizedBox(height: 8),
+          itemBuilder: (context, i) {
+            final source = sources[i];
+            return ListTile(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+                side: BorderSide(color: Colors.grey.shade300),
+              ),
+              title: Text(source.name),
+              subtitle: Text(
+                source.directCapable ? source.homepage : '该源暂时不可用',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => GalleryListScreen(source: source),
+                  ),
+                );
+              },
+            );
+          },
+        ),
       ),
     );
   }
@@ -138,7 +601,12 @@ class GallerySourceListScreen extends StatelessWidget {
 /// 一个源的画廊列表：搜索框 + 画廊网格 + 下一页。
 class GalleryListScreen extends StatefulWidget {
   final GallerySource source;
-  const GalleryListScreen({super.key, required this.source});
+  final String initialQuery;
+  const GalleryListScreen({
+    super.key,
+    required this.source,
+    this.initialQuery = '',
+  });
 
   @override
   State<GalleryListScreen> createState() => _GalleryListScreenState();
@@ -156,6 +624,8 @@ class _GalleryListScreenState extends State<GalleryListScreen> {
   @override
   void initState() {
     super.initState();
+    _query = widget.initialQuery;
+    _searchController.text = _query;
     _load(reset: true);
   }
 
@@ -236,14 +706,6 @@ class _GalleryListScreenState extends State<GalleryListScreen> {
               onSubmitted: _search,
             ),
           ),
-          if (!widget.source.directCapable)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-              child: Text(
-                widget.source.statusNote,
-                style: const TextStyle(color: Colors.orange),
-              ),
-            ),
           Expanded(child: _buildBody()),
         ],
       ),
@@ -300,21 +762,30 @@ class _GalleryListScreenState extends State<GalleryListScreen> {
         }
         final item = _items[i];
         return GalleryCard(
+          source: widget.source,
           item: item,
-          onTap: () {
-            Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => GalleryDetailScreen(
-                  source: widget.source,
-                  item: item,
-                ),
-              ),
-            );
-          },
+          onTap: () => _openOriginal(context, widget.source, item),
+          onLongPress: item.author.isEmpty ? null : () => _search(item.author),
         );
       },
     );
   }
+}
+
+Future<void> _openOriginal(
+  BuildContext context,
+  GallerySource source,
+  GalleryItem item,
+) async {
+  await Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => GalleryViewerScreen(
+        source: source,
+        item: item,
+        chapter: GalleryChapter(id: '_', title: '原图', count: item.pageCount),
+      ),
+    ),
+  );
 }
 
 /// 画廊详情：封面 + 标题 + 作者/页数/语言 + 标签 + 章节列表。
@@ -333,9 +804,10 @@ class GalleryDetailScreen extends StatefulWidget {
 
 class _GalleryDetailScreenState extends State<GalleryDetailScreen> {
   GalleryDetail? _detail;
+  Future<GalleryItem>? _preview;
+  List<Future<String>> _thumbnails = [];
   String? _error;
   bool _loading = true;
-
   @override
   void initState() {
     super.initState();
@@ -343,142 +815,178 @@ class _GalleryDetailScreenState extends State<GalleryDetailScreen> {
   }
 
   Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _preview = GalleryPreview.load(widget.source, widget.item);
+    });
+    // The preview Future is handled by FutureBuilder after the detail fetch.
+    _preview!.ignore();
     try {
-      final detail = await widget.source.detail(widget.item.id);
+      final detail = await widget.source
+          .detail(widget.item.id)
+          .timeout(const Duration(seconds: 12));
       if (!mounted) return;
       setState(() {
         _detail = detail;
         _loading = false;
       });
-    } on GalleryException catch (e) {
+      final chapterId = detail.chapters.isEmpty
+          ? '_'
+          : detail.chapters.first.id;
+      final pages = await widget.source
+          .chapter(widget.item.id, chapterId)
+          .timeout(const Duration(seconds: 12));
       if (!mounted) return;
-      setState(() {
-        _error = e.message;
-        _loading = false;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = '加载失败：$e';
-        _loading = false;
-      });
+      setState(
+        () => _thumbnails = pages
+            .take(8)
+            .map(
+              (page) => widget.source
+                  .resolvePage(page)
+                  .timeout(const Duration(seconds: 8)),
+            )
+            .toList(),
+      );
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = '图集暂时加载失败，请重试';
+        });
+      }
     }
+  }
+
+  void _read(bool vertical) {
+    final item = _detail?.item ?? widget.item;
+    final chapter =
+        _detail?.chapters.firstOrNull ??
+        GalleryChapter(id: '_', title: '原图', count: item.pageCount);
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => GalleryViewerScreen(
+          source: widget.source,
+          item: item,
+          chapter: chapter,
+          vertical: vertical,
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final item = _detail?.item ?? widget.item;
-    return Scaffold(
-      appBar: AppBar(title: const Text('画廊详情')),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(_error!, textAlign: TextAlign.center),
-                        const SizedBox(height: 12),
-                        FilledButton(
-                          onPressed: () {
-                            setState(() => _loading = true);
-                            _load();
-                          },
-                          child: const Text('重试'),
+    return _GalleryTranslationPage(
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('图集详情'),
+          actions: const [TranslationControls()],
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            if (_loading) const LinearProgressIndicator(),
+            AspectRatio(
+              aspectRatio: 1,
+              child: GestureDetector(
+                onTap: () => _read(false),
+                child: FutureBuilder<GalleryItem>(
+                  future: _preview,
+                  builder: (context, result) {
+                    if (result.hasData) {
+                      return QualityImage(url: result.data!.originalUrl);
+                    }
+                    if (result.hasError) {
+                      return Center(
+                        child: TextButton(
+                          onPressed: _load,
+                          child: const Text('高清预览加载失败，重试'),
                         ),
-                      ],
+                      );
+                    }
+                    return const Center(child: CircularProgressIndicator());
+                  },
+                ),
+              ),
+            ),
+            if (_thumbnails.isNotEmpty)
+              SizedBox(
+                height: 76,
+                child: ListView.builder(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _thumbnails.length,
+                  itemBuilder: (context, index) => SizedBox(
+                    width: 76,
+                    child: FutureBuilder<String>(
+                      future: _thumbnails[index],
+                      builder: (context, result) => result.hasData
+                          ? GestureDetector(
+                              onTap: () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => GalleryViewerScreen(
+                                    source: widget.source,
+                                    item: item,
+                                    chapter:
+                                        _detail?.chapters.firstOrNull ??
+                                        const GalleryChapter(
+                                          id: '_',
+                                          title: '原图',
+                                        ),
+                                    initialIndex: index,
+                                  ),
+                                ),
+                              ),
+                              child: QualityImage(url: result.data!),
+                            )
+                          : const Icon(Icons.photo),
                     ),
                   ),
-                )
-              : ListView(
-                  padding: const EdgeInsets.all(12),
-                  children: [
-                    if (item.cover.isNotEmpty)
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: Image.network(
-                          item.cover,
-                          height: 280,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => const SizedBox(
-                            height: 120,
-                            child: Center(child: Icon(Icons.broken_image)),
-                          ),
-                        ),
-                      ),
-                    const SizedBox(height: 12),
-                    Text(item.title,
-                        style: Theme.of(context).textTheme.titleLarge),
-                    if (item.subtitle.isNotEmpty) ...[
-                      const SizedBox(height: 4),
-                      Text(item.subtitle,
-                          style: const TextStyle(color: Colors.grey)),
-                    ],
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      children: [
-                        if (item.author.isNotEmpty)
-                          Chip(label: Text('作者：${item.author}')),
-                        if (item.pageCountText.isNotEmpty)
-                          Chip(label: Text(item.pageCountText)),
-                        if (item.language.isNotEmpty)
-                          Chip(label: Text(item.language)),
-                        Chip(label: Text(widget.source.name)),
-                      ],
-                    ),
-                    if (_detail?.description.isNotEmpty ?? false) ...[
-                      const SizedBox(height: 8),
-                      Text(_detail!.description),
-                    ],
-                    if (item.tags.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [
-                          for (final tag in item.tags)
-                            Chip(
-                              label: Text(tag),
-                              visualDensity: VisualDensity.compact,
-                            ),
-                        ],
-                      ),
-                    ],
-                    const SizedBox(height: 16),
-                    Text('章节', style: Theme.of(context).textTheme.titleMedium),
-                    const SizedBox(height: 8),
-                    for (final chapter
-                        in _detail?.chapters ??
-                            [GalleryChapter(
-                                id: '_', title: '全部', count: item.pageCount)])
-                      ListTile(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                          side: BorderSide(color: Colors.grey.shade300),
-                        ),
-                        title: Text(chapter.title),
-                        subtitle: chapter.count > 0
-                            ? Text('${chapter.count} 张')
-                            : null,
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => GalleryViewerScreen(
-                                source: widget.source,
-                                item: item,
-                                chapter: chapter,
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                  ],
                 ),
+              ),
+            const SizedBox(height: 12),
+            TranslatedText(
+              item.title,
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            if (item.subtitle.isNotEmpty) TranslatedText(item.subtitle),
+            if (_error != null) Text(_error!),
+            TextButton(
+              onPressed: () => _openGalleryAuthor(context, widget.source, item),
+              child: Text('作者：${item.author.isEmpty ? '未知' : item.author}'),
+            ),
+            Text('图集编号：${item.id}'),
+            Text(
+              '上架日期：${item.publishedAtMs > 0 ? DateTime.fromMillisecondsSinceEpoch(item.publishedAtMs).toIso8601String().split('T').first : '未知'}',
+            ),
+            Text('观看数：${item.views > 0 ? item.views : '未知'}'),
+            Text('喜欢数：${item.likes > 0 ? item.likes : '未知'}'),
+            if (_detail?.description.isNotEmpty ?? false)
+              TranslatedText(_detail!.description),
+            Wrap(
+              spacing: 6,
+              children: [
+                for (final tag in item.tags) Chip(label: TranslatedText(tag)),
+              ],
+            ),
+            Wrap(
+              spacing: 8,
+              children: [
+                FilledButton(
+                  onPressed: () => _read(true),
+                  child: const Text('下拉阅读'),
+                ),
+                OutlinedButton(
+                  onPressed: () => _read(false),
+                  child: const Text('分页阅读'),
+                ),
+                TextButton(onPressed: _load, child: const Text('刷新')),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -489,11 +997,15 @@ class GalleryViewerScreen extends StatefulWidget {
   final GallerySource source;
   final GalleryItem item;
   final GalleryChapter chapter;
+  final int initialIndex;
+  final bool vertical;
   const GalleryViewerScreen({
     super.key,
     required this.source,
     required this.item,
     required this.chapter,
+    this.initialIndex = 0,
+    this.vertical = false,
   });
 
   @override
@@ -512,7 +1024,8 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
   @override
   void initState() {
     super.initState();
-    _pageController = PageController();
+    _index = widget.initialIndex;
+    _pageController = PageController(initialPage: _index);
     _load();
   }
 
@@ -524,14 +1037,21 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
 
   Future<void> _load() async {
     try {
-      final pages =
-          await widget.source.chapter(widget.item.id, widget.chapter.id);
+      final detail = await widget.source
+          .detail(widget.item.id)
+          .timeout(const Duration(seconds: 12));
+      final chapterId = widget.chapter.id == '_' && detail.chapters.isNotEmpty
+          ? detail.chapters.first.id
+          : widget.chapter.id;
+      final pages = await widget.source
+          .chapter(widget.item.id, chapterId)
+          .timeout(const Duration(seconds: 12));
       if (!mounted) return;
       setState(() {
         _pages = pages;
         _loading = false;
       });
-      if (pages.isNotEmpty) _resolve(0);
+      if (pages.isNotEmpty) _resolve(_index.clamp(0, pages.length - 1));
     } on GalleryException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -569,6 +1089,26 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
     final pages = _pages;
     return Scaffold(
       appBar: AppBar(
+        actions: [
+          IconButton(
+            tooltip: '作者与图集详情',
+            icon: const Icon(Icons.person),
+            onPressed: () =>
+                _openGalleryAuthor(context, widget.source, widget.item),
+          ),
+          IconButton(
+            tooltip: '图集信息',
+            icon: const Icon(Icons.info_outline),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => GalleryDetailScreen(
+                  source: widget.source,
+                  item: widget.item,
+                ),
+              ),
+            ),
+          ),
+        ],
         title: Text(
           pages == null || pages.isEmpty
               ? widget.item.title
@@ -578,62 +1118,119 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(_error!, textAlign: TextAlign.center),
-                        const SizedBox(height: 12),
-                        FilledButton(
-                          onPressed: () {
-                            setState(() => _loading = true);
-                            _load();
-                          },
-                          child: const Text('重试'),
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              : pages == null || pages.isEmpty
-                  ? const Center(child: Text('这一章没有图片'))
-                  : PageView.builder(
-                      controller: _pageController,
-                      itemCount: pages.length,
-                      onPageChanged: (i) {
-                        setState(() => _index = i);
-                        _resolve(i);
-                        _resolve(i + 1);
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(_error!, textAlign: TextAlign.center),
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      onPressed: () {
+                        setState(() => _loading = true);
+                        _load();
                       },
-                      itemBuilder: (context, i) {
-                        final url = _resolved[i] ?? pages[i].url;
-                        return InteractiveViewer(
-                          minScale: 0.5,
-                          maxScale: 4,
-                          child: Center(
-                            child: Image.network(
-                              url,
-                              fit: BoxFit.contain,
-                              loadingBuilder: (context, child, progress) {
-                                if (progress == null) return child;
-                                return const Center(
-                                    child: CircularProgressIndicator());
-                              },
-                              errorBuilder: (_, _, _) => const Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(Icons.broken_image, size: 48),
-                                  SizedBox(height: 8),
-                                  Text('图片加载失败'),
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                      },
+                      child: const Text('重试'),
                     ),
+                  ],
+                ),
+              ),
+            )
+          : pages == null || pages.isEmpty
+          ? const Center(child: Text('这一章没有图片'))
+          : widget.vertical
+          ? ListView.builder(
+              itemCount: pages.length,
+              itemBuilder: (context, i) {
+                if (!_resolved.containsKey(i) && !_resolving.contains(i)) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) _resolve(i);
+                  });
+                }
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: _pageImage(context, i, pages),
+                );
+              },
+            )
+          : PageView.builder(
+              scrollDirection: widget.vertical
+                  ? Axis.vertical
+                  : Axis.horizontal,
+              controller: _pageController,
+              itemCount: pages.length,
+              onPageChanged: (i) {
+                setState(() => _index = i);
+                _resolve(i);
+                _resolve(i + 1);
+              },
+              itemBuilder: (context, i) => _pageImage(context, i, pages),
+            ),
     );
   }
+
+  Widget _pageImage(BuildContext context, int i, List<GalleryPage> pages) {
+    final url = _resolved[i] ?? pages[i].url;
+    return InteractiveViewer(
+      minScale: 0.5,
+      maxScale: 4,
+      child: Center(
+        child: Image.network(
+          url,
+          key: ValueKey('gallery-$i-${_resolved[i] ?? url}'),
+          fit: BoxFit.contain,
+          loadingBuilder: (context, child, progress) {
+            if (progress == null) return child;
+            return const Center(child: CircularProgressIndicator());
+          },
+          errorBuilder: (_, _, _) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.broken_image, size: 48),
+              const SizedBox(height: 8),
+              const Text('图片加载失败'),
+              TextButton(
+                onPressed: () async {
+                  await NetworkImage(url).evict();
+                  if (mounted) setState(() {});
+                },
+                child: const Text('重试'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _GalleryTranslationPage extends StatefulWidget {
+  const _GalleryTranslationPage({
+    required this.child,
+    this.enabled,
+    this.onEnabledChanged,
+  });
+  final Widget child;
+  final bool? enabled;
+  final ValueChanged<bool>? onEnabledChanged;
+  @override
+  State<_GalleryTranslationPage> createState() =>
+      _GalleryTranslationPageState();
+}
+
+class _GalleryTranslationPageState extends State<_GalleryTranslationPage> {
+  late final Future<Store> _settings = Store.load();
+  @override
+  Widget build(BuildContext context) => FutureBuilder<Store>(
+    future: _settings,
+    builder: (context, settings) => TranslationPage(
+      enabled: widget.enabled ?? settings.data?.translateEnabled ?? false,
+      onEnabledChanged: (enabled) {
+        settings.data?.setTranslateEnabled(enabled);
+        widget.onEnabledChanged?.call(enabled);
+      },
+      child: widget.child,
+    ),
+  );
 }

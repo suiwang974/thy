@@ -9,14 +9,24 @@ class GalleryItem {
   final String title;
   final String subtitle;
   final String cover; // 封面图地址；'' = 没有封面，显示文字卡
+  final String originalUrl;
+  final int? width;
+  final int? height;
   final String author; // 作者（多个作者用“、”连接；'' = 未知）
   final List<String> tags;
+  final int views;
+  final int likes;
+  final int publishedAtMs;
+
   /// 总页数 / 图片数；0 = 源没给，未知，不许编。
   final int pageCount;
+
   /// 来源标识：nhentai / jm / wnacg / xiuren / ehentai / danbooru / gelbooru / yandere
   final String source;
+
   /// 在源站的画廊页地址。
   final String url;
+
   /// 语言（中文/日文/英文；'' = 未知）。
   final String language;
 
@@ -25,13 +35,39 @@ class GalleryItem {
     required this.title,
     this.subtitle = '',
     this.cover = '',
+    this.originalUrl = '',
+    this.width,
+    this.height,
     this.author = '',
     this.tags = const [],
+    this.views = 0,
+    this.likes = 0,
+    this.publishedAtMs = 0,
     this.pageCount = 0,
     required this.source,
     this.url = '',
     this.language = '',
   });
+
+  GalleryItem copyWith({String? originalUrl, int? width, int? height}) =>
+      GalleryItem(
+        id: id,
+        title: title,
+        subtitle: subtitle,
+        cover: cover,
+        originalUrl: originalUrl ?? this.originalUrl,
+        width: width ?? this.width,
+        height: height ?? this.height,
+        author: author,
+        tags: tags,
+        views: views,
+        likes: likes,
+        publishedAtMs: publishedAtMs,
+        pageCount: pageCount,
+        source: source,
+        url: url,
+        language: language,
+      );
 
   /// 页数文案：有就 “[12页]”这种，没有就 ''（不显示、不编）。
   String get pageCountText => pageCount > 0 ? '$pageCount页' : '';
@@ -42,6 +78,7 @@ class GalleryItem {
 class GalleryChapter {
   final String id;
   final String title;
+
   /// 这一章的图片数；0 = 未知。
   final int count;
   const GalleryChapter({required this.id, required this.title, this.count = 0});
@@ -72,8 +109,10 @@ class GalleryPage {
 enum GalleryCategory {
   /// 同人志、漫画本子。
   doujin,
+
   /// 写真、插画美图。
   photo,
+
   /// CG 图集。
   cg,
 }

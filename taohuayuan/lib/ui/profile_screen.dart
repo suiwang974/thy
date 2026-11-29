@@ -6,6 +6,7 @@ import '../services/adblock_service.dart';
 import '../services/downloader.dart';
 import '../services/search_service.dart';
 import '../services/store.dart';
+import '../services/stream_resolver.dart';
 import 'app_update_ui.dart';
 import 'downloads_screen.dart';
 import 'player_screen.dart';
@@ -39,6 +40,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
   // 广告拦截更新状态（第 26 条）：点「更新规则」时的进度 + 结果。
   bool _adblockUpdating = false;
   String? _adblockResult;
+
+  Future<void> _retrySource(Source source) async {
+    await widget.store.clearSourceFailure(source.id);
+    try {
+      final result = await StreamResolver.retrySource(source)
+          .timeout(const Duration(seconds: 20));
+      if (result.error != null) {
+        await widget.store.recordSourceFailure(source.id, result.error!);
+      } else if (result.items.isEmpty) {
+        await widget.store.recordSourceFailure(source.id, '页面已加载，但没有匹配条目');
+      }
+    } catch (error) {
+      await widget.store.recordSourceFailure(source.id, error.toString());
+    }
+    if (mounted) setState(() {});
+  }
 
   void _open(VideoItem item) {
     Navigator.of(context)
@@ -511,45 +528,84 @@ class _ProfileScreenState extends State<ProfileScreen> {
               children: sources.map((s) {
                 final enabled = !widget.store.disabledSources.contains(s.id);
                 final isHanime = s.id == 'hanime1' || s.id == 'hanimeone';
-                return SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    s.name,
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  subtitle: Text(
-                    isHanime
-                        ? '成人动漫 · 与另一镜像是同一站，hanimeone.me 能进，hanime1.me 常被验证拦住'
-                        : s.webViewOnly
-                        ? '要过验证，在内置浏览器里打开'
-                        : '网络源 · 实时搜索',
-                    style: const TextStyle(color: Colors.white54),
-                  ),
-                  // 每个源都有内置浏览器入口（用户 2026-11-28 定）：点右侧图标
-                  // 进内置浏览器看该源首页，不只 webViewOnly 的那几个。
-                  secondary: IconButton(
-                    icon: const Icon(
-                      Icons.open_in_browser,
-                      color: Colors.pinkAccent,
-                    ),
-                    tooltip: '在内置浏览器里打开',
-                    onPressed: () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => WebSourceBrowser(
-                          title: s.name,
-                          url: s.webHomeUrl,
-                          sourceId: s.id,
-                          store: widget.store,
+                final failure = widget.store.sourceFailure(s.id);
+                return Column(
+                  children: [
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        s.name,
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                      subtitle: Text(
+                        isHanime
+                            ? '成人动漫 · 与另一镜像是同一站，hanimeone.me 能进，hanime1.me 常被验证拦住'
+                            : s.webViewOnly
+                            ? '要过验证，在内置浏览器里打开'
+                            : '网络源 · 实时搜索',
+                        style: const TextStyle(color: Colors.white54),
+                      ),
+                      secondary: IconButton(
+                        icon: const Icon(
+                          Icons.open_in_browser,
+                          color: Colors.pinkAccent,
+                        ),
+                        tooltip: '在内置浏览器里打开',
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => WebSourceBrowser(
+                              title: s.name,
+                              url: s.webHomeUrl,
+                              sourceId: s.id,
+                              store: widget.store,
+                            ),
+                          ),
                         ),
                       ),
+                      value: enabled,
+                      activeThumbColor: Colors.pinkAccent,
+                      onChanged: (v) async {
+                        await widget.store.setSourceEnabled(s.id, v);
+                        setState(() {});
+                      },
                     ),
-                  ),
-                  value: enabled,
-                  activeThumbColor: Colors.pinkAccent,
-                  onChanged: (v) async {
-                    await widget.store.setSourceEnabled(s.id, v);
-                    setState(() {});
-                  },
+                    if (failure != null)
+                      ListTile(
+                        dense: true,
+                        contentPadding: const EdgeInsets.only(left: 16),
+                        title: Text(
+                          '上次失败：$failure',
+                          style: const TextStyle(
+                            color: Colors.orangeAccent,
+                            fontSize: 12,
+                          ),
+                        ),
+                        trailing: Wrap(
+                          spacing: 4,
+                          children: [
+                            IconButton(
+                              tooltip: '重试',
+                              icon: const Icon(Icons.refresh),
+                              onPressed: () => _retrySource(s),
+                            ),
+                            IconButton(
+                              tooltip: '进浏览器',
+                              icon: const Icon(Icons.open_in_browser),
+                              onPressed: () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => WebSourceBrowser(
+                                    title: s.name,
+                                    url: s.webHomeUrl,
+                                    sourceId: s.id,
+                                    store: widget.store,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
                 );
               }).toList(),
             ),
@@ -671,11 +727,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           childAspectRatio: 16 / 13,
                         ),
                     itemCount: liked.length,
-                    itemBuilder: (_, i) =>
-                        VideoCard(
-                            item: liked[i],
-                            store: widget.store,
-                            onTap: () => _open(liked[i])),
+                    itemBuilder: (_, i) => VideoCard(
+                      item: liked[i],
+                      store: widget.store,
+                      onTap: () => _open(liked[i]),
+                    ),
                   ),
           ),
           _sectionCard(

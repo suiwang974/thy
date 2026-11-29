@@ -4,7 +4,9 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../data/search_map.dart';
 import '../models/video_item.dart';
 import '../services/search_service.dart';
+import '../services/shorts_feed.dart';
 import '../services/store.dart';
+import '../services/stream_resolver.dart';
 import '../services/web_search.dart';
 import 'player_screen.dart';
 import 'shorts_screen.dart';
@@ -39,6 +41,7 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
   // 翻页也走开关：_loadMore 用的就是这个 service，之前没过开关，
   // 搜完翻页会把已关掉的源又翻回来（搜索页同款做法）。
   late final _service = SearchService(
+    sources: shortVideoSources(),
     disabledSources: widget.store.disabledSources,
   );
   // 第 41 条同款：WebView 内搜索用的隐藏 WebView（1x1 藏在页里，不占地方）：
@@ -62,11 +65,14 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
     super.initState();
     _webController = WebViewController();
     _webRunner = WebSearchRunner(_webController);
+    StreamResolver.attachHiddenRunner(_webRunner);
     _service.webSearch = _webRunner;
   }
 
   @override
   void dispose() {
+    StreamResolver.detachHiddenRunner(_webRunner);
+    _webRunner.close();
     _controller.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -89,11 +95,16 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
     final cached = widget.store.loadSearchCache(q);
     if (cached.isNotEmpty && mounted) {
       final visible = cached
-          .where((v) => !widget.store.disabledSources.contains(v.source))
+          .where(
+            (v) =>
+                isShortForShorts(v) &&
+                !widget.store.disabledSources.contains(v.source),
+          )
           .toList();
       setState(() => _items = visible);
     }
     final svc = SearchService(
+      sources: shortVideoSources(),
       disabledSources: widget.store.disabledSources,
       webSearch: _webRunner,
     );

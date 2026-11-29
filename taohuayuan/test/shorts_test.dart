@@ -7,13 +7,13 @@ import 'package:taohuayuan/services/store.dart';
 import 'package:taohuayuan/ui/shorts_screen.dart';
 
 void main() {
-  test('短视频流不过 30 分钟的长片（第 16 条），时长未知的不丢', () {
+  test('H-2 短源限三分钟，短源时长未知保留', () {
     VideoItem item(int sec) =>
-        VideoItem(id: 'v$sec', title: 't', source: 'eporner', durationSec: sec);
+        VideoItem(id: 'v$sec', title: 't', source: 'redgifs', durationSec: sec);
     expect(isShortForShorts(item(0)), isTrue); // 时长未知，保留
     expect(isShortForShorts(item(60)), isTrue);
-    expect(isShortForShorts(item(1800)), isTrue); // 正好半小时，留
-    expect(isShortForShorts(item(1801)), isFalse);
+    expect(isShortForShorts(item(180)), isTrue); // 正好半小时，留
+    expect(isShortForShorts(item(181)), isFalse);
     expect(isShortForShorts(item(3600)), isFalse);
   });
 
@@ -21,7 +21,7 @@ void main() {
     String id, {
     int publishedAtMs = 0,
     int views = 0,
-    String source = 'eporner',
+    String source = 'redgifs',
     String author = '',
   }) => VideoItem(
     id: id,
@@ -117,7 +117,12 @@ void main() {
       sources,
       proxyEnabled: false,
     );
-    expect(withoutProxy.map((s) => s.id), ['niacg', 'lianzu11', 'kfan2', '91hub']);
+    expect(withoutProxy.map((s) => s.id), [
+      'niacg',
+      'lianzu11',
+      'kfan2',
+      '91hub',
+    ]);
     expect(withoutProxy.every((s) => s.isDomestic && !s.requiresProxy), isTrue);
     expect(
       SearchService.networkAllowedSources(sources, proxyEnabled: true),
@@ -129,7 +134,9 @@ void main() {
     );
     expect(
       allSources()
-          .where((s) => s.requiresProxy &&
+          .where(
+            (s) =>
+                s.requiresProxy &&
                 !const {'redgifs', 'swag', 'shorties'}.contains(s.id),
           )
           .every((s) => s.isDomestic),
@@ -184,22 +191,15 @@ void main() {
     );
   });
 
-  test('口味排序后 rule34 稳定置顶，其余仍按口味排序', () async {
+  test('短视频源内容继续按口味排序', () async {
     SharedPreferences.setMockInitialValues({});
     final store = await Store.load();
     await store.addLikedTag('cosplay');
     final ranked = rankShortsForTaste([
-      item('r1', source: 'rule34videos'),
-      item('other-random', source: 'eporner'),
-      VideoItem(id: 'other-taste', title: 'cosplay', source: 'eporner'),
-      item('r2', source: 'rule34videos'),
+      item('random', source: 'redgifs'),
+      const VideoItem(id: 'taste', title: 'cosplay', source: 'redgifs'),
     ], store);
-    expect(ranked.map((v) => v.id), [
-      'r1',
-      'r2',
-      'other-taste',
-      'other-random',
-    ]);
+    expect(ranked.map((v) => v.id), ['taste', 'random']);
   });
 
   test('短视频口味画像会给关注作者加权', () async {

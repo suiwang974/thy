@@ -46,8 +46,7 @@ void main() {
     });
 
     test('media 列表直链（无 STREAM-INF）：分辨率/码率留空，时长照常算', () async {
-      const media =
-          '#EXTM3U\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n';
+      const media = '#EXTM3U\n#EXTINF:6.0,\na.ts\n#EXTINF:6.0,\nb.ts\n';
       final items = await Sniffer.groupAndEnrich(
         candidates: ['https://cdn.example.com/media.m3u8'],
         pageUrl: pageUrl,
@@ -75,11 +74,17 @@ void main() {
       expect(noRes.qualityPixels, 0);
       expect(noRes.resolutionText, '');
       const bad = SniffedMedia(
-          url: 'https://a/b.m3u8', kind: 'm3u8', resolution: 'abc');
+        url: 'https://a/b.m3u8',
+        kind: 'm3u8',
+        resolution: 'abc',
+      );
       expect(bad.qualityPixels, 0);
       expect(bad.resolutionText, '');
       const hd = SniffedMedia(
-          url: 'https://a/b.m3u8', kind: 'm3u8', resolution: '1280x720');
+        url: 'https://a/b.m3u8',
+        kind: 'm3u8',
+        resolution: '1280x720',
+      );
       expect(hd.qualityPixels, 1280 * 720);
       expect(hd.resolutionText, '720p');
     });
@@ -89,23 +94,27 @@ void main() {
     test('1080p 在 720p 前；无分辨率时大文件在前', () {
       final items = [
         const SniffedMedia(
-            url: 'https://cdn.example.com/720p.m3u8',
-            kind: 'm3u8',
-            resolution: '1280x720',
-            bandwidth: 2800000),
+          url: 'https://cdn.example.com/720p.m3u8',
+          kind: 'm3u8',
+          resolution: '1280x720',
+          bandwidth: 2800000,
+        ),
         const SniffedMedia(
-            url: 'https://cdn.example.com/big.mp4',
-            kind: 'mp4',
-            sizeBytes: 500 * 1024 * 1024),
+          url: 'https://cdn.example.com/big.mp4',
+          kind: 'mp4',
+          sizeBytes: 500 * 1024 * 1024,
+        ),
         const SniffedMedia(
-            url: 'https://cdn.example.com/1080p.m3u8',
-            kind: 'm3u8',
-            resolution: '1920x1080',
-            bandwidth: 5000000),
+          url: 'https://cdn.example.com/1080p.m3u8',
+          kind: 'm3u8',
+          resolution: '1920x1080',
+          bandwidth: 5000000,
+        ),
         const SniffedMedia(
-            url: 'https://cdn.example.com/small.mp4',
-            kind: 'mp4',
-            sizeBytes: 100 * 1024 * 1024),
+          url: 'https://cdn.example.com/small.mp4',
+          kind: 'mp4',
+          sizeBytes: 100 * 1024 * 1024,
+        ),
       ];
       final sorted = [...items]..sort(SniffedMedia.compareQuality);
       expect(sorted[0].url, contains('1080p'));
@@ -117,20 +126,23 @@ void main() {
     test('同分辨率比码率；都一样时 mp4 在 m3u8 前', () {
       final items = [
         const SniffedMedia(
-            url: 'https://cdn.example.com/a.m3u8',
-            kind: 'm3u8',
-            resolution: '1280x720',
-            bandwidth: 1000000),
+          url: 'https://cdn.example.com/a.m3u8',
+          kind: 'm3u8',
+          resolution: '1280x720',
+          bandwidth: 1000000,
+        ),
         const SniffedMedia(
-            url: 'https://cdn.example.com/b.mp4',
-            kind: 'mp4',
-            resolution: '1280x720',
-            bandwidth: 1000000),
+          url: 'https://cdn.example.com/b.mp4',
+          kind: 'mp4',
+          resolution: '1280x720',
+          bandwidth: 1000000,
+        ),
         const SniffedMedia(
-            url: 'https://cdn.example.com/c.m3u8',
-            kind: 'm3u8',
-            resolution: '1280x720',
-            bandwidth: 2000000),
+          url: 'https://cdn.example.com/c.m3u8',
+          kind: 'm3u8',
+          resolution: '1280x720',
+          bandwidth: 2000000,
+        ),
       ];
       final sorted = [...items]..sort(SniffedMedia.compareQuality);
       expect(sorted[0].url, contains('/c.m3u8')); // 码率最高
@@ -141,24 +153,25 @@ void main() {
     test('bestOf：跳过下不了的条目；没有可下的返回 null', () {
       final items = [
         const SniffedMedia(
-            url: 'https://cdn.example.com/1080p.m3u8',
-            kind: 'm3u8',
-            resolution: '1920x1080',
-            note: '播放列表拉不到，下不了，只能在线播'),
+          url: 'https://cdn.example.com/1080p.m3u8',
+          kind: 'm3u8',
+          resolution: '1920x1080',
+          note: '播放列表拉不到，下不了，只能在线播',
+        ),
         const SniffedMedia(
-            url: 'https://cdn.example.com/720p.m3u8',
-            kind: 'm3u8',
-            resolution: '1280x720'),
-        const SniffedMedia(
-            url: 'blob:', kind: 'blob', playableOnly: true),
+          url: 'https://cdn.example.com/720p.m3u8',
+          kind: 'm3u8',
+          resolution: '1280x720',
+        ),
+        const SniffedMedia(url: 'blob:', kind: 'blob', playableOnly: true),
       ];
       expect(SniffedMedia.bestOf(items)?.url, contains('720p'));
       expect(
-          SniffedMedia.bestOf([
-            const SniffedMedia(
-                url: 'blob:', kind: 'blob', playableOnly: true),
-          ]),
-          isNull);
+        SniffedMedia.bestOf([
+          const SniffedMedia(url: 'blob:', kind: 'blob', playableOnly: true),
+        ]),
+        isNull,
+      );
     });
   });
 
@@ -166,7 +179,9 @@ void main() {
     test('copyWith 把 Dart 条目的分辨率/码率/时长抄到原生条目上', () {
       // 原生候选转成的条目：只有地址和类型，没有任何元数据。
       const native = SniffedMedia(
-          url: 'https://cdn.example.com/master.m3u8', kind: 'm3u8');
+        url: 'https://cdn.example.com/master.m3u8',
+        kind: 'm3u8',
+      );
       // 同地址的 Dart 条目（groupAndEnrich 已富化过）：有完整元数据。
       const dart = SniffedMedia(
         url: 'https://cdn.example.com/master.m3u8',
@@ -183,8 +198,9 @@ void main() {
         estimatedSizeBytes:
             dart.estimatedSizeBytes ?? native.estimatedSizeBytes,
         durationSec: dart.durationSec ?? native.durationSec,
-        segmentCount:
-            dart.segmentCount > 0 ? dart.segmentCount : native.segmentCount,
+        segmentCount: dart.segmentCount > 0
+            ? dart.segmentCount
+            : native.segmentCount,
       );
       expect(merged.resolution, '1920x1080');
       expect(merged.bandwidth, 5000000);
@@ -194,8 +210,7 @@ void main() {
       expect(merged.url, native.url);
     });
 
-    test('groupAndEnrich 注入假播放列表：不联网也能富化（供原生富化兜底用）',
-        () async {
+    test('groupAndEnrich 注入假播放列表：不联网也能富化（供原生富化兜底用）', () async {
       const master =
           '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720\n720p.m3u8\n';
       const media = '#EXTM3U\n#EXTINF:8.0,\na.ts\n#EXTINF:8.0,\nb.ts\n';
@@ -255,13 +270,11 @@ void main() {
       expect(t!.poster, 'https://cdn.example.com/poster.jpg');
       // 假地址下不成是预期的（任务会失败），但封面必须已存进任务里。
       await Future.delayed(const Duration(seconds: 1));
-      final stored =
-          DownloadManager.instance.taskFor('sniff-fix4-poster-test');
+      final stored = DownloadManager.instance.taskFor('sniff-fix4-poster-test');
       expect(stored?.poster, 'https://cdn.example.com/poster.jpg');
     });
 
-    testWidgets('PosterThumb 没封面时显示图标占位，不写“无封面”',
-        (tester) async {
+    testWidgets('PosterThumb 没封面时显示图标占位，不写“无封面”', (tester) async {
       const item = VideoItem(
         id: 'v1',
         title: '视频标题',
@@ -277,7 +290,7 @@ void main() {
       );
       expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
       expect(find.text('无封面'), findsNothing);
-      // 大尺寸：图标 + 标题 + 来源/时长都显示。
+      // H-9：大尺寸也只放占位图标，标题统一放在图片下方。
       await tester.pumpWidget(
         const MaterialApp(
           home: Scaffold(
@@ -291,62 +304,65 @@ void main() {
       );
       expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
       expect(find.text('无封面'), findsNothing);
-      expect(find.text('视频标题'), findsOneWidget);
+      expect(find.text('视频标题'), findsNothing);
     });
   });
 
   group('③ 默认选中只选最优一条（SniffSheet 真弹）', () {
-    testWidgets('21 条里只勾质量最好的一条；没有可下的全不勾',
-        (tester) async {
+    testWidgets('21 条里只勾质量最好的一条；没有可下的全不勾', (tester) async {
       SharedPreferences.setMockInitialValues({});
       final store = await Store.load();
       final items = [
         const SniffedMedia(
-            url: 'https://cdn.example.com/720p.m3u8',
-            kind: 'm3u8',
-            resolution: '1280x720',
-            bandwidth: 2800000,
-            durationSec: 60),
+          url: 'https://cdn.example.com/720p.m3u8',
+          kind: 'm3u8',
+          resolution: '1280x720',
+          bandwidth: 2800000,
+          durationSec: 60,
+        ),
         const SniffedMedia(
-            url: 'https://cdn.example.com/1080p.m3u8',
-            kind: 'm3u8',
-            resolution: '1920x1080',
-            bandwidth: 5000000,
-            durationSec: 60),
+          url: 'https://cdn.example.com/1080p.m3u8',
+          kind: 'm3u8',
+          resolution: '1920x1080',
+          bandwidth: 5000000,
+          durationSec: 60,
+        ),
         const SniffedMedia(
-            url: 'https://cdn.example.com/small.mp4',
-            kind: 'mp4',
-            sizeBytes: 50 * 1024 * 1024),
-        const SniffedMedia(
-            url: 'blob:', kind: 'blob', playableOnly: true),
+          url: 'https://cdn.example.com/small.mp4',
+          kind: 'mp4',
+          sizeBytes: 50 * 1024 * 1024,
+        ),
+        const SniffedMedia(url: 'blob:', kind: 'blob', playableOnly: true),
       ];
-      await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => ElevatedButton(
-              onPressed: () => SniffSheet.show(
-                context,
-                items: items,
-                pageTitle: '测试页',
-                sourceId: 'web',
-                pageUrl: pageUrl,
-                store: store,
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () => SniffSheet.show(
+                  context,
+                  items: items,
+                  pageTitle: '测试页',
+                  sourceId: 'web',
+                  pageUrl: pageUrl,
+                  store: store,
+                ),
+                child: const Text('打开'),
               ),
-              child: const Text('打开'),
             ),
           ),
         ),
-      ));
+      );
       await tester.tap(find.text('打开'));
       await tester.pumpAndSettle();
       // 只看媒体条目的勾选（ts 转 mp4 那行勾选不算）：标题是地址的那些。
       final tiles = tester
           .widgetList<CheckboxListTile>(find.byType(CheckboxListTile))
           .where((t) {
-        final title = t.title;
-        return title is Text &&
-            ((title.data ?? '').startsWith('https://'));
-      }).toList();
+            final title = t.title;
+            return title is Text && ((title.data ?? '').startsWith('https://'));
+          })
+          .toList();
       expect(tiles.length, 3); // 3 条可下；blob 不可勾，不在其中
       final checked = tiles.where((t) => t.value == true).toList();
       expect(checked.length, 1);

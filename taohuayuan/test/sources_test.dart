@@ -40,7 +40,7 @@ void main() {
 ''';
     final items = NiacgSource.parseSearchHtml(html);
     expect(items.length, 2); // 重复去重
-    expect(items[0].pageUrl, 'https://www.niacg.com/showinfo-21-12345-0.html');
+    expect(items[0].pageUrl, 'https://www.xpicvid.org/showinfo-21-12345-0.html');
   });
 
   test('第 45 条：Niacg 解析容错——title 在 href 前面、只有 img alt 也收', () {

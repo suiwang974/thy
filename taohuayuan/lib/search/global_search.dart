@@ -8,10 +8,10 @@ enum SearchEngine {
 
   /// 界面上展示的引擎名称。
   String get displayName => switch (this) {
-        SearchEngine.bing => 'Bing',
-        SearchEngine.google => 'Google',
-        SearchEngine.duckduckgo => 'DuckDuckGo',
-      };
+    SearchEngine.bing => 'Bing',
+    SearchEngine.google => 'Google',
+    SearchEngine.duckduckgo => 'DuckDuckGo',
+  };
 
   /// 把搜索词拼成该引擎的搜索页地址。
   String searchUrl(String query) {
@@ -85,6 +85,12 @@ class GlobalSearch {
     if (uri != null &&
         (uri.scheme == 'http' || uri.scheme == 'https') &&
         uri.host.contains('.')) {
+      if (uri.host == 'niacg.com' || uri.host == 'www.niacg.com') {
+        return ResolvedNavigation(
+          url: uri.replace(scheme: 'https', host: 'www.xpicvid.org').toString(),
+          isSearch: false,
+        );
+      }
       return ResolvedNavigation(url: trimmed, isSearch: false);
     }
 
@@ -93,6 +99,12 @@ class GlobalSearch {
         trimmed.contains('.') &&
         isKnownHost != null &&
         isKnownHost(trimmed)) {
+      if (trimmed == 'niacg.com' || trimmed == 'www.niacg.com') {
+        return const ResolvedNavigation(
+          url: 'https://www.xpicvid.org/',
+          isSearch: false,
+        );
+      }
       return ResolvedNavigation(url: 'https://$trimmed/', isSearch: false);
     }
 
@@ -106,7 +118,10 @@ class GlobalSearch {
   }
 
   /// 返回 order 里 current 的下一个引擎；不在 order 里或已是最后一个返回 null。
-  static SearchEngine? nextEngine(SearchEngine current, List<SearchEngine> order) {
+  static SearchEngine? nextEngine(
+    SearchEngine current,
+    List<SearchEngine> order,
+  ) {
     final int index = order.indexOf(current);
     if (index == -1 || index + 1 >= order.length) {
       return null;

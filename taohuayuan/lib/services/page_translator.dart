@@ -12,6 +12,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 /// 页面翻译过程中抛出的异常。
@@ -92,6 +93,28 @@ class PageTranslator {
 
   /// 相邻两次请求之间的间隔，避免触发限流。
   static const Duration requestGap = Duration(milliseconds: 120);
+  static const Duration providerTimeout = Duration(seconds: 4);
+  static const int providerFailureLimit = 3;
+  static const List<String> providerOrder = [
+    'google-gtx',
+    'yandex',
+    'google-dict-chrome-ex',
+    'iciba',
+    'mymemory',
+  ];
+  static final Map<String, int> _providerFailures = {};
+  static final Map<String, DateTime> _disabledUntil = {};
+  static const providerCooldown = Duration(minutes: 2);
+
+  @visibleForTesting
+  static Set<String> get disabledProviders =>
+      Set.unmodifiable(_disabledUntil.keys);
+
+  @visibleForTesting
+  static void resetProviderHealthForTesting() {
+    _providerFailures.clear();
+    _disabledUntil.clear();
+  }
 
   /// 私有构造，禁止外部实例化。
   PageTranslator._();
@@ -294,35 +317,52 @@ class PageTranslator {
 
   /// 翻译单条文本并返回译文。
   ///
-  /// 按顺序尝试 6 个免费接口，成功一个立即返回：
-  /// 1. Bilibili 翻译；2. 爱词霸；3. 彩云小译；4. Yandex；
-  /// 5. Google（dict-chrome-ex）；6. Google（gtx）。
-  /// Google 放最后：它老是不稳定（常被拦、限流）。
+  /// 快速端点优先：Google gtx、Yandex、Google dict、爱词霸、MyMemory。
+  /// 每个端点最多等待 4 秒，整条链最长约 20 秒。
   /// 某个接口失败（网络异常、超时、状态码非 200、解析失败）就换下一个；
   /// 6 个全失败则抛出 [PageTranslationException]。
   ///
   /// 传入 [client] 时复用该客户端且不会关闭它；未传入时内部新建一个，
   /// 用完自动关闭。
-  static Future<String> translateOne(String text, {http.Client? client}) async {
+  static Future<String> translateOne(
+    String text, {
+    http.Client? client,
+    Set<String> skipProviders = const {},
+  }) async {
     final http.Client httpClient = client ?? http.Client();
     final bool ownsClient = client == null;
 
     try {
-      final List<Future<String> Function()> attempts =
-          <Future<String> Function()>[
-        () => _requestBilibili(httpClient, text),
-        () => _requestIciba(httpClient, text),
-        () => _requestCaiyun(httpClient, text),
-        () => _requestYandex(httpClient, text),
-        () => _requestOnce(httpClient, text, 'dict-chrome-ex'),
-        () => _requestOnce(httpClient, text, 'gtx'),
+      final attempts = <(String, Future<String> Function())>[
+        ('google-gtx', () => _requestOnce(httpClient, text, 'gtx')),
+        ('yandex', () => _requestYandex(httpClient, text)),
+        (
+          'google-dict-chrome-ex',
+          () => _requestOnce(httpClient, text, 'dict-chrome-ex'),
+        ),
+        ('iciba', () => _requestIciba(httpClient, text)),
+        ('mymemory', () => _requestMyMemory(httpClient, text)),
       ];
-      for (final Future<String> Function() attempt in attempts) {
-        try {
-          return await attempt();
-        } on PageTranslationException {
-          // 这个接口失败，换下一个继续试。
+      for (final (name, attempt) in attempts) {
+        if (skipProviders.contains(name)) continue;
+        final disabledUntil = _disabledUntil[name];
+        if (disabledUntil != null && disabledUntil.isAfter(DateTime.now())) {
           continue;
+        }
+        if (disabledUntil != null) {
+          _disabledUntil.remove(name);
+          _providerFailures.remove(name);
+        }
+        try {
+          final translated = await attempt().timeout(providerTimeout);
+          _providerFailures.remove(name);
+          return translated;
+        } catch (_) {
+          final failures = (_providerFailures[name] ?? 0) + 1;
+          _providerFailures[name] = failures;
+          if (failures >= providerFailureLimit) {
+            _disabledUntil[name] = DateTime.now().add(providerCooldown);
+          }
         }
       }
       throw const PageTranslationException('全部翻译接口都失败了');
@@ -386,21 +426,23 @@ class PageTranslator {
     String clientParam,
   ) async {
     final Uri uri = Uri.parse(
-      'https://translate.google.com/translate_a/single'
+      'https://${clientParam == 'gtx' ? 'translate.googleapis.com' : 'translate.google.com'}/translate_a/single'
       '?client=$clientParam&sl=auto&tl=$targetLang&dt=t'
       '&q=${Uri.encodeQueryComponent(text)}',
     );
 
     http.Response response;
     try {
-      response = await client.get(
-        uri,
-        headers: const <String, String>{
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
-              'Chrome/120.0 Mobile Safari/537.36',
-        },
-      ).timeout(const Duration(seconds: 10));
+      response = await client
+          .get(
+            uri,
+            headers: const <String, String>{
+              'User-Agent':
+                  'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+                  'Chrome/120.0 Mobile Safari/537.36',
+            },
+          )
+          .timeout(providerTimeout);
     } catch (error) {
       throw PageTranslationException('请求翻译接口失败：$error');
     }
@@ -434,7 +476,7 @@ class PageTranslator {
     try {
       response = await client
           .post(uri, headers: headers, body: body)
-          .timeout(const Duration(seconds: 10));
+          .timeout(providerTimeout);
     } catch (error) {
       throw PageTranslationException('请求翻译接口失败：$error');
     }
@@ -453,11 +495,64 @@ class PageTranslator {
     return parser(decodedBody);
   }
 
-  /// 调 Bilibili 翻译接口（OpenAI 兼容 chat completions）翻一条（内部使用）。
-  static Future<String> _requestBilibili(
+  static Future<String> _requestMyMemory(
     http.Client client,
     String text,
-  ) {
+  ) async {
+    final chunks = <String>[];
+    var current = StringBuffer();
+    var bytes = 0;
+    for (final rune in text.runes) {
+      final piece = String.fromCharCode(rune);
+      final length = utf8.encode(piece).length;
+      if (bytes + length > 500) {
+        chunks.add(current.toString());
+        current = StringBuffer();
+        bytes = 0;
+      }
+      current.write(piece);
+      bytes += length;
+    }
+    if (current.isNotEmpty) chunks.add(current.toString());
+    final translated = <String>[];
+    for (final chunk in chunks) {
+      translated.add(await _requestMyMemoryChunk(client, chunk));
+    }
+    return translated.join();
+  }
+
+  static Future<String> _requestMyMemoryChunk(
+    http.Client client,
+    String text,
+  ) async {
+    final uri = Uri.https('api.mymemory.translated.net', '/get', {
+      'q': text,
+      'langpair': 'en|zh-CN',
+    });
+    try {
+      final response = await client.get(uri).timeout(providerTimeout);
+      if (response.statusCode != 200) {
+        throw PageTranslationException('MyMemory 返回状态码 ${response.statusCode}');
+      }
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map || decoded['responseStatus'] != 200) {
+        throw const PageTranslationException('MyMemory 暂时无法翻译');
+      }
+      final translated = decoded['responseData']?['translatedText'];
+      if (translated is! String || translated.trim().isEmpty) {
+        throw const PageTranslationException('MyMemory 返回的译文为空');
+      }
+      return translated.trim();
+    } on PageTranslationException {
+      rethrow;
+    } catch (e) {
+      throw PageTranslationException('MyMemory 请求失败：$e');
+    }
+  }
+
+  /// 调 Bilibili 翻译接口（OpenAI 兼容 chat completions）翻一条（内部使用）。
+  // ignore: unused_element
+  static Future<String> _requestBilibili(http.Client client, String text) {
     final Uri uri = Uri.parse(
       'https://index-translate.bilibili.com/v1/chat/completions',
     );
@@ -466,7 +561,8 @@ class PageTranslator {
       'messages': <Map<String, String>>[
         <String, String>{
           'role': 'system',
-          'content': '你是一名专业的译者，把下面的英文原文翻译成简体中文。'
+          'content':
+              '你是一名专业的译者，把下面的英文原文翻译成简体中文。'
               '要求：自然流畅，避免直译腔；只输出译文，不加解释、不加引号。',
         },
         <String, String>{'role': 'user', 'content': text},
@@ -490,8 +586,7 @@ class PageTranslator {
   /// 签名是 MD5（路径 + client + key + 时间戳毫秒 + 固定 salt），
   /// 格式照爱词霸网页版的请求方式。
   static Future<String> _requestIciba(http.Client client, String text) {
-    final String timestamp =
-        DateTime.now().millisecondsSinceEpoch.toString();
+    final String timestamp = DateTime.now().millisecondsSinceEpoch.toString();
     final String signature = md5
         .convert(
           utf8.encode(
@@ -529,6 +624,7 @@ class PageTranslator {
   }
 
   /// 调彩云小译接口翻一条（内部使用）。
+  // ignore: unused_element
   static Future<String> _requestCaiyun(http.Client client, String text) {
     final math.Random random = math.Random();
     final String requestId = List<String>.generate(
@@ -571,8 +667,7 @@ class PageTranslator {
       'https://translate.yandex.net/api/v1/tr.json/translate'
       '?ucid=$ucid&srv=android&format=text',
     );
-    final String body =
-        'text=${Uri.encodeQueryComponent(text)}&lang=en-zh';
+    final String body = 'text=${Uri.encodeQueryComponent(text)}&lang=en-zh';
     return _postOnce(
       client,
       uri,
@@ -585,7 +680,8 @@ class PageTranslator {
     );
   }
 
-  static const String collectJs = r'''(function(){var out=[],total=0,map=new Map(),seq=0,skip={SCRIPT:1,STYLE:1,NOSCRIPT:1,TEXTAREA:1,INPUT:1,SELECT:1,OPTION:1,BUTTON:1};if(!document.body)return '[]';var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),n;while((n=w.nextNode())){var t=n.nodeValue;if(!t)continue;t=t.trim();if(!t||t.length>200||!/[A-Za-z]/.test(t))continue;var el=n.parentElement,bad=false,p;for(p=el;p;p=p.parentElement){if(skip[p.tagName]){bad=true;break;}}if(bad)continue;if(el!==document.body&&el!==document.documentElement&&el.offsetParent===null)continue;if(el.getClientRects().length===0)continue;var cs=getComputedStyle(el);if(cs.visibility==='hidden'||cs.display==='none')continue;var idx=map.get(el);if(idx===undefined){idx=++seq;map.set(el,idx);el.setAttribute('data-pt-parent','p-'+idx);}var ci=Array.prototype.indexOf.call(el.childNodes,n);out.push({id:'pt-'+idx+'-'+ci,text:t});total+=t.length;if(out.length>=80||total>12000)break;}return JSON.stringify(out);})()''';
+  static const String collectJs =
+      r'''(function(){var out=[],total=0,map=new Map(),seq=0,skip={SCRIPT:1,STYLE:1,NOSCRIPT:1,TEXTAREA:1,INPUT:1,SELECT:1,OPTION:1,BUTTON:1};if(!document.body)return '[]';var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),n;while((n=w.nextNode())){var t=n.nodeValue;if(!t)continue;t=t.trim();if(!t||t.length>200||!/[A-Za-z]/.test(t))continue;var el=n.parentElement,bad=false,p;for(p=el;p;p=p.parentElement){if(skip[p.tagName]){bad=true;break;}}if(bad)continue;if(el!==document.body&&el!==document.documentElement&&el.offsetParent===null)continue;if(el.getClientRects().length===0)continue;var cs=getComputedStyle(el);if(cs.visibility==='hidden'||cs.display==='none')continue;var idx=map.get(el);if(idx===undefined){idx=++seq;map.set(el,idx);el.setAttribute('data-pt-parent','p-'+idx);}var ci=Array.prototype.indexOf.call(el.childNodes,n);out.push({id:'pt-'+idx+'-'+ci,text:t});total+=t.length;if(out.length>=80||total>12000)break;}return JSON.stringify(out);})()''';
 
   static String applyJs(Map<String, String> translations) {
     final j = jsonEncode(translations);

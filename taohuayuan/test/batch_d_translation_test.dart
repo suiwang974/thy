@@ -5,9 +5,11 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'package:taohuayuan/services/browser_page_translator.dart';
+import 'package:taohuayuan/services/page_translator.dart';
 import 'package:taohuayuan/services/content_translation.dart';
 
 void main() {
+  setUp(PageTranslator.resetProviderHealthForTesting);
   group('任务 10 · 浏览器页内翻译做实', () {
     test('googleapis gtx 端点：URL 带 client=gtx/sl=auto/tl/dt=t，解析译文', () async {
       Uri? captured;
@@ -34,12 +36,15 @@ void main() {
     test('googleapis 失败抛带原因的异常', () async {
       final mock = MockClient((request) async => http.Response('oops', 503));
       expect(
-        () => BrowserPageTranslator.translateViaGoogleApis('Hello', client: mock),
-        throwsA(isA<BrowserTranslationFailure>().having(
-          (e) => e.message,
-          'message',
-          contains('503'),
-        )),
+        () =>
+            BrowserPageTranslator.translateViaGoogleApis('Hello', client: mock),
+        throwsA(
+          isA<BrowserTranslationFailure>().having(
+            (e) => e.message,
+            'message',
+            contains('503'),
+          ),
+        ),
       );
     });
 
@@ -57,7 +62,10 @@ void main() {
         1,
       );
       // 直接 List 也认
-      expect(BrowserPageTranslator.parseCollectedNodes(nodes).first.text, 'Hello');
+      expect(
+        BrowserPageTranslator.parseCollectedNodes(nodes).first.text,
+        'Hello',
+      );
     });
 
     test('translatePage 抽节点 → 翻 → 写回 JS；失败带原因，不静默', () async {
@@ -65,12 +73,10 @@ void main() {
         if (request.url.host == 'translate.googleapis.com') {
           return http.Response('blocked', 403); // 模拟 googleapis 不通
         }
-        // 兜底链里第一路 Bilibili 成功
         return http.Response(
           jsonEncode({
-            'choices': [
-              {'message': {'content': '视频标题'}},
-            ],
+            'code': 200,
+            'text': ['视频标题'],
           }),
           200,
           headers: const {'content-type': 'application/json'},
@@ -125,10 +131,7 @@ void main() {
       expect(queue.rateLimited, isTrue);
       expect(queue.queued, 0);
       // 冷却期内新请求直接返回 null（保留原文）
-      expect(
-        await queue.request('another text', 'zh-CN'),
-        isNull,
-      );
+      expect(await queue.request('another text', 'zh-CN'), isNull);
       // 30 秒后才恢复（这里不真等 30 秒，只验状态）
       expect(queue.rateLimited, isTrue);
     });

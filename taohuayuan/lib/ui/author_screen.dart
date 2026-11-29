@@ -6,6 +6,7 @@ import '../models/video_item.dart';
 import '../services/author_aggregation.dart';
 import '../services/search_service.dart';
 import '../services/store.dart';
+import '../services/stream_resolver.dart';
 import '../services/web_search.dart';
 import 'content_translation.dart';
 import 'player_screen.dart';
@@ -40,6 +41,7 @@ class _AuthorScreenState extends State<AuthorScreen> {
     super.initState();
     _webController = WebViewController();
     _webRunner = WebSearchRunner(_webController);
+    StreamResolver.attachHiddenRunner(_webRunner);
     _followed = widget.store.followedAuthors.contains(widget.author);
     _load();
   }
@@ -94,7 +96,10 @@ class _AuthorScreenState extends State<AuthorScreen> {
       appBar: AppBar(
         backgroundColor: const Color(0xFF141419),
         iconTheme: const IconThemeData(color: Colors.white),
-        title: Text('👤 ${widget.author}', style: const TextStyle(color: Colors.white)),
+        title: Text(
+          '👤 ${widget.author}',
+          style: const TextStyle(color: Colors.white),
+        ),
         actions: [
           TranslationControls(),
           TextButton(
@@ -102,8 +107,10 @@ class _AuthorScreenState extends State<AuthorScreen> {
               await widget.store.toggleFollow(widget.author);
               setState(() => _followed = !_followed);
             },
-            child: Text(_followed ? '已关注 ✓' : '+ 关注',
-                style: const TextStyle(color: Colors.pinkAccent, fontSize: 15)),
+            child: Text(
+              _followed ? '已关注 ✓' : '+ 关注',
+              style: const TextStyle(color: Colors.pinkAccent, fontSize: 15),
+            ),
           ),
         ],
       ),
@@ -119,94 +126,122 @@ class _AuthorScreenState extends State<AuthorScreen> {
             ),
           ),
           _loading
-              ? const Center(child: CircularProgressIndicator(color: Colors.pinkAccent))
+              ? const Center(
+                  child: CircularProgressIndicator(color: Colors.pinkAccent),
+                )
               : TranslationPage(
                   enabled: widget.store.translateEnabled,
                   child: Column(
-                  children: [
-                    // 搜不全时明示：哪几个源没搜到、为什么（验证失败/超时/没这作者）。
-                    if (missing.isNotEmpty)
-                      Container(
-                        width: double.infinity,
-                        color: const Color(0xFF3A2A20),
-                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                        child: Text(
-                          '以下源没搜全（结果可能不完整）：\n'
-                          '${missing.map((s) => '· ${s.label}').join('\n')}',
-                          style: const TextStyle(color: Colors.amber, fontSize: 12),
+                    children: [
+                      // 搜不全时明示：哪几个源没搜到、为什么（验证失败/超时/没这作者）。
+                      if (missing.isNotEmpty)
+                        Container(
+                          width: double.infinity,
+                          color: const Color(0xFF3A2A20),
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                          child: Text(
+                            '以下源没搜全（结果可能不完整）：\n'
+                            '${missing.map((s) => '· ${s.label}').join('\n')}',
+                            style: const TextStyle(
+                              color: Colors.amber,
+                              fontSize: 12,
+                            ),
+                          ),
                         ),
-                      ),
-                    if (_videos.isEmpty)
-                      const Expanded(
-                        child: Center(
-                          child: Text('这个作者暂无在线结果，换个名字试试',
-                              style: TextStyle(color: Colors.white54)),
-                        ),
-                      )
-                    else ...[
-                      // 第 58 条：作者头像——真头像 > 第一条作品的封面 > 首字母圆圈。
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                        child: Row(
-                          children: [
-                            CircleAvatar(
-                              radius: 28,
-                              backgroundColor: Colors.pinkAccent,
-                              backgroundImage: _videos.first.avatarOrCover.isNotEmpty
-                                  ? NetworkImage(_videos.first.avatarOrCover)
-                                  : null,
-                              child: _videos.first.avatarOrCover.isEmpty
-                                  ? Text(
-                                      widget.author.isNotEmpty
-                                          ? widget.author[0].toUpperCase()
-                                          : '?',
-                                      style: const TextStyle(
+                      if (_videos.isEmpty)
+                        const Expanded(
+                          child: Center(
+                            child: Text(
+                              '这个作者暂无在线结果，换个名字试试',
+                              style: TextStyle(color: Colors.white54),
+                            ),
+                          ),
+                        )
+                      else ...[
+                        // 第 58 条：作者头像——真头像 > 第一条作品的封面 > 首字母圆圈。
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                          child: Row(
+                            children: [
+                              CircleAvatar(
+                                radius: 28,
+                                backgroundColor: Colors.pinkAccent,
+                                backgroundImage:
+                                    _videos.first.avatarOrCover.isNotEmpty
+                                    ? NetworkImage(_videos.first.avatarOrCover)
+                                    : null,
+                                child: _videos.first.avatarOrCover.isEmpty
+                                    ? Text(
+                                        widget.author.isNotEmpty
+                                            ? widget.author[0].toUpperCase()
+                                            : '?',
+                                        style: const TextStyle(
                                           color: Colors.white,
                                           fontWeight: FontWeight.bold,
-                                          fontSize: 22))
-                                  : null,
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(widget.author,
+                                          fontSize: 22,
+                                        ),
+                                      )
+                                    : null,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      widget.author,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 17,
-                                          fontWeight: FontWeight.bold)),
-                                  Text('${_videos.length} 条视频',
-                                      style: const TextStyle(color: Colors.white54, fontSize: 13)),
-                                ],
+                                        color: Colors.white,
+                                        fontSize: 17,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${_videos.length} 条视频',
+                                      style: const TextStyle(
+                                        color: Colors.white54,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          child: GridView.builder(
+                            padding: const EdgeInsets.all(16),
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: 2,
+                                  crossAxisSpacing: 12,
+                                  mainAxisSpacing: 14,
+                                  childAspectRatio: 16 / 13,
+                                ),
+                            itemCount: _videos.length,
+                            itemBuilder: (_, i) => VideoCard(
+                              item: _videos[i],
+                              store: widget.store,
+                              // 任务 9：来源角标明显化。
+                              prominentSource: true,
+                              onTap: () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => PlayerScreen(
+                                    item: _videos[i],
+                                    playlist: _videos,
+                                    store: widget.store,
+                                  ),
+                                ),
                               ),
                             ),
-                          ],
-                        ),
-                      ),
-                      Expanded(
-                        child: GridView.builder(
-                          padding: const EdgeInsets.all(16),
-                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 2, crossAxisSpacing: 12, mainAxisSpacing: 14, childAspectRatio: 16 / 13,
-                          ),
-                          itemCount: _videos.length,
-                          itemBuilder: (_, i) => VideoCard(
-                            item: _videos[i],
-                            store: widget.store,
-                            // 任务 9：来源角标明显化。
-                            prominentSource: true,
-                            onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                              builder: (_) => PlayerScreen(item: _videos[i], playlist: _videos, store: widget.store),
-                            )),
                           ),
                         ),
-                      ),
+                      ],
                     ],
-                  ],
                   ),
                 ),
         ],

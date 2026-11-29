@@ -8,13 +8,18 @@ const String successResponseBody =
     '[[["你好","Hello",null,null,10]],null,"en",null,null,null,null,[]]';
 
 void main() {
+  setUp(PageTranslator.resetProviderHealthForTesting);
   group('translateOne 重试与失败', () {
-    test('前面 5 个失败后走 gtx 成功', () async {
+    test('首选 googleapis gtx 成功', () async {
       var calls = 0;
       final mock = MockClient((http.Request request) async {
         calls++;
         if (request.url.queryParameters['client'] == 'gtx') {
-          return http.Response(successResponseBody, 200, headers: const {'content-type': 'application/json; charset=utf-8'});
+          return http.Response(
+            successResponseBody,
+            200,
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          );
         }
         return http.Response('error', 500);
       });
@@ -22,7 +27,7 @@ void main() {
       final result = await PageTranslator.translateOne('Hello', client: mock);
 
       expect(result, '你好');
-      expect(calls, 6);
+      expect(calls, 1);
     });
 
     test('全部失败抛异常', () async {
@@ -49,13 +54,18 @@ void main() {
             headers: const {'content-type': 'application/json; charset=utf-8'},
           );
         }
-        return http.Response(successResponseBody, 200, headers: const {'content-type': 'application/json; charset=utf-8'});
+        return http.Response(
+          successResponseBody,
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
       });
 
-      final result = await PageTranslator.translateTexts(
-        ['Hello', 'Hi', 'Hello'],
-        client: mock,
-      );
+      final result = await PageTranslator.translateTexts([
+        'Hello',
+        'Hi',
+        'Hello',
+      ], client: mock);
 
       expect(result.length, 2);
       expect(calls, 2);
@@ -65,7 +75,11 @@ void main() {
       var calls = 0;
       final mock = MockClient((http.Request request) async {
         calls++;
-        return http.Response(successResponseBody, 200, headers: const {'content-type': 'application/json; charset=utf-8'});
+        return http.Response(
+          successResponseBody,
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
       });
 
       final result = await PageTranslator.translateTexts([], client: mock);
@@ -79,7 +93,11 @@ void main() {
         if (request.url.queryParameters['q'] == 'Hi') {
           return http.Response('error', 500);
         }
-        return http.Response(successResponseBody, 200, headers: const {'content-type': 'application/json; charset=utf-8'});
+        return http.Response(
+          successResponseBody,
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
       });
 
       expect(

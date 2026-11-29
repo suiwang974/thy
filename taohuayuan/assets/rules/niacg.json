@@ -2,11 +2,13 @@
   "id": "niacg",
   "displayName": "Niacg",
   "hosts": [
+    "xpicvid.org",
+    "www.xpicvid.org",
     "niacg.com",
     "www.niacg.com"
   ],
   "searchMode": "sniffOnly",
-  "entryUrl": "https://www.niacg.com/",
+  "entryUrl": "https://www.xpicvid.org/",
   "mirrors": [],
   "adapterPath": [
     "network",

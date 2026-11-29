@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
@@ -12,7 +13,12 @@ import '../services/fullscreen_controls.dart';
 import '../services/recommend.dart';
 import '../services/search_service.dart';
 import '../services/shorts_preload.dart';
+import '../services/playback_fallback.dart';
+import '../services/video_controller_disposal.dart';
+import '../services/shorts_feed.dart';
+export '../services/shorts_feed.dart' show shortStreamSourceIds;
 import '../services/store.dart';
+import '../services/sniffer.dart';
 import '../services/stream_resolver.dart';
 import '../services/web_search.dart';
 import 'author_screen.dart';
@@ -79,7 +85,7 @@ bool shouldRefreshShortsOnTabTap({
 }) => tappedIndex == shortsIndex && currentIndex == shortsIndex;
 
 /// 短视频页：竖屏上下滑，滑到哪段就真播哪段的视频（不是只放封面图）。
-/// 数据走已启用源的实时热门（没有本地目录）；滑到下一段前先预探它的直链。
+/// 数据走已启用源的实时热门（没有本地目录）；滑到下一条前先预探它的直链。
 /// 点一下放大横屏；再点一下暂停/继续。
 /// - 超过 30 分钟的长片不进短视频流（2026-11-09 用户定）；
 /// - 滑到底自动加载下一批（无限加载，不是 60 条就到底）；
@@ -119,29 +125,18 @@ class ShortsScreen extends StatefulWidget {
   State<ShortsScreen> createState() => _ShortsScreenState();
 }
 
-/// 短片才进短视频流：时长超过 30 分钟（1800 秒）的不要；
-/// 时长未知的留着（没数据不能直接丢）。
-bool isShortForShorts(VideoItem v) =>
-    v.durationSec <= 0 || v.durationSec <= 1800;
+/// Only dedicated vertical-short feeds enter the swipe stream. Unknown
+/// duration is acceptable for these sources; known clips over three minutes
+/// and all general-purpose video sources are excluded.
+bool isShortForShorts(VideoItem v) => isVerticalShort(v);
 
 /// Sort shorts by the existing taste score while keeping rule34 first stably.
 /// rule34 置顶要“稳定”：按输入时的先后排，不跟 ranked 里被“试新”打乱的顺序走。
 List<VideoItem> rankShortsForTaste(List<VideoItem> items, Store store) {
-  final ranked = rankRecommendations(items, TasteProfile.fromStore(store));
-  final byId = {for (final s in ranked) s.item.id: s.item};
-  final rule34 = <VideoItem>[];
-  final seenRule34 = <String>{};
-  for (final v in items) {
-    if (v.source != 'rule34videos') continue;
-    if (!seenRule34.add(v.id)) continue; // 去重，和 rankRecommendations 一致
-    final rankedItem = byId[v.id];
-    if (rankedItem != null) rule34.add(rankedItem);
-  }
-  final others = ranked
-      .where((s) => s.item.source != 'rule34videos')
-      .map((s) => s.item)
-      .toList();
-  return SearchService.limitShortSourceShares([...rule34, ...others]);
+  return rankRecommendations(
+    items,
+    TasteProfile.fromStore(store),
+  ).map((entry) => entry.item).toList();
 }
 
 /// 第 64 条：滑回来接着播——存过的进度只有同时满足下面两条才恢复：
@@ -186,6 +181,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
 
   /// 第 55 条：是不是搜索流模式（searchQuery 非空）。
   bool get _searchMode =>
+      widget.searchItems != null ||
       widget.searchQuery != null && widget.searchQuery!.isNotEmpty;
 
   /// “最新”标签额外的新片：eporner API order=latest 真拉的，只进最新，
@@ -227,10 +223,35 @@ class _ShortsScreenState extends State<ShortsScreen> {
     _feedWebRunner = WebSearchRunner(_feedWebController);
     if (!_searchMode) StreamResolver.attachHiddenRunner(_feedWebRunner);
     widget.store.proxyEnabledListenable.addListener(_onProxyChanged);
+    ShortsPlaybackGate.playerActive.addListener(_onPlayerGateChanged);
     _muted = ValueNotifier<bool>(widget.store.shortsMuted);
+    if (!widget.visible || ShortsPlaybackGate.playerActive.value) {
+      _preloader.suspend();
+    }
     // 第 55 条：搜索流模式不绑点栏刷新（它不在底部栏里，刷新走搜索页重搜）。
     if (!_searchMode) widget.refreshController?.bind(_refresh);
     _load();
+  }
+
+  @override
+  void didUpdateWidget(ShortsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.visible != widget.visible) {
+      if (!widget.visible || ShortsPlaybackGate.playerActive.value) {
+        _preloader.suspend();
+      } else {
+        _preloader.resume();
+      }
+    }
+  }
+
+  void _onPlayerGateChanged() {
+    if (!widget.visible || ShortsPlaybackGate.playerActive.value) {
+      _preloader.suspend();
+    } else {
+      _preloader.resume();
+    }
+    if (mounted) setState(() {});
   }
 
   void _onProxyChanged() {
@@ -269,6 +290,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     StreamResolver.detachHiddenRunner(_feedWebRunner);
     _feedWebRunner.close();
     widget.store.proxyEnabledListenable.removeListener(_onProxyChanged);
+    ShortsPlaybackGate.playerActive.removeListener(_onPlayerGateChanged);
     _preloader.dispose();
     _pageController?.dispose();
     _currentPage.dispose();
@@ -325,22 +347,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     _sourceSkips.clear();
     final rotation = widget.store.shortsRotation + 1;
     await widget.store.setShortsRotation(rotation);
-    final feed =
-        await SearchService(
-          disabledSources: widget.store.disabledSources,
-          webSearch: _feedWebRunner,
-        ).homeFeed(
-          rotation: rotation,
-          firstSourceId: 'rule34videos',
-          proxyEnabled: proxyAtStart,
-          domesticQuotaPercent: widget.store.domesticQuotaPercent,
-          foreignQuotaPercent: widget.store.foreignQuotaPercent,
-          rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
-          onSourceSkipped: (sourceId, reason) {
-            if (!mounted) return;
-            setState(() => _sourceSkips[sourceId] = reason);
-          },
-        );
+    final feed = await ShortsFeed.load(widget.store, rotation: rotation);
     if (!mounted) return;
     if (proxyAtStart != widget.store.proxyEnabled) {
       unawaited(_load());
@@ -412,22 +419,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     _sourceSkips.clear();
     final rotation = widget.store.shortsRotation + 1;
     await widget.store.setShortsRotation(rotation);
-    final feed =
-        await SearchService(
-          disabledSources: widget.store.disabledSources,
-          webSearch: _feedWebRunner,
-        ).homeFeed(
-          rotation: rotation,
-          firstSourceId: 'rule34videos',
-          proxyEnabled: proxyAtStart,
-          domesticQuotaPercent: widget.store.domesticQuotaPercent,
-          foreignQuotaPercent: widget.store.foreignQuotaPercent,
-          rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
-          onSourceSkipped: (sourceId, reason) {
-            if (!mounted) return;
-            setState(() => _sourceSkips[sourceId] = reason);
-          },
-        );
+    final feed = await ShortsFeed.load(widget.store, rotation: rotation);
     if (!mounted || gen != _feedGen) {
       _refreshing = false;
       return;
@@ -497,18 +489,10 @@ class _ShortsScreenState extends State<ShortsScreen> {
   Future<void> _loadLatestExtra() async {
     final gen = _feedGen;
     try {
-      final feed =
-          await SearchService(
-            disabledSources: widget.store.disabledSources,
-            webSearch: _feedWebRunner,
-          ).homeFeed(
-            rotation: widget.store.shortsRotation + _latestPage,
-            firstSourceId: 'rule34videos',
-            proxyEnabled: widget.store.proxyEnabled,
-            domesticQuotaPercent: widget.store.domesticQuotaPercent,
-            foreignQuotaPercent: widget.store.foreignQuotaPercent,
-            rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
-          );
+      final feed = await ShortsFeed.load(
+        widget.store,
+        rotation: widget.store.shortsRotation + _latestPage,
+      );
       if (!mounted || gen != _feedGen) return;
       final fresh = sortShortsByNewest(feed.where(isShortForShorts).toList());
       if (fresh.isEmpty) return;
@@ -517,7 +501,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
         ..._recItems.map((v) => v.id),
         ..._latestExtra.map((v) => v.id),
       };
-      final deduped = SearchService.limitShortSourceShares(fresh.where((v) => seen.add(v.id)).toList());
+      final deduped = fresh.where((v) => seen.add(v.id)).toList();
       if (deduped.isEmpty) return;
       setState(() {
         _latestExtra = [..._latestExtra, ...deduped];
@@ -541,6 +525,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
       try {
         final more =
             await SearchService(
+              sources: shortVideoSources(),
               disabledSources: widget.store.disabledSources,
               webSearch: widget.webSearch,
             ).searchPage(
@@ -550,7 +535,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
               domesticQuotaPercent: widget.store.domesticQuotaPercent,
               foreignQuotaPercent: widget.store.foreignQuotaPercent,
               rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
-              applyFeedQuotas: true,
+              applyFeedQuotas: false,
             );
         if (!mounted || gen != _feedGen) {
           if (mounted) setState(() => _loadingMore = false);
@@ -583,6 +568,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     try {
       final more =
           await SearchService(
+            sources: shortVideoSources(),
             disabledSources: widget.store.disabledSources,
             webSearch: _feedWebRunner,
           ).searchPage(
@@ -592,7 +578,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
             domesticQuotaPercent: widget.store.domesticQuotaPercent,
             foreignQuotaPercent: widget.store.foreignQuotaPercent,
             rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
-            applyFeedQuotas: true,
+            applyFeedQuotas: false,
           );
       // 第 49 条：等回来的路上流被刷新换过一批了，旧批次直接丢，别追加进新流。
       if (!mounted || gen != _feedGen) {
@@ -603,15 +589,9 @@ class _ShortsScreenState extends State<ShortsScreen> {
         ..._recItems.map((v) => v.id),
         ..._latestExtra.map((v) => v.id),
       };
-      final fresh = SearchService.limitShortSourceShares(more
-          .where(
-            (v) =>
-                isShortForShorts(v) &&
-                !seen.contains(v.id) &&
-                (widget.store.proxyEnabled ||
-                    const {'niacg', 'lianzu11'}.contains(v.source)),
-          )
-          .toList());
+      final fresh = more
+          .where((item) => isShortForShorts(item) && !seen.contains(item.id))
+          .toList();
       setState(() {
         _loadingMore = false;
         if (fresh.isEmpty) {
@@ -655,7 +635,9 @@ class _ShortsScreenState extends State<ShortsScreen> {
     if (items.isEmpty) {
       return Center(
         child: Text(
-          _searchMode ? '这个搜索词没有能刷的短视频，换个词试试' : [
+          _searchMode
+              ? '这个搜索词没有能刷的短视频，换个词试试'
+              : [
                   '短视频流是空的，检查网络后切到推荐页下拉刷新再试',
                   ..._sourceSkips.entries.map((e) => '${e.key}：${e.value}'),
                 ].join('\n'),
@@ -698,41 +680,25 @@ class _ShortsScreenState extends State<ShortsScreen> {
             index: i,
             total: items.length,
             store: widget.store,
-            tabVisible: widget.visible,
+            tabVisible:
+                widget.visible && !ShortsPlaybackGate.playerActive.value,
             currentPage: _currentPage,
             muted: _muted,
             preloader: _preloader,
-          ),
-        ),
-        // 批次 E：隐藏 WebView 源没搜到时，说明是哪个源、为什么（静默跳过
-        // 也要给用户一个解释）；点一下收起，不挡视频、不挡滚动。
-        if (_sourceSkips.isNotEmpty && !_searchMode)
-          Positioned(
-            top: 52,
-            left: 12,
-            right: 12,
-            child: GestureDetector(
-              onTap: () {
-                if (mounted) setState(_sourceSkips.clear);
-              },
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.black54,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(
-                  _sourceSkips.entries
-                      .map((e) => '${e.key}：${e.value}')
-                      .join('；'),
-                  style: const TextStyle(color: Colors.amber, fontSize: 11),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
+            onNext: () {
+              final next = _currentPage.value + 1;
+              if (next >= items.length) {
+                unawaited(_loadMore());
+                return;
+              }
+              if (next < items.length) {
+                _pageController?.animateToPage(
+                  next,
+                  duration: const Duration(milliseconds: 250),
+                  curve: Curves.easeOut,
+                );
+              }
+            },
           ),
         ),
         // 第 48 条：顶上三个标签（推荐 / 最新 / 最热门），各记各的位置。
@@ -861,6 +827,7 @@ class _ShortPage extends StatefulWidget {
   final ValueNotifier<bool> muted;
   // 第 66 条：真预加载器——_init 先拿它建好的播放器，滑过去直接播。
   final ShortsPreloader preloader;
+  final VoidCallback? onNext;
   const _ShortPage({
     super.key,
     required this.item,
@@ -871,6 +838,7 @@ class _ShortPage extends StatefulWidget {
     required this.currentPage,
     required this.muted,
     required this.preloader,
+    this.onNext,
   });
 
   @override
@@ -886,6 +854,18 @@ class _ShortPageState extends State<_ShortPage>
       ValueNotifier<VideoPlayerController?>(null);
   WebViewController? _webController;
   String? _error;
+  bool _webLoading = false;
+  Timer? _embedPoll;
+  bool _embedPolling = false;
+  ResolvedStream? _capturedStream;
+  int _webProgress = 0;
+  bool _webFailed = false;
+  Timer? _webDeadline;
+  Timer? _nativeWatchdog;
+  PlaybackFallback? _fallback;
+  bool _initializing = false;
+  final _preparationClock = clock.stopwatch();
+
   bool _liked = false;
   late VideoItem _displayItem; // 预探补全后的条目（封面/时长补上了就用补全版）
   bool _muted = true;
@@ -893,6 +873,7 @@ class _ShortPageState extends State<_ShortPage>
   List<StreamVariant> _variants = [];
   String? _variantLabel;
   String? _currentStreamUrl;
+
   /// 当前播放器对应的直链（批次 C 任务 8：页面销毁时把播放器还回池子，
   /// 要连 stream 一起还；切画质后这里跟着换成新档位的直链）。
   ResolvedStream? _currentStream;
@@ -915,7 +896,8 @@ class _ShortPageState extends State<_ShortPage>
       (widget.currentPage.value - widget.index).abs() <= 2;
 
   bool get _isCurrent => widget.currentPage.value == widget.index;
-  bool get _shouldPlay => widget.tabVisible && _isCurrent;
+  bool get _shouldPlay =>
+      widget.tabVisible && _isCurrent && !ShortsPlaybackGate.playerActive.value;
 
   @override
   void initState() {
@@ -991,15 +973,41 @@ class _ShortPageState extends State<_ShortPage>
   }
 
   /// 只有“短视频栏可见 + 这一段正显示”才播，其他情况暂停。
-  /// PageView 会提前建下一段（_init 照常跑、直链照常解析），但没轮到它就不出声。
+  /// PageView 会提前建下一条（_init 照常跑、直链照常解析），但没轮到它就不出声。
   void _applyPlayState() {
+    if (!_shouldPlay) {
+      _saveProgress();
+      _fallback?.cancel();
+      _nativeWatchdog?.cancel();
+      _webDeadline?.cancel();
+      _embedPoll?.cancel();
+      _initializing = false;
+      final c = _controller;
+      final stream = _currentStream;
+      _controller = null;
+      _controllerNotifier.value = null;
+      if (c != null && stream != null) {
+        widget.preloader.release(widget.item, PreloadedShort(c, stream));
+      }
+      final web = _webController;
+      _webController = null;
+      if (!ShortsPlaybackGate.playerActive.value) {
+        StreamResolver.resumeHiddenRunners();
+      }
+      if (web != null) {
+        unawaited(
+          web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
+        );
+      }
+      if (mounted) setState(() {});
+      return;
+    }
     final c = _controller;
-    if (c == null || !c.value.isInitialized) return;
-    if (_shouldPlay) {
+    if (c != null && c.value.isInitialized) {
       c.setVolume(_muted ? 0 : 1);
       c.play();
-    } else {
-      c.pause();
+    } else if (!_initializing && _webController == null) {
+      _init();
     }
   }
 
@@ -1018,6 +1026,14 @@ class _ShortPageState extends State<_ShortPage>
   @override
   void dispose() {
     // 第 64 条：页面销毁前也存一次进度（滑远了被 PageView 回收时用）。
+    _fallback?.cancel();
+    _nativeWatchdog?.cancel();
+    _webDeadline?.cancel();
+    _embedPoll?.cancel();
+    if (_webController != null && !ShortsPlaybackGate.playerActive.value) {
+      StreamResolver.resumeHiddenRunners();
+    }
+    _webController?.loadRequest(Uri.parse('about:blank'));
     _saveProgress();
     widget.currentPage.removeListener(_onPageChanged);
     widget.muted.removeListener(_onMutedChanged);
@@ -1029,7 +1045,7 @@ class _ShortPageState extends State<_ShortPage>
     if (c != null && stream != null) {
       widget.preloader.release(widget.item, PreloadedShort(c, stream));
     } else {
-      c?.dispose();
+      disposeVideoController(c);
     }
     super.dispose();
   }
@@ -1038,72 +1054,121 @@ class _ShortPageState extends State<_ShortPage>
   /// 滑过去直接播；没有现成的（刚进流、滑得太快、预加载失败）就现建一个，
   /// 和以前一样。预加载失败返回 null 时走官方播放器兜底。
   Future<void> _init() async {
-    // 解析完用补全后的条目显示和核时长（详情页预探时顺带补了封面/时长）。
+    if (!_shouldPlay || _initializing) return;
+    _initializing = true;
+    _preparationClock
+      ..reset()
+      ..start();
     _displayItem = StreamResolver.enrich(widget.item);
-    final preloaded = await widget.preloader.take(widget.item);
-    if (!mounted) {
-      // 页面已经没了（滑远被回收），预加载的播放器不能留着。
-      if (preloaded != null) unawaited(preloaded.controller.dispose());
-      return;
-    }
-    if (preloaded == null) {
-      _embedOfficial('这段拿不到直链，用官方播放器看');
-      return;
-    }
-    final stream = preloaded.stream;
-    _currentStreamUrl = stream.url;
-    _currentStream = stream;
-    final c = preloaded.controller;
-    try {
-      // 预加载时已经 initialize + 循环 + 静音；这里只按当前状态补设置。
-      // mp4 靠播放器初始化后的真实时长再核一次：是预览就不播。
-      // 时长用补全后的条目（详情页预探时可能补了真实时长）。
-      // 第 37 条：先纠正离谱的列表时长（比如把图片尺寸当成时长），再判预览——
-      // 15 分钟的正片不能因为列表写错就被当成预览切走。
-      final actualSec = c.value.duration.inSeconds;
-      var listedSec = _displayItem.durationSec;
-      if (actualSec > 0 &&
-          listedSec > 0 &&
-          (listedSec > actualSec * 4 || actualSec > listedSec * 4)) {
-        listedSec = actualSec;
-        _displayItem = _displayItem.copyWith(durationSec: actualSec);
+    final flow = _fallback = PlaybackFallback();
+    bool active(PlaybackLease lease) =>
+        mounted && _shouldPlay && identical(_fallback, flow) && lease.isActive;
+    Future<bool> attach(PreloadedShort? prepared, PlaybackLease lease) async {
+      if (prepared == null) return false;
+      final c = prepared.controller;
+      var attached = false;
+      var released = false;
+      void release() {
+        if (released || attached) return;
+        released = true;
+        unawaited(disposeVideoController(c));
       }
-      if (StreamResolver.isPreviewDuration(
-        listedSec: listedSec,
-        actualSec: actualSec,
-      )) {
-        await c.dispose();
-        if (!mounted) return;
-        _embedOfficial('这段直链只有预览，用官方播放器看');
-        return;
-      }
-      setState(() {
-        _controller = c;
-        _controllerNotifier.value = c;
-      });
-      await c.setLooping(true);
-      await c.setVolume(_muted ? 0 : 1);
-      await c.setPlaybackSpeed(_speed);
-      // 第 64 条：滑回来接着播——存过进度就跳到上次的位置再播，进度条也在。
-      final resume = resumeSeekSeconds(
-        widget.store.watchPosition(widget.item.id),
-        actualSec,
-      );
-      if (resume != null) await c.seekTo(Duration(seconds: resume));
-      // 只有轮到这一段、且短视频栏可见才出声播；没轮到它就只准备好、不播。
-      if (_shouldPlay) await c.play();
-      // 第 47 条：初始就是当前这段的，没作者也补一个（滑过来的走 _onPageChanged）。
-      if (_isCurrent) unawaited(_maybeResolveAuthor());
-      unawaited(_loadVariants());
-    } catch (e) {
-      await _controller?.dispose();
-      _controller = null;
-      _controllerNotifier.value = null;
-      if (mounted) {
-        final s = e.toString().replaceAll(RegExp(r'\s+'), ' ');
-        _embedOfficial('播不起来：${s.length > 90 ? '${s.substring(0, 90)}…' : s}');
+
+      lease.onCancel(release);
+      try {
+        if (!active(lease)) return false;
+        final actualSec = c.value.duration.inSeconds;
+        if (StreamResolver.isPreviewDuration(
+          listedSec: _displayItem.durationSec,
+          actualSec: actualSec,
+        )) {
+          return false;
+        }
+        await c.setVolume(_muted ? 0 : 1);
+        await c.setPlaybackSpeed(_speed);
+        final resume = resumeSeekSeconds(
+          widget.store.watchPosition(widget.item.id),
+          actualSec,
+        );
+        if (resume != null) await c.seekTo(Duration(seconds: resume));
+        if (!active(lease)) return false;
+        await c.play();
+        if (!active(lease)) return false;
+        setState(() {
+          _controller = c;
+          _controllerNotifier.value = c;
+          _currentStream = prepared.stream;
+          _currentStreamUrl = prepared.stream.url;
+          _error = null;
+        });
+        attached = true;
+        StreamResolver.resumeHiddenRunners();
+        _startNativeWatchdog(c);
+        unawaited(_loadVariants());
+        return true;
+      } finally {
+        lease.removeOnCancel(release);
+        if (!attached) release();
       }
     }
+
+    await flow.run(
+      direct: (refresh, lease) async {
+        if (refresh) {
+          StreamResolver.clearCacheFor(widget.item.id);
+          widget.preloader.drop(widget.item.id);
+        }
+        final prepared = refresh
+            ? await ShortsPreloader.buildCurrent(
+                widget.item,
+                isActive: () => active(lease),
+                lease: lease,
+                forceRefresh: true,
+              )
+            : await widget.preloader.take(widget.item, lease: lease);
+        return attach(prepared, lease);
+      },
+      hidden: (lease) async {
+        final stream = await StreamResolver.resolveViaHidden(
+          widget.item,
+          lease: lease,
+        );
+        if (stream == null || !active(lease)) return false;
+        return attach(
+          await ShortsPreloader.buildStream(
+            stream,
+            isActive: () => active(lease),
+            lease: lease,
+          ),
+          lease,
+        );
+      },
+      onStage: (stage) {
+        if (mounted && _shouldPlay && identical(_fallback, flow)) {
+          setState(() {});
+        }
+      },
+      official: (reason) {
+        if (mounted && _shouldPlay && identical(_fallback, flow)) {
+          _embedOfficial(reason);
+        }
+      },
+    );
+    if (identical(_fallback, flow)) _initializing = false;
+  }
+
+  void _startNativeWatchdog(VideoPlayerController c) {
+    _nativeWatchdog?.cancel();
+    final start = c.value.position;
+    _nativeWatchdog = Timer(const Duration(seconds: 5), () {
+      if (!mounted || !_shouldPlay || !identical(_controller, c)) return;
+      final value = c.value;
+      if (value.hasError ||
+          value.size.isEmpty ||
+          (value.isPlaying && value.position <= start)) {
+        _embedOfficial('原生播放器缓冲未出画面，已切换官方播放器');
+      }
+    });
   }
 
   /// 当前条目的画质档位（全屏分辨率菜单用）。
@@ -1126,15 +1191,47 @@ class _ShortPageState extends State<_ShortPage>
     if (old == null || v.url == _currentStreamUrl) return;
     final pos = old.value.position;
     final wasPlaying = old.value.isPlaying;
-    await old.dispose();
-    if (!mounted) return;
+    final playback = _fallback;
+    final lease = PlaybackLease();
+    bool active() =>
+        mounted &&
+        _shouldPlay &&
+        _webController == null &&
+        identical(_fallback, playback);
+    _nativeWatchdog?.cancel();
+    _preparationClock
+      ..reset()
+      ..start();
+    _initializing = true;
+    setState(() {
+      _controller = null;
+      _controllerNotifier.value = null;
+    });
+    unawaited(disposeVideoController(old));
+    PreloadedShort? prepared;
+    var attached = false;
     try {
-      final c = VideoPlayerController.networkUrl(
-        Uri.parse(v.url),
-        httpHeaders: v.headers,
-      );
-      await c.initialize();
-      if (!mounted) return;
+      prepared =
+          await ShortsPreloader.buildStream(
+            ResolvedStream(v.url, v.headers),
+            isActive: active,
+            lease: lease,
+          ).timeout(
+            const Duration(seconds: 12),
+            onTimeout: () {
+              lease.cancel();
+              return null;
+            },
+          );
+      if (!active()) return;
+      if (prepared == null) throw StateError('播放器初始化失败或超时');
+      final c = prepared.controller;
+      await c.setVolume(_muted ? 0 : 1).timeout(const Duration(seconds: 2));
+      await c.setPlaybackSpeed(_speed).timeout(const Duration(seconds: 2));
+      await c.seekTo(pos).timeout(const Duration(seconds: 2));
+      if (!active()) return;
+      if (wasPlaying) await c.play().timeout(const Duration(seconds: 2));
+      if (!active()) return;
       setState(() {
         _controller = c;
         _controllerNotifier.value = c;
@@ -1142,14 +1239,17 @@ class _ShortPageState extends State<_ShortPage>
         _currentStream = ResolvedStream(v.url, v.headers);
         _variantLabel = v.label;
       });
-      await c.setLooping(true);
-      await c.setVolume(_muted ? 0 : 1);
-      await c.setPlaybackSpeed(_speed);
-      await c.seekTo(pos);
-      if (wasPlaying && _shouldPlay) await c.play();
+      attached = true;
+      _startNativeWatchdog(c);
     } catch (_) {
-      if (!mounted) return;
+      if (!active()) return;
       _embedOfficial('切画质失败，用官方播放器看');
+    } finally {
+      lease.cancel();
+      if (!attached && prepared != null) {
+        unawaited(disposeVideoController(prepared.controller));
+      }
+      if (identical(_fallback, playback)) _initializing = false;
     }
   }
 
@@ -1158,9 +1258,45 @@ class _ShortPageState extends State<_ShortPage>
   /// 注意：短视频默认静音——WebView 里的站内播放器也按静音处理（JS 把 video 静音），
   /// 不然官方播放器那段会在后台出声。
   void _embedOfficial(String reason) {
+    if (!_shouldPlay) return;
+    if (!_initializing &&
+        _preparationClock.elapsed >= const Duration(seconds: 20)) {
+      _preparationClock
+        ..reset()
+        ..start();
+    }
+    _fallback?.cancel();
+    _nativeWatchdog?.cancel();
+    StreamResolver.pauseHiddenRunners();
+    _webDeadline?.cancel();
+    _embedPoll?.cancel();
+    _capturedStream = null;
+    final native = _controller;
+    _controller = null;
+    _controllerNotifier.value = null;
+    if (native != null) unawaited(disposeVideoController(native));
+    final previousWeb = _webController;
+    _webController = null;
+    if (previousWeb != null) {
+      unawaited(
+        previousWeb
+            .runJavaScript(
+              'window.stop();document.querySelectorAll("video,audio").forEach(function(v){v.pause();})',
+            )
+            .catchError((Object _) {}),
+      );
+      unawaited(
+        previousWeb
+            .loadRequest(Uri.parse('about:blank'))
+            .catchError((Object _) {}),
+      );
+    }
     final embed = _displayItem.embedUrl;
     if (embed.isEmpty) {
-      setState(() => _error = '$reason；这段也没有官方播放页可嵌，滑走看下一段');
+      setState(() {
+        _webFailed = true;
+        _error = '$reason；没有可用的官方播放页';
+      });
       return;
     }
     // 控制器先声明出来，再挂回调：回调里要调 _muteWebVideo(wc)，
@@ -1169,7 +1305,28 @@ class _ShortPageState extends State<_ShortPage>
     wc.setJavaScriptMode(JavaScriptMode.unrestricted);
     wc.setNavigationDelegate(
       NavigationDelegate(
+        onPageStarted: (_) {
+          if (mounted && identical(_webController, wc)) {
+            setState(() => _webLoading = true);
+          }
+        },
+        onProgress: (progress) {
+          if (mounted && identical(_webController, wc)) {
+            setState(() => _webProgress = progress);
+          }
+        },
         onPageFinished: (_) async {
+          if (!mounted || !identical(_webController, wc)) return;
+          _webDeadline?.cancel();
+          setState(() {
+            _webLoading = false;
+            _webFailed = false;
+          });
+          _embedPoll?.cancel();
+          _embedPoll = Timer.periodic(
+            const Duration(seconds: 3),
+            (_) => _pollEmbed(wc),
+          );
           if (_muted) {
             await _muteWebVideo(wc);
             await Future.delayed(const Duration(seconds: 4));
@@ -1183,31 +1340,139 @@ class _ShortPageState extends State<_ShortPage>
             } catch (_) {}
           }
         },
-        onNavigationRequest: (req) {
-          final u = req.url;
-          if (u.contains('eporner.com') ||
-              u.contains('rule34-videos.com') ||
-              u.contains('niacg.com') ||
-              u.contains('lianzu11.com') ||
-              u.contains('hanime1.me') ||
-              u.contains('hanimeone.me') ||
-              u.contains('xvideos.com') ||
-              u.contains('xhamster.com') ||
-              u.contains('pornhub.com') ||
-              u.contains('spankbang.com') ||
-              u.startsWith('about:blank') ||
-              u.startsWith('data:')) {
-            return NavigationDecision.navigate;
+        onWebResourceError: (error) {
+          if (error.isForMainFrame == true &&
+              mounted &&
+              identical(_webController, wc)) {
+            _webDeadline?.cancel();
+            setState(() {
+              _webLoading = false;
+              _webFailed = true;
+              _error = '官方播放器网络失败：${error.description}';
+            });
           }
-          return NavigationDecision.prevent;
+        },
+        onNavigationRequest: (req) {
+          if (AdblockService.instance.isBlockedUrl(
+            req.url,
+            firstPartyHost: Uri.tryParse(embed)?.host ?? '',
+          )) {
+            return NavigationDecision.prevent;
+          }
+          return NavigationDecision.navigate;
         },
       ),
     );
-    wc.loadRequest(Uri.parse(embed));
     setState(() {
       _webController = wc;
       _error = reason;
+      _webLoading = true;
+      _webFailed = false;
+      _webProgress = 0;
     });
+    final remaining = const Duration(seconds: 20) - _preparationClock.elapsed;
+    _webDeadline = Timer(
+      remaining <= Duration.zero
+          ? Duration.zero
+          : remaining < const Duration(seconds: 15)
+          ? remaining
+          : const Duration(seconds: 15),
+      () {
+        if (mounted && identical(_webController, wc) && _webLoading) {
+          setState(() {
+            _webLoading = false;
+            _webFailed = true;
+            _error = '官方播放器网络加载超时';
+          });
+        }
+      },
+    );
+    unawaited(
+      wc.loadRequest(Uri.parse(embed)).catchError((Object error) {
+        if (mounted && identical(_webController, wc)) {
+          setState(() {
+            _webLoading = false;
+            _webFailed = true;
+            _error = '官方播放器网络失败：$error';
+          });
+        }
+      }),
+    );
+  }
+
+  Future<void> _pollEmbed(WebViewController web) async {
+    if (!mounted ||
+        !_shouldPlay ||
+        _embedPolling ||
+        !identical(web, _webController)) {
+      return;
+    }
+    _embedPolling = true;
+    try {
+      final result = await Sniffer.sniff(
+        web,
+        pageUrl: _displayItem.pageUrl ?? '',
+      ).timeout(const Duration(seconds: 3));
+      final media = result.items
+          .where(
+            (media) =>
+                media.downloadable &&
+                const {'mp4', 'm3u8', 'webm'}.contains(media.kind),
+          )
+          .firstOrNull;
+      if (media != null && mounted && identical(web, _webController)) {
+        setState(
+          () => _capturedStream = ResolvedStream(media.url, {
+            'Referer': _displayItem.pageUrl ?? '',
+          }),
+        );
+      }
+    } catch (_) {
+    } finally {
+      _embedPolling = false;
+    }
+  }
+
+  Future<void> _playCaptured() async {
+    final stream = _capturedStream;
+    final web = _webController;
+    if (stream == null || web == null || !_shouldPlay) return;
+    await web
+        .runJavaScript(
+          'document.querySelectorAll("video,audio").forEach(function(v){v.pause();})',
+        )
+        .catchError((Object _) {});
+    final prepared = await ShortsPreloader.buildStream(
+      stream,
+      isActive: () => mounted && _shouldPlay && identical(web, _webController),
+    );
+    if (prepared == null) {
+      if (mounted && identical(web, _webController)) {
+        setState(() => _error = '原生播放未成功，继续用官方播放器');
+      }
+      return;
+    }
+    if (!mounted || !_shouldPlay || !identical(web, _webController)) {
+      await disposeVideoController(prepared.controller);
+      return;
+    }
+    _embedPoll?.cancel();
+    _webDeadline?.cancel();
+    setState(() {
+      _controller = prepared.controller;
+      _controllerNotifier.value = prepared.controller;
+      _currentStream = stream;
+      _currentStreamUrl = stream.url;
+      _webController = null;
+      _error = null;
+    });
+    unawaited(
+      web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
+    );
+    await prepared.controller.setVolume(_muted ? 0 : 1);
+    await prepared.controller.play();
+    StreamResolver.resumeHiddenRunners();
+    _startNativeWatchdog(prepared.controller);
   }
 
   /// 把 WebView 里所有 video/audio 静音（短视频默认静音的规矩，官方播放器那段也算）。
@@ -1221,12 +1486,23 @@ class _ShortPageState extends State<_ShortPage>
 
   /// 重试直链：清掉解析缓存，关掉官方播放器，重新解析播。
   Future<void> _retryDirect() async {
+    _fallback?.cancel();
+    _nativeWatchdog?.cancel();
+    _webDeadline?.cancel();
+    _embedPoll?.cancel();
+    _initializing = false;
     StreamResolver.clearCacheFor(widget.item.id);
     // 第 66 条：旧地址可能已过期/被限流，预加载里的那份也一起废掉，别再拿它播。
     widget.preloader.drop(widget.item.id);
+    final web = _webController;
     _webController = null;
+    if (web != null) {
+      unawaited(
+        web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
+      );
+    }
     _error = null;
-    await _controller?.dispose();
+    if (_controller != null) unawaited(disposeVideoController(_controller!));
     _controller = null;
     _currentStream = null;
     _controllerNotifier.value = null;
@@ -1388,8 +1664,18 @@ class _ShortPageState extends State<_ShortPage>
             onScaleUpdate: (details) => setState(
               () => _zoom = clampShortsZoom(_scaleStartZoom * details.scale),
             ),
-            child: _webController != null
-                ? WebViewWidget(controller: _webController!)
+            child: _webController != null && !_webFailed
+                ? Stack(
+                    children: [
+                      Positioned.fill(
+                        child: WebViewWidget(controller: _webController!),
+                      ),
+                      if (_webLoading)
+                        LinearProgressIndicator(
+                          value: _webProgress > 0 ? _webProgress / 100 : null,
+                        ),
+                    ],
+                  )
                 : c != null && c.value.isInitialized
                 ? Center(
                     child: Transform.scale(
@@ -1416,8 +1702,8 @@ class _ShortPageState extends State<_ShortPage>
                             ),
                           ),
                           const SizedBox(height: 16),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
+                          Wrap(
+                            alignment: WrapAlignment.center,
                             children: [
                               ElevatedButton(
                                 onPressed: _retryDirect,
@@ -1426,7 +1712,26 @@ class _ShortPageState extends State<_ShortPage>
                               const SizedBox(width: 8),
                               OutlinedButton(
                                 onPressed: () => _embedOfficial('已切换到源站官方播放器'),
-                                child: const Text('官方播放器'),
+                                child: const Text('重试官方播放器'),
+                              ),
+                              TextButton(
+                                onPressed: () {
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                      builder: (_) => WebSourceBrowser(
+                                        title: _displayItem.title,
+                                        url: _displayItem.pageUrl ?? '',
+                                        sourceId: _displayItem.source,
+                                        store: widget.store,
+                                      ),
+                                    ),
+                                  );
+                                },
+                                child: const Text('在浏览器打开'),
+                              ),
+                              TextButton(
+                                onPressed: widget.onNext,
+                                child: const Text('下一条'),
                               ),
                             ],
                           ),
@@ -1462,6 +1767,15 @@ class _ShortPageState extends State<_ShortPage>
                         fontSize: 13,
                       ),
                     ),
+                    if (_webLoading) ...[
+                      const SizedBox(height: 6),
+                      const LinearProgressIndicator(color: Colors.pinkAccent),
+                    ],
+                    if (_capturedStream != null)
+                      TextButton(
+                        onPressed: _playCaptured,
+                        child: const Text('回原生播放'),
+                      ),
                     const SizedBox(height: 6),
                     Row(
                       children: [
@@ -1471,10 +1785,23 @@ class _ShortPageState extends State<_ShortPage>
                         ),
                         const SizedBox(width: 8),
                         OutlinedButton(
-                          onPressed: () => setState(() {
-                            _webController = null;
-                            _error = '已关掉官方播放器，可重试直链或滑走';
-                          }),
+                          onPressed: () {
+                            final web = _webController;
+                            _embedPoll?.cancel();
+                            _webDeadline?.cancel();
+                            if (web != null) {
+                              unawaited(
+                                web
+                                    .loadRequest(Uri.parse('about:blank'))
+                                    .catchError((Object _) {}),
+                              );
+                            }
+                            setState(() {
+                              _webController = null;
+                              _error = '已关掉官方播放器，可重试直链或滑走';
+                            });
+                            StreamResolver.resumeHiddenRunners();
+                          },
                           child: const Text('关掉官方播放器'),
                         ),
                       ],
@@ -1652,7 +1979,7 @@ class _ShortPageState extends State<_ShortPage>
                   ),
                 ),
                 Text(
-                  '第 ${widget.index + 1} / ${widget.total} 段',
+                  '第 ${widget.index + 1} / ${widget.total} 条',
                   style: const TextStyle(color: Colors.white54, fontSize: 12),
                 ),
               ],
@@ -1806,7 +2133,7 @@ class _FullscreenShortsState extends State<_FullscreenShorts> {
     _c = widget.controllerNotifier.value;
     _c?.addListener(_onTick);
     if (mounted) setState(() {});
-    // 第 44 条：短视频切到下一段，全屏控制条重新计时。
+    // 第 44 条：短视频切到下一条，全屏控制条重新计时。
     _fsControls.poke(isPlaying: _c?.value.isPlaying ?? false);
   }
 

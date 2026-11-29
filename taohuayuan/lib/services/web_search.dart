@@ -29,7 +29,6 @@ class WebViewControllerWebView implements HiddenMediaWebView {
   final WebViewController controller;
   late final Future<void> _ready = _configure();
   Completer<void>? _navigation;
-  Uri? _requested;
   WebViewControllerWebView(this.controller);
 
   Future<void> _configure() async {
@@ -37,12 +36,9 @@ class WebViewControllerWebView implements HiddenMediaWebView {
     await controller.setNavigationDelegate(
       NavigationDelegate(
         onPageFinished: (url) {
-          final current = Uri.tryParse(url);
-          if (current == null ||
-              current.path != _requested?.path ||
-              current.query != _requested?.query) {
-            return;
-          }
+          // Redirects and canonicalized query strings still mean that the
+          // requested main-frame document has finished loading.
+          if (!isCompletedMainFrameUrl(url)) return;
           final ready = _navigation;
           if (ready != null && !ready.isCompleted) ready.complete();
         },
@@ -61,7 +57,6 @@ class WebViewControllerWebView implements HiddenMediaWebView {
   @override
   Future<void> load(Uri url) async {
     await _ready;
-    _requested = url;
     final ready = _navigation = Completer<void>();
     // Install the listener before navigation; completion means a document loaded,
     // not merely that the platform accepted loadRequest.
@@ -78,6 +73,15 @@ class WebViewControllerWebView implements HiddenMediaWebView {
   @override
   Future<Object?> evaluate(String javaScript) =>
       controller.runJavaScriptReturningResult(javaScript);
+}
+
+/// Accept any completed HTTP(S) main-frame URL, including redirect targets.
+/// Kept pure so redirect completion behavior can be tested without a WebView.
+bool isCompletedMainFrameUrl(String url) {
+  final uri = Uri.tryParse(url);
+  return uri != null &&
+      const {'http', 'https'}.contains(uri.scheme) &&
+      uri.host.isNotEmpty;
 }
 
 /// 浏览器里执行的表达式（返回 JSON 字符串，避免 webview_flutter 给字符串
@@ -162,6 +166,9 @@ class WebSearchRunner implements WebSearchHandler {
   final Map<String, HiddenWebView> _sessions = {};
   final List<String> _sessionOrder = [];
   bool _closed = false;
+  bool _paused = false;
+  bool _captureOnly = false;
+  int _pauseGeneration = 0;
 
   void close() {
     _closed = true;
@@ -178,6 +185,40 @@ class WebSearchRunner implements WebSearchHandler {
     }
     _sessions.clear();
     _sessionOrder.clear();
+  }
+
+  /// Stop work in hidden sessions while the foreground player is active.
+  /// Sessions remain reusable when the player route closes.
+  void pause() {
+    _paused = true;
+    _captureOnly = false;
+    _pauseGeneration++;
+    for (final session in _sessions.values) {
+      if (session is WebViewControllerWebView) {
+        unawaited(
+          session.controller
+              .runJavaScript(
+                'window.stop(); document.querySelectorAll("video,audio").forEach(function(v){v.pause();})',
+              )
+              .catchError((Object _) {}),
+        );
+      }
+    }
+  }
+
+  /// Resume this runner only while playback explicitly needs hidden sniffing.
+  void resume() {
+    if (!_closed) {
+      _paused = false;
+      _captureOnly = false;
+    }
+  }
+
+  void resumeForCapture() {
+    if (!_closed) {
+      _paused = false;
+      _captureOnly = true;
+    }
   }
 
   HiddenWebView _sessionFor(String sourceId) {
@@ -197,7 +238,7 @@ class WebSearchRunner implements WebSearchHandler {
   }
 
   /// 排队串行：一个 WebView 一次只能开一页，并行 load 会互相顶掉。
-  static Future<void> _tail = Future.value();
+  Future<void> _tail = Future.value();
 
   @override
   Future<SourceResult> search(Source source, String query, {int page = 1}) =>
@@ -215,10 +256,17 @@ class WebSearchRunner implements WebSearchHandler {
     int page, {
     required bool home,
   }) {
+    final generation = _pauseGeneration;
     // Includes queue time. An expired queued job never navigates later.
-    final deadline = DateTime.now().add(const Duration(seconds: 70));
-    final f = _tail.then(
-      (_) => _runWithRetry(source, query, page, home: home, deadline: deadline),
+    final deadline = DateTime.now().add(const Duration(seconds: 25));
+    final f = _tail.then<SourceResult>(
+      (_) => _paused || _captureOnly || generation != _pauseGeneration
+          ? SourceResult(
+              sourceId: source.id,
+              sourceName: source.name,
+              error: '后台浏览会话已暂停',
+            )
+          : _runWithRetry(source, query, page, home: home, deadline: deadline),
     );
     _tail = f.then((_) {}, onError: (_) {});
     return f;
@@ -229,10 +277,16 @@ class WebSearchRunner implements WebSearchHandler {
   Future<({String url, Map<String, String> headers})?> resolveMedia(
     VideoItem item,
   ) {
-    final deadline = DateTime.now().add(const Duration(seconds: 70));
+    if (_paused || _closed) return Future.value(null);
+    final generation = _pauseGeneration;
+    final deadline = DateTime.now().add(const Duration(seconds: 25));
     final f = _tail.then((_) async {
       final page = item.pageUrl;
-      if (_closed || page == null || !DateTime.now().isBefore(deadline)) {
+      if (_closed ||
+          _paused ||
+          generation != _pauseGeneration ||
+          page == null ||
+          !DateTime.now().isBefore(deadline)) {
         return null;
       }
       final session = _sessionFor(item.source);
@@ -301,8 +355,13 @@ class WebSearchRunner implements WebSearchHandler {
     required DateTime deadline,
   }) async {
     String lastError = '加载失败';
+    final generation = _pauseGeneration;
     var attempts = 0;
     for (var attempt = 0; attempt <= retries; attempt++) {
+      if (_paused || generation != _pauseGeneration) {
+        lastError = '后台浏览会话已暂停';
+        break;
+      }
       if (_closed) {
         lastError = '隐藏浏览器会话已关闭';
         break;
@@ -313,7 +372,10 @@ class WebSearchRunner implements WebSearchHandler {
       }
       attempts++;
       final urls = <String>[
-        if (home) source.webHomeUrl else source.webSearchUrlPage(query, page),
+        if (home && page <= 1)
+          source.webHomeUrl
+        else
+          source.webSearchUrlPage(query, page),
       ];
       // Hanime：首选镜像过不了验证就试另一个镜像（同一站两个域名）。
       if (source is HanimeSource) {
@@ -321,6 +383,10 @@ class WebSearchRunner implements WebSearchHandler {
         if (mirror != urls.first) urls.add(mirror);
       }
       for (final url in urls) {
+        if (_paused) {
+          lastError = '后台浏览会话已暂停';
+          break;
+        }
         if (url.isEmpty) {
           lastError = '这个源没有${home ? '首页' : '搜索'}地址';
           continue;
@@ -334,7 +400,14 @@ class WebSearchRunner implements WebSearchHandler {
             lastError = '验证没通过（Cloudflare 一直在验证）';
             continue;
           }
-          final items = source.parseWebSearchHtml(html);
+          if (_paused || generation != _pauseGeneration) break;
+          final parsed = source.parseWebSearchHtml(html);
+          final anchors = parseGenericWebSearchAnchors(source, html);
+          final seen = <String>{};
+          final items = [
+            for (final item in [...parsed, ...anchors])
+              if (seen.add(item.pageUrl ?? item.id)) item,
+          ];
           return SourceResult(
             sourceId: source.id,
             sourceName: source.name,
@@ -359,9 +432,12 @@ class WebSearchRunner implements WebSearchHandler {
     String url,
     Duration budget,
   ) async {
+    final generation = _pauseGeneration;
     final end = DateTime.now().add(budget);
     Duration remaining() {
-      if (_closed) throw StateError('隐藏浏览器会话已关闭');
+      if (_closed || _paused || generation != _pauseGeneration) {
+        throw StateError('隐藏浏览器会话已暂停');
+      }
       final value = end.difference(DateTime.now());
       if (value <= Duration.zero) throw TimeoutException('页面加载/验证超时');
       return value;
@@ -395,4 +471,82 @@ class WebSearchRunner implements WebSearchHandler {
     }
     throw StateError('验证没通过（Cloudflare/年龄确认或页面尚未加载）');
   }
+}
+
+/// Conservative fallback when a source-specific search selector stops
+/// matching: harvest detail-like anchors and nearby title/image labels.
+List<VideoItem> parseGenericWebSearchAnchors(Source source, String html) {
+  final out = <VideoItem>[];
+  final seen = <String>{};
+  final anchors = RegExp(r'<a\b[^>]*>[\s\S]*?</a>', caseSensitive: false);
+  for (final match in anchors.allMatches(html)) {
+    if (out.length >= 100) break;
+    final tag = match.group(0)!;
+    final href = RegExp(
+      r'''\bhref\s*=\s*["']([^"']+)["']''',
+      caseSensitive: false,
+    ).firstMatch(tag)?.group(1);
+    if (href == null) continue;
+    var absolute = Uri.tryParse(source.webHomeUrl)
+        ?.resolve(href.replaceAll('&amp;', '&'));
+    if (source.id == 'niacg' &&
+        absolute != null &&
+        const {'niacg.com', 'www.niacg.com'}.contains(absolute.host)) {
+      absolute = absolute.replace(scheme: 'https', host: 'www.xpicvid.org');
+    }
+    if (absolute == null || !absolute.hasScheme || absolute.host.isEmpty) {
+      continue;
+    }
+    final origin = Uri.parse(source.webHomeUrl).host.replaceFirst('www.', '');
+    if (absolute.host.replaceFirst('www.', '') != origin ||
+        !const {'http', 'https'}.contains(absolute.scheme)) {
+      continue;
+    }
+    final path = absolute.path.toLowerCase();
+    final looksLikeDetail =
+        path.contains('/showinfo-') ||
+        RegExp(
+          r'/(?:video|videos|v)/[^/]+',
+          caseSensitive: false,
+        ).hasMatch(path) ||
+        (source.id == 'lianzu11' &&
+            path.split('/').where((p) => p.isNotEmpty).length == 1 &&
+            !RegExp(r'^(category|tag|author|page|search)$')
+                .hasMatch(path.split('/').last));
+    if (!looksLikeDetail || seen.contains(absolute.toString())) continue;
+    final inner = tag
+        .replaceAll(RegExp(r'<[^>]+>'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final title =
+        (RegExp(
+                  r'''\btitle\s*=\s*["']([^"']+)["']''',
+                  caseSensitive: false,
+                ).firstMatch(tag)?.group(1) ??
+                RegExp(
+                  r'''<img\b[^>]*\balt\s*=\s*["']([^"']+)["']''',
+                  caseSensitive: false,
+                ).firstMatch(tag)?.group(1) ??
+                inner)
+            .trim();
+    if (title.length < 2) continue;
+    seen.add(absolute.toString());
+    final image = RegExp(
+      r'''<img\b[^>]*?(?:data-original|data-src|src)\s*=\s*["']([^"']+)["']''',
+      caseSensitive: false,
+    ).firstMatch(tag)?.group(1);
+    final detailId =
+        RegExp(r'/showinfo-\d+-(\d+)-').firstMatch(path)?.group(1) ??
+        absolute.pathSegments.where((part) => part.isNotEmpty).last;
+    out.add(
+      VideoItem(
+        id: '${source.id}-$detailId',
+        poster: image == null ? '' : absolute.resolve(image).toString(),
+        title: title.replaceAll('&amp;', '&').replaceAll('&quot;', '"'),
+        source: source.id,
+        pageUrl: absolute.toString(),
+      ),
+    );
+  }
+  return out;
 }

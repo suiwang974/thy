@@ -1,11 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
 import '../models/video_item.dart';
+import '../data/sources.dart';
 import '../data/redgifs_api.dart';
 import '../data/short_video_sources.dart';
 import 'short_video_hls.dart';
+import 'playback_fallback.dart';
 import 'web_search.dart';
 
 /// 播之前把“视频页”解析成“能直接播的直链”。
@@ -48,11 +51,18 @@ import 'web_search.dart';
 class ResolvedStream {
   final String url;
   final Map<String, String> headers;
+
   /// 解析时核出来的真实时长（秒；只有 m3u8 能算出来，mp4 为 null）。
   final int? durationSec;
+
   /// true = 这条直链只是带水印的短预览（时长不到列表时长一半），不是正片。
   final bool isPreview;
-  const ResolvedStream(this.url, [this.headers = const {}, this.durationSec, this.isPreview = false]);
+  const ResolvedStream(
+    this.url, [
+    this.headers = const {},
+    this.durationSec,
+    this.isPreview = false,
+  ]);
 }
 
 /// 一个画质档位（全屏播放器的分辨率菜单用）：标签是真实分辨率
@@ -84,28 +94,61 @@ class DetailExtras {
     int? likeRate,
     int? authorVideoCount,
     List<VideoItem>? related,
-  }) =>
-      DetailExtras(
-        tags: tags ?? this.tags,
-        likeRate: likeRate ?? this.likeRate,
-        authorVideoCount: authorVideoCount ?? this.authorVideoCount,
-        related: related ?? this.related,
-      );
+  }) => DetailExtras(
+    tags: tags ?? this.tags,
+    likeRate: likeRate ?? this.likeRate,
+    authorVideoCount: authorVideoCount ?? this.authorVideoCount,
+    related: related ?? this.related,
+  );
 }
 
 class StreamResolver {
   static final _swagSource = SwagSource.shared;
   static final _shortiesSource = ShortiesSource.shared;
   static final _hiddenRunners = <WebSearchRunner>[];
+  static bool _foregroundPlayer = false;
+  static int _captureGeneration = 0;
   static void attachHiddenRunner(WebSearchRunner runner) {
     _hiddenRunners.remove(runner);
     _hiddenRunners.add(runner);
+    if (_foregroundPlayer) runner.pause();
   }
 
   static void detachHiddenRunner(WebSearchRunner runner) =>
       _hiddenRunners.remove(runner);
 
-  static const _ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+  static void pauseHiddenRunners() {
+    _captureGeneration++;
+    _foregroundPlayer = true;
+    for (final runner in _hiddenRunners) {
+      runner.pause();
+    }
+  }
+
+  static void resumeHiddenRunners() {
+    _captureGeneration++;
+    _foregroundPlayer = false;
+    for (final runner in _hiddenRunners) {
+      runner.resume();
+    }
+  }
+
+  static Future<SourceResult> retrySource(Source source) async {
+    if (!source.webViewOnly) return source.home();
+    if (_hiddenRunners.isEmpty || _foregroundPlayer) {
+      return SourceResult(
+        sourceId: source.id,
+        sourceName: source.name,
+        error: '浏览器会话暂忙，请稍后重试',
+      );
+    }
+    final runner = _hiddenRunners.last;
+    runner.resume();
+    return runner.fetchFeed(source).timeout(const Duration(seconds: 20));
+  }
+
+  static const _ua =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
   static final Map<String, ResolvedStream> _cache = {};
@@ -117,7 +160,11 @@ class StreamResolver {
 
   /// 签名直链的源（地址约 2 小时过期、还绑 IP/有使用次数限制）：
   /// 解析现算，不进 _cache（eporner 的老规矩，pornhub/xhamster 同理）。
-  static const _signedSources = {'eporner', 'pornhub', 'xhamster', 'redgifs',
+  static const _signedSources = {
+    'eporner',
+    'pornhub',
+    'xhamster',
+    'redgifs',
     'swag',
     'shorties',
   };
@@ -131,15 +178,20 @@ class StreamResolver {
   /// eporner、rule34videos 是用户没点名的两家，按“有广告”算（都是带广告的站），
   /// 用户纠正就改。
   static const _adFreeSources = {'niacg', 'lianzu11'};
-  static bool sourcePageHasAds(String sourceId) => !_adFreeSources.contains(sourceId);
+  static bool sourcePageHasAds(String sourceId) =>
+      !_adFreeSources.contains(sourceId);
 
   /// 拿预探时补全过的条目（封面/时长补上了就用补全版，没有就原样返回）。
   static VideoItem enrich(VideoItem item) => _enriched[item.id] ?? item;
 
   /// 供单元测试直接验：详情页 HTML 里的 og:image -> 封面地址（没有返回 null）。
   static String? parseOgImage(String html) {
-    var m = RegExp(r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''').firstMatch(html);
-    m ??= RegExp(r'''<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']''').firstMatch(html);
+    var m = RegExp(
+      r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''',
+    ).firstMatch(html);
+    m ??= RegExp(
+      r'''<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']''',
+    ).firstMatch(html);
     final url = m?.group(1);
     if (url == null || url.isEmpty || url.startsWith('data:')) return null;
     return url;
@@ -147,8 +199,12 @@ class StreamResolver {
 
   /// 供单元测试直接验：详情页 HTML 里的 og:video:duration（或 JSON 里的 "duration"）-> 秒数。
   static int? parseOgDuration(String html) {
-    var m = RegExp(r'''<meta[^>]+property=["']og:video:duration["'][^>]+content=["'](\d+)["']''').firstMatch(html);
-    m ??= RegExp(r'''<meta[^>]+content=["'](\d+)["'][^>]+property=["']og:video:duration["']''').firstMatch(html);
+    var m = RegExp(
+      r'''<meta[^>]+property=["']og:video:duration["'][^>]+content=["'](\d+)["']''',
+    ).firstMatch(html);
+    m ??= RegExp(
+      r'''<meta[^>]+content=["'](\d+)["'][^>]+property=["']og:video:duration["']''',
+    ).firstMatch(html);
     if (m != null) return int.tryParse(m.group(1)!);
     final j = RegExp(r'"duration"\s*:\s*"?(\d+)"?').firstMatch(html);
     return j == null ? null : int.tryParse(j.group(1)!);
@@ -180,7 +236,10 @@ class StreamResolver {
   ///   内置浏览器/官方播放器里打开视频页时由 Sniffer 从 DOM 里补。
   ///   第 58 条：视频页 vit-uploader 只是文字链接；页里 "avatar" 命中全是
   ///   评论者头像（/img/avatars/…）和访客 SVG 图标，不是上传者的——没有真头像。
-  static ({String author, String authorAvatar}) parseVideoAuthor(String html, String source) {
+  static ({String author, String authorAvatar}) parseVideoAuthor(
+    String html,
+    String source,
+  ) {
     String clean(String s) => s.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (source == 'pornhub') {
       final m = RegExp(r'"username"\s*:\s*"([^"]+)"').firstMatch(html);
@@ -203,7 +262,8 @@ class StreamResolver {
         // 名字后面跟的粉丝数（"DarcyDark 58k"）去掉；名字本身带数字的不动
         // （只去尾部纯数字 token）。
         final parts = name.split(' ').where((w) => w.isNotEmpty).toList();
-        while (parts.isNotEmpty && RegExp(r'^[\d.,]+[kKmM]?$').hasMatch(parts.last)) {
+        while (parts.isNotEmpty &&
+            RegExp(r'^[\d.,]+[kKmM]?$').hasMatch(parts.last)) {
           parts.removeLast();
         }
         name = parts.join(' ');
@@ -216,8 +276,12 @@ class StreamResolver {
       final obj = RegExp(r'"author":\{[^}]{0,500}\}').firstMatch(html);
       if (obj != null) {
         final body = obj.group(0)!;
-        final name = RegExp(r'"name"\s*:\s*"([^"]+)"').firstMatch(body)?.group(1);
-        final thumb = RegExp(r'"thumbUrl"\s*:\s*"([^"]+)"').firstMatch(body)?.group(1);
+        final name = RegExp(r'"name"\s*:\s*"([^"]+)"')
+            .firstMatch(body)
+            ?.group(1);
+        final thumb = RegExp(r'"thumbUrl"\s*:\s*"([^"]+)"')
+            .firstMatch(body)
+            ?.group(1);
         if (name != null && name.isNotEmpty) {
           return (
             author: clean(name),
@@ -233,7 +297,8 @@ class StreamResolver {
       }
     }
     if (source == 'niacg') {
-      final title = RegExp(r'<title>([^<]+)</title>').firstMatch(html)?.group(1) ?? '';
+      final title =
+          RegExp(r'<title>([^<]+)</title>').firstMatch(html)?.group(1) ?? '';
       final a = _niacgAuthorFromTitle(title);
       if (a.isNotEmpty) {
         return (author: a, authorAvatar: '');
@@ -252,14 +317,17 @@ class StreamResolver {
       }
     }
     // 通用兜底：JSON-LD author（对象或字符串）、rel=author、WP 作者链接。
-    final ld = RegExp(r'"author"\s*:\s*\{\s*"@type"[^}]{0,200}?"name"\s*:\s*"([^"]+)"')
+    final ld =
+        RegExp(r'"author"\s*:\s*\{\s*"@type"[^}]{0,200}?"name"\s*:\s*"([^"]+)"')
             .firstMatch(html)
             ?.group(1) ??
         RegExp(r'"author"\s*:\s*"([^"]+)"').firstMatch(html)?.group(1);
     if (ld != null && ld.isNotEmpty) {
       return (author: clean(ld), authorAvatar: '');
     }
-    final rel = RegExp(r'''<a[^>]+rel="author"[^>]*>([^<]+)</a>''').firstMatch(html)?.group(1);
+    final rel = RegExp(r'''<a[^>]+rel="author"[^>]*>([^<]+)</a>''')
+        .firstMatch(html)
+        ?.group(1);
     if (rel != null && rel.trim().isNotEmpty) {
       return (author: clean(rel), authorAvatar: '');
     }
@@ -329,11 +397,17 @@ class StreamResolver {
     if (t.isEmpty) return 0;
     final clock = RegExp(r'^(\d+):(\d{1,2})(?::(\d{1,2}))?$').firstMatch(t);
     if (clock != null) {
-      final h = clock.group(3) != null
-          ? int.tryParse(clock.group(1)!) ?? 0
-          : 0;
-      final m = int.tryParse(clock.group(3) != null ? clock.group(2)! : clock.group(1)!) ?? 0;
-      final sec = int.tryParse(clock.group(3) != null ? clock.group(3)! : clock.group(2)!) ?? 0;
+      final h = clock.group(3) != null ? int.tryParse(clock.group(1)!) ?? 0 : 0;
+      final m =
+          int.tryParse(
+            clock.group(3) != null ? clock.group(2)! : clock.group(1)!,
+          ) ??
+          0;
+      final sec =
+          int.tryParse(
+            clock.group(3) != null ? clock.group(3)! : clock.group(2)!,
+          ) ??
+          0;
       return h * 3600 + m * 60 + sec;
     }
     var total = 0;
@@ -367,7 +441,9 @@ class StreamResolver {
   /// 供单元测试直接验（夹具是真页抠的片段）。
   static DetailExtras parseXvideosDetailExtras(String html) {
     final tags = <String>[];
-    for (final m in RegExp(r'''<a href="/tags/[^"]+"[^>]*>([^<]+)</a>''').allMatches(html)) {
+    for (final m in RegExp(
+      r'''<a href="/tags/[^"]+"[^>]*>([^<]+)</a>''',
+    ).allMatches(html)) {
       final t = _cleanTag(m.group(1)!);
       if (t.isNotEmpty && !tags.contains(t)) tags.add(t);
       if (tags.length >= 20) break;
@@ -387,17 +463,21 @@ class StreamResolver {
           if (u.isEmpty) continue;
           final title = _cleanTag((m['t'] ?? m['tf'] ?? '').toString());
           if (title.isEmpty) continue;
-          related.add(VideoItem(
-            id: 'xvideos:$u',
-            title: title,
-            author: (m['pn'] ?? '').toString(),
-            durationSec: parseDurationText((m['d'] ?? '').toString()),
-            poster: (m['i'] ?? '').toString().replaceAll(r'\/', '/'),
-            source: 'xvideos',
-            pageUrl: 'https://www.xvideos.com$u',
-            views: parseCountText((m['n'] ?? '').toString()),
-            likeRate: int.tryParse((m['r'] ?? '').toString().replaceAll('%', '')) ?? 0,
-          ));
+          related.add(
+            VideoItem(
+              id: 'xvideos:$u',
+              title: title,
+              author: (m['pn'] ?? '').toString(),
+              durationSec: parseDurationText((m['d'] ?? '').toString()),
+              poster: (m['i'] ?? '').toString().replaceAll(r'\/', '/'),
+              source: 'xvideos',
+              pageUrl: 'https://www.xvideos.com$u',
+              views: parseCountText((m['n'] ?? '').toString()),
+              likeRate:
+                  int.tryParse((m['r'] ?? '').toString().replaceAll('%', '')) ??
+                  0,
+            ),
+          );
         }
       } catch (_) {}
     }
@@ -408,8 +488,8 @@ class StreamResolver {
   static List<String> parsePornhubTags(String html) {
     final tags = <String>[];
     for (final m in RegExp(
-            r'''<a[^>]*data-label="tag"[^>]*><span>([^<]+)</span></a>''')
-        .allMatches(html)) {
+      r'''<a[^>]*data-label="tag"[^>]*><span>([^<]+)</span></a>''',
+    ).allMatches(html)) {
       final t = _cleanTag(m.group(1)!);
       if (t.isNotEmpty && !tags.contains(t)) tags.add(t);
       if (tags.length >= 20) break;
@@ -443,18 +523,21 @@ class StreamResolver {
           final title = _cleanTag((a[1] ?? '').toString());
           if (title.isEmpty) continue;
           final viewkey =
-              RegExp(r'viewkey=([A-Za-z0-9]+)').firstMatch(pageUrl)?.group(1) ?? pageUrl;
-          out.add(VideoItem(
-            id: 'pornhub-$viewkey',
-            title: title,
-            author: (a[7] ?? '').toString(),
-            durationSec: parseDurationText((a[2] ?? '').toString()),
-            poster: (a[0] ?? '').toString(),
-            source: 'pornhub',
-            pageUrl: pageUrl,
-            views: (a[5] as num?)?.toInt() ?? 0,
-            likeRate: (a[3] as num?)?.toInt() ?? 0,
-          ));
+              RegExp(r'viewkey=([A-Za-z0-9]+)').firstMatch(pageUrl)?.group(1) ??
+              pageUrl;
+          out.add(
+            VideoItem(
+              id: 'pornhub-$viewkey',
+              title: title,
+              author: (a[7] ?? '').toString(),
+              durationSec: parseDurationText((a[2] ?? '').toString()),
+              poster: (a[0] ?? '').toString(),
+              source: 'pornhub',
+              pageUrl: pageUrl,
+              views: (a[5] as num?)?.toInt() ?? 0,
+              likeRate: (a[3] as num?)?.toInt() ?? 0,
+            ),
+          );
         }
         if (out.length >= 12) break;
       }
@@ -472,18 +555,21 @@ class StreamResolver {
       final arr = jsonDecode(raw) as List;
       for (final e in arr) {
         if (out.length >= 12) break;
-        final f = (e as Map<String, dynamic>)['fields'] as Map<String, dynamic>?;
+        final f =
+            (e as Map<String, dynamic>)['fields'] as Map<String, dynamic>?;
         if (f == null) continue;
         final vkey = (f['vkey'] ?? '').toString();
         final title = _cleanTag((f['title'] ?? '').toString());
         if (vkey.isEmpty || title.isEmpty) continue;
-        out.add(VideoItem(
-          id: 'pornhub-$vkey',
-          title: title,
-          durationSec: (f['duration'] as num?)?.toInt() ?? 0,
-          source: 'pornhub',
-          pageUrl: 'https://www.pornhub.com/view_video.php?viewkey=$vkey',
-        ));
+        out.add(
+          VideoItem(
+            id: 'pornhub-$vkey',
+            title: title,
+            durationSec: (f['duration'] as num?)?.toInt() ?? 0,
+            source: 'pornhub',
+            pageUrl: 'https://www.pornhub.com/view_video.php?viewkey=$vkey',
+          ),
+        );
       }
     } catch (_) {}
     return out;
@@ -500,42 +586,55 @@ class StreamResolver {
     for (var i = 1; i < chunks.length; i++) {
       if (out.length >= 12) break;
       final c = chunks[i];
-      final href = RegExp(r'''<a href="(/video-[^"]+)"''').firstMatch(c)?.group(1);
+      final href = RegExp(r'''<a href="(/video-[^"]+)"''')
+          .firstMatch(c)
+          ?.group(1);
       if (href == null) continue;
-      final vid = RegExp(r'/video-([A-Za-z0-9]+)/').firstMatch(href)?.group(1) ?? href;
+      final vid =
+          RegExp(r'/video-([A-Za-z0-9]+)/').firstMatch(href)?.group(1) ?? href;
       final title = _cleanTag(
-          RegExp(r'''<p class="mbtit"><a[^>]*>([^<]+)</a>''').firstMatch(c)?.group(1) ?? '');
+        RegExp(r'''<p class="mbtit"><a[^>]*>([^<]+)</a>''')
+                .firstMatch(c)
+                ?.group(1) ??
+            '',
+      );
       if (title.isEmpty) continue;
       final thumb =
           RegExp(r'''data-src="([^"]+)"''').firstMatch(c)?.group(1) ?? '';
-      final dur = RegExp(r'''<span class="mbtim"[^>]*>([^<]+)</span>''')
+      final dur =
+          RegExp(r'''<span class="mbtim"[^>]*>([^<]+)</span>''')
               .firstMatch(c)
               ?.group(1) ??
           '';
-      final rate = RegExp(r'''<span class="mbrate"[^>]*>([\d.]+)%</span>''')
+      final rate =
+          RegExp(r'''<span class="mbrate"[^>]*>([\d.]+)%</span>''')
               .firstMatch(c)
               ?.group(1) ??
           '';
-      final views = RegExp(r'''<span class="mbvie"[^>]*>([\d,]+)</span>''')
+      final views =
+          RegExp(r'''<span class="mbvie"[^>]*>([\d,]+)</span>''')
               .firstMatch(c)
               ?.group(1) ??
           '';
-      final author = _cleanTag(RegExp(
-                  r'''<span class="mb-uploader[^>]*><a[^>]*>([^<]+)</a>''')
-              .firstMatch(c)
-              ?.group(1) ??
-          '');
-      out.add(VideoItem(
-        id: 'eporner-$vid',
-        title: title,
-        author: author,
-        durationSec: parseDurationText(dur),
-        poster: thumb,
-        source: 'eporner',
-        pageUrl: 'https://www.eporner.com$href',
-        views: parseCountText(views),
-        likeRate: int.tryParse(rate) ?? 0,
-      ));
+      final author = _cleanTag(
+        RegExp(r'''<span class="mb-uploader[^>]*><a[^>]*>([^<]+)</a>''')
+                .firstMatch(c)
+                ?.group(1) ??
+            '',
+      );
+      out.add(
+        VideoItem(
+          id: 'eporner-$vid',
+          title: title,
+          author: author,
+          durationSec: parseDurationText(dur),
+          poster: thumb,
+          source: 'eporner',
+          pageUrl: 'https://www.eporner.com$href',
+          views: parseCountText(views),
+          likeRate: int.tryParse(rate) ?? 0,
+        ),
+      );
     }
     return out;
   }
@@ -546,8 +645,9 @@ class StreamResolver {
     final tags = <String>[];
     // 真页：<a class=tag_item href=/tag/bedroom/> bedroom </a>——class 在前、
     // href 无引号、文字前后带空格（_cleanTag 会 trim）。
-    for (final m in RegExp(r'''<a[^>]*href=["']?/tag/([^"' >]+)["']?[^>]*>([^<]+)</a>''')
-        .allMatches(html)) {
+    for (final m in RegExp(
+      r'''<a[^>]*href=["']?/tag/([^"' >]+)["']?[^>]*>([^<]+)</a>''',
+    ).allMatches(html)) {
       final t = _cleanTag(m.group(2)!);
       if (t.isNotEmpty && !tags.contains(t)) tags.add(t);
       if (tags.length >= 20) break;
@@ -562,39 +662,57 @@ class StreamResolver {
         final c = chunks[i];
         final hrefEnd = c.indexOf(RegExp(r'[ >]'));
         if (hrefEnd < 0) continue;
-        final slug = c.substring(0, hrefEnd).replaceAll('"', '').replaceAll("'", '');
+        final slug = c
+            .substring(0, hrefEnd)
+            .replaceAll('"', '')
+            .replaceAll("'", '');
         if (slug.isEmpty) continue;
-        final alt = RegExp(r'''alt="([^"]+?) thumbnail"''').firstMatch(c)?.group(1);
+        final alt = RegExp(r'''alt="([^"]+?) thumbnail"''')
+            .firstMatch(c)
+            ?.group(1);
         final title = _cleanTag(alt ?? '');
         if (title.isEmpty) continue;
-        final thumbs = RegExp(r'data-thumbnails=([^ >]+)').firstMatch(c)?.group(1);
+        final thumbs = RegExp(r'data-thumbnails=([^ >]+)')
+            .firstMatch(c)
+            ?.group(1);
         var poster = '';
         if (thumbs != null) {
-          final t = thumbs.split(',').first.replaceAll('"', '').replaceAll("'", '');
+          final t = thumbs
+              .split(',')
+              .first
+              .replaceAll('"', '')
+              .replaceAll("'", '');
           poster = t.startsWith('http') ? t : 'https://rule34-videos.com$t';
         }
-        final dur = RegExp(r'''<span class=duration-badge>([^<]+)</span>''')
+        final dur =
+            RegExp(r'''<span class=duration-badge>([^<]+)</span>''')
                 .firstMatch(c)
                 ?.group(1) ??
             '';
-        final rate = RegExp(r'''likes-percentage[^>]*>.*?(\d+)%''', dotAll: true)
-                .firstMatch(c)
-                ?.group(1) ??
+        final rate =
+            RegExp(
+              r'''likes-percentage[^>]*>.*?(\d+)%''',
+              dotAll: true,
+            ).firstMatch(c)?.group(1) ??
             '';
-        final views = RegExp(r'''views-count[^>]*>.*?(\d+)''', dotAll: true)
-                .firstMatch(c)
-                ?.group(1) ??
+        final views =
+            RegExp(
+              r'''views-count[^>]*>.*?(\d+)''',
+              dotAll: true,
+            ).firstMatch(c)?.group(1) ??
             '';
-        related.add(VideoItem(
-          id: 'r34-/video/$slug',
-          title: title,
-          durationSec: parseDurationText(dur),
-          poster: poster,
-          source: 'rule34videos',
-          pageUrl: 'https://rule34-videos.com/video/$slug',
-          views: parseCountText(views),
-          likeRate: int.tryParse(rate) ?? 0,
-        ));
+        related.add(
+          VideoItem(
+            id: 'r34-/video/$slug',
+            title: title,
+            durationSec: parseDurationText(dur),
+            poster: poster,
+            source: 'rule34videos',
+            pageUrl: 'https://rule34-videos.com/video/$slug',
+            views: parseCountText(views),
+            likeRate: int.tryParse(rate) ?? 0,
+          ),
+        );
       }
     }
     return DetailExtras(tags: tags, related: related);
@@ -626,8 +744,9 @@ class StreamResolver {
                     .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
                     .timeout(const Duration(seconds: 10));
                 if (ares.statusCode == 200) {
-                  final apiRelated =
-                      parsePornhubRelatedApi(utf8.decode(ares.bodyBytes));
+                  final apiRelated = parsePornhubRelatedApi(
+                    utf8.decode(ares.bodyBytes),
+                  );
                   if (apiRelated.isNotEmpty) {
                     extras = extras.copyWith(related: apiRelated);
                   }
@@ -649,11 +768,17 @@ class StreamResolver {
   static void _enrichFromDetail(VideoItem item, String html) {
     final poster = item.poster.isEmpty ? parseOgImage(html) : null;
     final duration = item.durationSec <= 0 ? parseOgDuration(html) : null;
-    final author = item.author.isEmpty ? parseVideoAuthor(html, item.source) : null;
+    final author = item.author.isEmpty
+        ? parseVideoAuthor(html, item.source)
+        : null;
     // 第 54 条：顺带补标签（搜索时没给关键词的，从视频页抠）和点赞率。
     final extras = parseDetailExtras(html, item.source);
-    final tags = item.keywords.isEmpty && extras.tags.isNotEmpty ? extras.tags : null;
-    final likeRate = item.likeRate <= 0 && extras.likeRate > 0 ? extras.likeRate : null;
+    final tags = item.keywords.isEmpty && extras.tags.isNotEmpty
+        ? extras.tags
+        : null;
+    final likeRate = item.likeRate <= 0 && extras.likeRate > 0
+        ? extras.likeRate
+        : null;
     if (poster == null &&
         duration == null &&
         (author == null || author.author.isEmpty) &&
@@ -667,7 +792,9 @@ class StreamResolver {
     _enriched[item.id] = item.copyWith(
       poster: poster ?? item.poster,
       durationSec: duration ?? item.durationSec,
-      author: (author != null && author.author.isNotEmpty) ? author.author : item.author,
+      author: (author != null && author.author.isNotEmpty)
+          ? author.author
+          : item.author,
       authorAvatar: (author != null && author.authorAvatar.isNotEmpty)
           ? author.authorAvatar
           : item.authorAvatar,
@@ -713,7 +840,9 @@ class StreamResolver {
         return enriched ?? item;
       }
       final updated = (enriched ?? item).copyWith(
-          author: parsed.author, authorAvatar: parsed.authorAvatar);
+        author: parsed.author,
+        authorAvatar: parsed.authorAvatar,
+      );
       if (_enriched.length > 100) _enriched.clear();
       _enriched[item.id] = updated;
       return updated;
@@ -723,11 +852,44 @@ class StreamResolver {
     }
   }
 
-  static Future<ResolvedStream?> resolve(VideoItem item) async {
+  static Future<ResolvedStream?> resolve(
+    VideoItem item, {
+    bool includeHiddenCapture = true,
+    bool forceRefresh = false,
+  }) async {
+    if (forceRefresh) clearCacheFor(item.id);
+    try {
+      return await _resolveBounded(
+        item,
+        includeHiddenCapture: includeHiddenCapture,
+        forceRefresh: forceRefresh,
+      ).timeout(const Duration(seconds: 20));
+    } on TimeoutException {
+      lastFailureReason = '直链解析超时';
+      return null;
+    }
+  }
+
+  static Future<ResolvedStream?> _resolveBounded(
+    VideoItem item, {
+    required bool includeHiddenCapture,
+    required bool forceRefresh,
+  }) async {
     lastFailureReason = null;
     final cached = _cache[item.id];
     if (cached != null) return cached;
-    var resolved = await _resolveUncached(item);
+    ResolvedStream? resolved;
+    try {
+      resolved = await _resolveUncached(
+        item,
+        forceRefresh: forceRefresh,
+      ).timeout(const Duration(seconds: 20));
+    } on TimeoutException {
+      lastFailureReason = '直链解析超过 20 秒';
+    }
+    if (resolved == null && includeHiddenCapture) {
+      resolved = await resolveViaHidden(item);
+    }
     if (resolved != null) {
       // 解析出来的地址先过 sanity 检查：垃圾地址（r34 兜底正则的教训）
       // 直接当没解析到，走官方播放器，不拿去给播放器报错。
@@ -745,6 +907,54 @@ class StreamResolver {
       lastFailureReason ??= '这个源站没给直链（页面里找不到视频地址），去内置浏览器里嗅探下载';
     }
     return resolved;
+  }
+
+  /// Run only the hidden-player sniff stage. The phone captures media requests
+  /// on the source page so short-lived tokens stay bound to the phone's IP.
+  static Future<ResolvedStream?> resolveViaHidden(
+    VideoItem item, {
+    PlaybackLease? lease,
+  }) async {
+    final page = item.pageUrl;
+    if (page == null ||
+        page.isEmpty ||
+        _hiddenRunners.isEmpty ||
+        !(lease?.isActive ?? true)) {
+      return null;
+    }
+    final runner = _hiddenRunners.last;
+    final generation = ++_captureGeneration;
+    void release() {
+      if (generation != _captureGeneration) return;
+      _captureGeneration++;
+      runner.pause();
+      if (!_foregroundPlayer) runner.resume();
+    }
+
+    runner.resumeForCapture();
+    lease?.onCancel(release);
+    try {
+      final media = await runner
+          .resolveMedia(item)
+          .timeout(const Duration(seconds: 25));
+      if (generation != _captureGeneration || !(lease?.isActive ?? true)) {
+        return null;
+      }
+      if (media == null || !isSaneStreamUrl(media.url)) {
+        lastFailureReason = '隐藏播放器在 25 秒内没嗅到可播媒体';
+        return null;
+      }
+      return ResolvedStream(media.url, media.headers);
+    } on TimeoutException {
+      lastFailureReason = '隐藏播放器嗅流超过 25 秒';
+      return null;
+    } catch (error) {
+      lastFailureReason = '隐藏播放器嗅流失败：$error';
+      return null;
+    } finally {
+      lease?.removeOnCancel(release);
+      release();
+    }
   }
 
   /// Eporner 签名直链（供单元测试直接验 hash 转换 + xhr 解析）：
@@ -805,9 +1015,14 @@ class StreamResolver {
   }
 
   static Future<ResolvedStream?> _resolveEporner(VideoItem item) async {
-    final vid = RegExp(r'eporner-([A-Za-z0-9]+)').firstMatch(item.id)?.group(1) ??
-        RegExp(r'video-([A-Za-z0-9]+)').firstMatch(item.pageUrl ?? '')?.group(1) ??
-        RegExp(r'embed/([A-Za-z0-9]+)').firstMatch(item.pageUrl ?? '')?.group(1);
+    final vid =
+        RegExp(r'eporner-([A-Za-z0-9]+)').firstMatch(item.id)?.group(1) ??
+        RegExp(r'video-([A-Za-z0-9]+)')
+            .firstMatch(item.pageUrl ?? '')
+            ?.group(1) ??
+        RegExp(r'embed/([A-Za-z0-9]+)')
+            .firstMatch(item.pageUrl ?? '')
+            ?.group(1);
     if (vid == null || vid.isEmpty) return null;
     try {
       final embedUrl = 'https://www.eporner.com/embed/$vid/';
@@ -815,14 +1030,18 @@ class StreamResolver {
           .get(Uri.parse(embedUrl), headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 15));
       if (embedRes.statusCode != 200) return null;
-      final hash = RegExp(r"""EP\.video\.player\.hash\s*=\s*['"]([0-9a-fA-F]{32})['"]""")
-          .firstMatch(utf8.decode(embedRes.bodyBytes))
-          ?.group(1);
+      final hash = RegExp(
+        r"""EP\.video\.player\.hash\s*=\s*['"]([0-9a-fA-F]{32})['"]""",
+      ).firstMatch(utf8.decode(embedRes.bodyBytes))?.group(1);
       if (hash == null) return null;
-      final xhrUrl = 'https://www.eporner.com/xhr/video/$vid'
+      final xhrUrl =
+          'https://www.eporner.com/xhr/video/$vid'
           '?hash=${convertEpornerHash(hash)}&domain=www.eporner.com&embed=true&supportedFormats=hls,mp4';
       final xhrRes = await http
-          .get(Uri.parse(xhrUrl), headers: {'User-Agent': _ua, 'Referer': embedUrl})
+          .get(
+            Uri.parse(xhrUrl),
+            headers: {'User-Agent': _ua, 'Referer': embedUrl},
+          )
           .timeout(const Duration(seconds: 15));
       if (xhrRes.statusCode != 200) return null;
       final parsed = parseEpornerXhr(utf8.decode(xhrRes.bodyBytes));
@@ -830,14 +1049,19 @@ class StreamResolver {
       // 各画质档位也缓存起来（全屏分辨率菜单用），key 是 720p/480p 这类标签。
       final all = parseEpornerXhrAll(utf8.decode(xhrRes.bodyBytes));
       if (all.isNotEmpty) {
-        final variants = all.entries
-            .map((e) => StreamVariant(e.key, e.value))
-            .toList()
-          ..sort((a, b) => _qualityRank(b.label).compareTo(_qualityRank(a.label)));
+        final variants =
+            all.entries.map((e) => StreamVariant(e.key, e.value)).toList()
+              ..sort(
+                (a, b) =>
+                    _qualityRank(b.label).compareTo(_qualityRank(a.label)),
+              );
         _variantsCache[item.id] = variants;
       }
       // xhr 自带真实时长：不到列表一半就是预览，不标成“能直接播”。
-      final preview = isPreviewDuration(listedSec: item.durationSec, actualSec: parsed.durationSec);
+      final preview = isPreviewDuration(
+        listedSec: item.durationSec,
+        actualSec: parsed.durationSec,
+      );
       return ResolvedStream(parsed.url, {}, parsed.durationSec, preview);
     } catch (_) {
       return null;
@@ -849,7 +1073,10 @@ class StreamResolver {
   /// 再抓 embed 页（里面有同一份 JSON）。get_media 接口返回 JSON 数组，
   /// 里面是签名 mp4 直链。签名约 2 小时过期还绑 IP，不进缓存。
   /// html 是调用方已经抓到的视频页正文（别重复抓一次，1.5MB 的页）。
-  static Future<ResolvedStream?> _resolvePornhub(VideoItem item, String html) async {
+  static Future<ResolvedStream?> _resolvePornhub(
+    VideoItem item,
+    String html,
+  ) async {
     final page = item.pageUrl;
     if (page == null || page.isEmpty) {
       lastFailureReason = '这条没有视频页地址，下不了';
@@ -858,12 +1085,16 @@ class StreamResolver {
     var entries = parsePornhubMediaDefinitions(html);
     if (entries.isEmpty) {
       // 视频页没拿到 mediaDefinitions：再抓 embed 页（同一份 JSON）。
-      final viewkey = RegExp(r'viewkey=([A-Za-z0-9]+)').firstMatch(page)?.group(1);
+      final viewkey = RegExp(r'viewkey=([A-Za-z0-9]+)')
+          .firstMatch(page)
+          ?.group(1);
       if (viewkey != null) {
         try {
           final res = await http
-              .get(Uri.parse('https://www.pornhub.com/embed/$viewkey'),
-                  headers: {'User-Agent': _ua})
+              .get(
+                Uri.parse('https://www.pornhub.com/embed/$viewkey'),
+                headers: {'User-Agent': _ua},
+              )
               .timeout(const Duration(seconds: 20));
           if (res.statusCode == 200) {
             entries = parsePornhubMediaDefinitions(utf8.decode(res.bodyBytes));
@@ -894,14 +1125,18 @@ class StreamResolver {
             }
           }
         } else {
-          variants.add(StreamVariant(e.quality.isEmpty ? 'mp4' : '${e.quality}p', e.url));
+          variants.add(
+            StreamVariant(e.quality.isEmpty ? 'mp4' : '${e.quality}p', e.url),
+          );
           if (q > bestMp4Q) {
             bestMp4Q = q;
             bestMp4 = e.url;
           }
         }
       } else if (e.format == 'hls') {
-        variants.add(StreamVariant(e.quality.isEmpty ? 'HLS 自适应' : '${e.quality}p', e.url));
+        variants.add(
+          StreamVariant(e.quality.isEmpty ? 'HLS 自适应' : '${e.quality}p', e.url),
+        );
         if (q > bestHlsQ) {
           bestHlsQ = q;
           bestHls = e.url;
@@ -909,7 +1144,9 @@ class StreamResolver {
       }
     }
     if (variants.isNotEmpty) {
-      variants.sort((a, b) => _qualityRank(b.label).compareTo(_qualityRank(a.label)));
+      variants.sort(
+        (a, b) => _qualityRank(b.label).compareTo(_qualityRank(a.label)),
+      );
       _variantsCache[item.id] = variants;
     }
     final url = bestMp4 ?? bestHls;
@@ -920,7 +1157,9 @@ class StreamResolver {
     return ResolvedStream(url);
   }
 
-  static Future<List<({String quality, String url})>> _fetchPornhubGetMedia(String apiUrl) async {
+  static Future<List<({String quality, String url})>> _fetchPornhubGetMedia(
+    String apiUrl,
+  ) async {
     try {
       final res = await http
           .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
@@ -937,7 +1176,10 @@ class StreamResolver {
   /// 签名有使用次数限制（limit=3），同一地址反复探会 403——解析现算、
   /// 不缓存，播/下失败就重新解析拿新地址。mp4 优先（分段下载快），
   /// 没有才用 HLS。html 是调用方已经抓到的视频页正文。
-  static Future<ResolvedStream?> _resolveXhamster(VideoItem item, String html) async {
+  static Future<ResolvedStream?> _resolveXhamster(
+    VideoItem item,
+    String html,
+  ) async {
     final page = item.pageUrl;
     if (page == null || page.isEmpty) {
       lastFailureReason = '这条没有视频页地址，下不了';
@@ -975,12 +1217,18 @@ class StreamResolver {
   /// 直链时长核对：m3u8 在解析时就算播放列表总时长，和列表时长对不上就标预览。
   /// 列表时长未知（durationSec=0）时不核对；核不出来（拉不到播放列表）时也不误判，
   /// 交给播放页用播放器初始化后的真实时长再核一次。
-  static Future<ResolvedStream> _verifyDuration(VideoItem item, ResolvedStream resolved) async {
+  static Future<ResolvedStream> _verifyDuration(
+    VideoItem item,
+    ResolvedStream resolved,
+  ) async {
     if (!resolved.url.contains('.m3u8')) return resolved;
     if (item.durationSec <= 0) return resolved;
     final actual = await _m3u8Duration(resolved.url);
     if (actual == null) return resolved;
-    final preview = isPreviewDuration(listedSec: item.durationSec, actualSec: actual);
+    final preview = isPreviewDuration(
+      listedSec: item.durationSec,
+      actualSec: actual,
+    );
     return ResolvedStream(resolved.url, resolved.headers, actual, preview);
   }
 
@@ -990,8 +1238,14 @@ class StreamResolver {
   /// 就是 Eporner 那种带水印预览。
   /// 第 37 条：15 分钟的“实际”不可能是预览——那是列表时长写错了
   /// （把图片尺寸 320:180 当成 320:18），不能因为列表错就把正片当预览。
-  static bool isPreviewDuration({required int listedSec, required int actualSec}) {
-    return listedSec > 0 && actualSec > 0 && actualSec <= 300 && actualSec * 2 < listedSec;
+  static bool isPreviewDuration({
+    required int listedSec,
+    required int actualSec,
+  }) {
+    return listedSec > 0 &&
+        actualSec > 0 &&
+        actualSec <= 300 &&
+        actualSec * 2 < listedSec;
   }
 
   /// 供单元测试直接验：媒体播放列表正文 -> 总时长（秒，相加 #EXTINF）。
@@ -1024,14 +1278,20 @@ class StreamResolver {
   /// 拉 m3u8 播放列表算总时长：主播放列表先跟变体再算。8 秒超时，失败返回 null（不误判）。
   static Future<int?> _m3u8Duration(String url) async {
     try {
-      final res = await http.get(Uri.parse(url), headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
+      final res = await http
+          .get(Uri.parse(url), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 8));
       final body = utf8.decode(res.bodyBytes);
       final direct = parseM3u8Duration(body);
       if (direct != null) return direct;
       final variant = parseM3u8Variant(body);
       if (variant == null) return null;
-      final variantUrl = variant.startsWith('http') ? variant : Uri.parse(url).resolve(variant).toString();
-      final res2 = await http.get(Uri.parse(variantUrl), headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
+      final variantUrl = variant.startsWith('http')
+          ? variant
+          : Uri.parse(url).resolve(variant).toString();
+      final res2 = await http
+          .get(Uri.parse(variantUrl), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 8));
       return parseM3u8Duration(utf8.decode(res2.bodyBytes));
     } catch (_) {
       return null;
@@ -1060,10 +1320,12 @@ class StreamResolver {
     final rel = RegExp(r'''["'`=]\s*\/media\/videos\/(\d+)\/master\.m3u8''')
         .firstMatch(html)
         ?.group(1);
-    if (rel != null) return 'https://rule34-videos.com/media/videos/$rel/master.m3u8';
-    final mp4 = RegExp(r'https:\/\/r34content\.b-cdn\.net\/videos\/\d+\/\d+p\.mp4')
-        .firstMatch(html)
-        ?.group(0);
+    if (rel != null) {
+      return 'https://rule34-videos.com/media/videos/$rel/master.m3u8';
+    }
+    final mp4 = RegExp(
+      r'https:\/\/r34content\.b-cdn\.net\/videos\/\d+\/\d+p\.mp4',
+    ).firstMatch(html)?.group(0);
     if (mp4 != null && mp4.isNotEmpty) return mp4;
     return null;
   }
@@ -1079,16 +1341,25 @@ class StreamResolver {
   }
 
   /// 重试用：清掉某条的解析缓存，下次重新解析详情页。
-  static void clearCacheFor(String itemId) => _cache.remove(itemId);
+  static void clearCacheFor(String itemId) {
+    _cache.remove(itemId);
+    _variantsCache.remove(itemId);
+  }
 
   /// 供单元测试直接验：xvideos 详情页 HTML -> 直链。
   /// 优先高清 mp4（setVideoUrlHigh），其次 HLS，再次低清 mp4；都没有返回 null。
   static String? parseXvideosDirectLink(String html) {
-    final high = RegExp(r"""setVideoUrlHigh\(['"]([^'"]+)['"]\)""").firstMatch(html)?.group(1);
+    final high = RegExp(r"""setVideoUrlHigh\(['"]([^'"]+)['"]\)""")
+        .firstMatch(html)
+        ?.group(1);
     if (high != null && high.isNotEmpty) return high;
-    final hls = RegExp(r"""setVideoHLS\(['"]([^'"]+)['"]\)""").firstMatch(html)?.group(1);
+    final hls = RegExp(r"""setVideoHLS\(['"]([^'"]+)['"]\)""")
+        .firstMatch(html)
+        ?.group(1);
     if (hls != null && hls.isNotEmpty) return hls;
-    final low = RegExp(r"""setVideoUrlLow\(['"]([^'"]+)['"]\)""").firstMatch(html)?.group(1);
+    final low = RegExp(r"""setVideoUrlLow\(['"]([^'"]+)['"]\)""")
+        .firstMatch(html)
+        ?.group(1);
     if (low != null && low.isNotEmpty) return low;
     return null;
   }
@@ -1104,11 +1375,19 @@ class StreamResolver {
       return m != null ? '${m.group(1)}p' : fallback;
     }
 
-    final high = RegExp(r"""setVideoUrlHigh\(['"]([^'"]+)['"]\)""").firstMatch(html)?.group(1);
-    if (high != null && high.isNotEmpty) out.add(StreamVariant(label(high, '高清'), high));
-    final hls = RegExp(r"""setVideoHLS\(['"]([^'"]+)['"]\)""").firstMatch(html)?.group(1);
+    final high = RegExp(r"""setVideoUrlHigh\(['"]([^'"]+)['"]\)""")
+        .firstMatch(html)
+        ?.group(1);
+    if (high != null && high.isNotEmpty) {
+      out.add(StreamVariant(label(high, '高清'), high));
+    }
+    final hls = RegExp(r"""setVideoHLS\(['"]([^'"]+)['"]\)""")
+        .firstMatch(html)
+        ?.group(1);
     if (hls != null && hls.isNotEmpty) out.add(StreamVariant('HLS 自适应', hls));
-    final low = RegExp(r"""setVideoUrlLow\(['"]([^'"]+)['"]\)""").firstMatch(html)?.group(1);
+    final low = RegExp(r"""setVideoUrlLow\(['"]([^'"]+)['"]\)""")
+        .firstMatch(html)
+        ?.group(1);
     if (low != null && low.isNotEmpty && low != high) {
       out.add(StreamVariant(label(low, '标清'), low));
     }
@@ -1120,7 +1399,9 @@ class StreamResolver {
   /// 下载/拖进度都更稳）；'HLS 自适应'（主播放列表）一直保留在最前；
   /// 按画质从高到低排。
   static List<StreamVariant> mergeHlsVariants(
-      List<StreamVariant> base, List<StreamVariant> hlsVariants) {
+    List<StreamVariant> base,
+    List<StreamVariant> hlsVariants,
+  ) {
     final seenRes = <int>{};
     for (final v in base) {
       final m = RegExp(r'(\d+)p').firstMatch(v.label);
@@ -1204,7 +1485,8 @@ class StreamResolver {
   /// pornhub mediaDefinitions JSON 数组 -> 各档位（format/quality/videoUrl）。
   /// 供单元测试直接验（fixture 是真页上抠下来的数组原文，5 条：
   /// 1080/720/480/240 四档 HLS master + 1 条 get_media 接口地址）。
-  static List<({String format, String quality, String url})> parsePornhubMediaDefinitions(String html) {
+  static List<({String format, String quality, String url})>
+  parsePornhubMediaDefinitions(String html) {
     final raw = extractJsonArray(html, '"mediaDefinitions"');
     if (raw == null) return [];
     try {
@@ -1227,7 +1509,9 @@ class StreamResolver {
 
   /// pornhub get_media 接口返回的 JSON 数组 -> mp4 直链（带画质）。
   /// 供单元测试直接验。
-  static List<({String quality, String url})> parsePornhubGetMedia(String body) {
+  static List<({String quality, String url})> parsePornhubGetMedia(
+    String body,
+  ) {
     try {
       final arr = jsonDecode(body) as List;
       return arr
@@ -1254,8 +1538,12 @@ class StreamResolver {
   static ({String? mp4, String? hls}) parseXhamsterDirectLinks(String html) {
     String? mp4;
     // 先认 <noscript><video src>（最准：就是本片的播放地址）。
-    for (final n in RegExp(r'<noscript>(.*?)</noscript>', dotAll: true).allMatches(html)) {
-      final m = RegExp(r'''<video[^>]+src=["']([^"']+)["']''').firstMatch(n.group(1) ?? '');
+    for (final n in RegExp(
+      r'<noscript>(.*?)</noscript>',
+      dotAll: true,
+    ).allMatches(html)) {
+      final m = RegExp(r'''<video[^>]+src=["']([^"']+)["']''')
+          .firstMatch(n.group(1) ?? '');
       final u = m?.group(1);
       if (u != null && u.contains('.xhcdn.com') && u.contains('.mp4')) {
         mp4 = u;
@@ -1277,7 +1565,9 @@ class StreamResolver {
   /// 通用兜底扫描：整页找 mp4/m3u8 直链（排除缩略图预览与广告域名）。
   /// 供单元测试直接验；spankbang 这类没专属分支的源靠它捡漏。
   static String? genericMediaScan(String html) {
-    final re = RegExp(r'''https://[^"'\s\\<>]+\.(?:mp4|m3u8)(?:\?[^"'\s\\<>]*)?''');
+    final re = RegExp(
+      r'''https://[^"'\s\\<>]+\.(?:mp4|m3u8)(?:\?[^"'\s\\<>]*)?''',
+    );
     for (final m in re.allMatches(html)) {
       var u = m.group(0)!.replaceAll(r'\/', '/');
       final lower = u.toLowerCase();
@@ -1306,7 +1596,9 @@ class StreamResolver {
       for (var j = i + 1; j < lines.length; j++) {
         final u = lines[j];
         if (u.isEmpty || u.startsWith('#')) continue;
-        final url = u.startsWith('http') ? u : Uri.parse(baseUrl).resolve(u).toString();
+        final url = u.startsWith('http')
+            ? u
+            : Uri.parse(baseUrl).resolve(u).toString();
         final label = res != null
             ? '${res.group(2)}p'
             : (bw != null ? '${int.parse(bw) ~/ 1000}kbps' : '自适应');
@@ -1358,7 +1650,9 @@ class StreamResolver {
                   .get(Uri.parse(hls.url), headers: {'User-Agent': _ua})
                   .timeout(const Duration(seconds: 8));
               final hlsVariants = parseM3u8VariantList(
-                  utf8.decode(mres.bodyBytes), hls.url);
+                utf8.decode(mres.bodyBytes),
+                hls.url,
+              );
               if (hlsVariants.isNotEmpty) {
                 variants = mergeHlsVariants(base, hlsVariants);
               }
@@ -1373,7 +1667,9 @@ class StreamResolver {
             final res = await http
                 .get(Uri.parse(resolved.url), headers: {'User-Agent': _ua})
                 .timeout(const Duration(seconds: 8));
-            out.addAll(parseM3u8VariantList(utf8.decode(res.bodyBytes), resolved.url));
+            out.addAll(
+              parseM3u8VariantList(utf8.decode(res.bodyBytes), resolved.url),
+            );
           } catch (_) {}
           out.add(StreamVariant('HLS 自适应', resolved.url));
         }
@@ -1410,11 +1706,16 @@ class StreamResolver {
     return out;
   }
 
-  static Future<ResolvedStream?> _resolveUncached(VideoItem item) async {
+  static Future<ResolvedStream?> _resolveUncached(
+    VideoItem item, {
+    bool forceRefresh = false,
+  }) async {
     if (item.source == 'redgifs') {
       try {
         final page = Uri.tryParse(item.pageUrl ?? '');
-        final id = page != null && page.pathSegments.length == 2 &&
+        final id =
+            page != null &&
+                page.pathSegments.length == 2 &&
                 page.pathSegments.first == 'watch'
             ? page.pathSegments.last
             : item.id.replaceFirst(RegExp(r'^redgifs-'), '');
@@ -1432,21 +1733,8 @@ class StreamResolver {
       lastFailureReason ??= '${item.source} 直链拿不到，去官方页看';
       return null;
     }
-    if (const {
-          'niacg',
-          'lianzu11',
-          'hanime1',
-          'hanimeone',
-        }.contains(item.source) &&
-        !item.playable &&
-        _hiddenRunners.isNotEmpty) {
-      final media = await _hiddenRunners.last.resolveMedia(item);
-      if (media != null) return ResolvedStream(media.url, media.headers);
-      lastFailureReason = '隐藏浏览器未嗅探到可播媒体：可能仍需验证或源站未提供直链';
-      return null;
-    }
     // 1. 条目自带直链：直接播。
-    if (item.playable) {
+    if (item.playable && !forceRefresh) {
       final headers = <String, String>{};
       if (item.referer != null && item.referer!.isNotEmpty) {
         headers['Referer'] = item.referer!;
@@ -1477,7 +1765,9 @@ class StreamResolver {
     }
     // 4. 按来源解析详情页。
     try {
-      final res = await http.get(Uri.parse(page), headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 20));
+      final res = await http
+          .get(Uri.parse(page), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 20));
       if (res.statusCode != 200) {
         // 站方把纯 HTTP 请求拦了：原因按源写明，别让用户对着空白页猜。
         // 内置浏览器（真浏览器带 JS）能过验证，播放页/搜索页会给入口。
@@ -1495,11 +1785,15 @@ class StreamResolver {
         if (url != null) return ResolvedStream(url);
       }
       if (item.source == 'niacg') {
-        final m = RegExp(r'''https:\/\/file\.xunge\.cyou\/1080\/[^"' ]+\.mp4''').firstMatch(html);
+        final m = RegExp(r'''https:\/\/file\.xunge\.cyou\/1080\/[^"' ]+\.mp4''')
+            .firstMatch(html);
         if (m != null) return ResolvedStream(m.group(0)!, {'Referer': page});
       }
       if (item.source == 'lianzu11') {
-        final m = RegExp(r'''https:\/\/(?:media\.lianzu11\.com|66843\.gyujmnb\.net)\/[^"' ]+\.mp4''').firstMatch(html) ??
+        final m =
+            RegExp(
+              r'''https:\/\/(?:media\.lianzu11\.com|66843\.gyujmnb\.net)\/[^"' ]+\.mp4''',
+            ).firstMatch(html) ??
             RegExp(r'''https:\/\/[^"' ]+\.mp4''').firstMatch(html);
         if (m != null) return ResolvedStream(m.group(0)!);
       }
@@ -1507,8 +1801,11 @@ class StreamResolver {
         // 未验（2026-11-09，VM 实测）：hanime1.me/hanimeone.me 都被 Cloudflare 403，
         // 没见过真实 watch 页。按常见结构找 mp4：<video>/<source src> 或直链。
         // HTTP 通不过时返回 null，播放页自动嵌官方播放器（WebView 能过验证）。
-        final m = RegExp(r'''<source[^>]+src=["']([^"']+\.mp4[^"']*)["']''').firstMatch(html) ??
-            RegExp(r'''<video[^>]+src=["']([^"']+\.mp4[^"']*)["']''').firstMatch(html) ??
+        final m =
+            RegExp(r'''<source[^>]+src=["']([^"']+\.mp4[^"']*)["']''')
+                .firstMatch(html) ??
+            RegExp(r'''<video[^>]+src=["']([^"']+\.mp4[^"']*)["']''')
+                .firstMatch(html) ??
             RegExp(r'''https:\/\/[^"' ]+\.mp4''').firstMatch(html);
         if (m != null) return ResolvedStream(m.group(1)!, {'Referer': page});
       }

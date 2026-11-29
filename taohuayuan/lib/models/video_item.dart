@@ -5,6 +5,7 @@ import 'dart:convert';
 class VideoItem {
   final String id;
   final String title;
+  final String description;
   final String author;
 
   /// 作者头像（视频页 JSON 里有才填，如 xhamster 的 thumbUrl、pornhub 的 userAvatar；
@@ -37,6 +38,7 @@ class VideoItem {
   const VideoItem({
     required this.id,
     required this.title,
+    this.description = '',
     this.author = '',
     this.authorAvatar = '',
     this.batch = '',
@@ -55,6 +57,16 @@ class VideoItem {
     this.likeRate = 0,
     this.authorVideoCount = 0,
   });
+
+  static String? canonicalSourceUrl(String? url, String source) {
+    if (source != 'niacg' || url == null) return url;
+    final uri = Uri.tryParse(url);
+    if (uri != null &&
+        const {'niacg.com', 'www.niacg.com'}.contains(uri.host)) {
+      return uri.replace(scheme: 'https', host: 'www.xpicvid.org').toString();
+    }
+    return url;
+  }
 
   /// 能不能直接播（有直链）。
   bool get playable => streamUrl != null && streamUrl!.isNotEmpty;
@@ -86,7 +98,7 @@ class VideoItem {
     if (source == 'eporner' && id.startsWith('eporner-')) {
       return 'https://www.eporner.com/embed/${id.substring('eporner-'.length)}/';
     }
-    final page = pageUrl ?? '';
+    final page = canonicalSourceUrl(pageUrl, source) ?? '';
     if (page.isEmpty) return '';
     if (source == 'pornhub') {
       final key = RegExp(r'viewkey=([A-Za-z0-9]+)').firstMatch(page)?.group(1);
@@ -114,6 +126,7 @@ class VideoItem {
 
   VideoItem copyWith({
     String? title,
+    String? description,
     String? author,
     String? authorAvatar,
     int? durationSec,
@@ -131,6 +144,7 @@ class VideoItem {
   }) => VideoItem(
     id: id,
     title: title ?? this.title,
+    description: description ?? this.description,
     author: author ?? this.author,
     authorAvatar: authorAvatar ?? this.authorAvatar,
     batch: batch,
@@ -229,6 +243,7 @@ class VideoItem {
   Map<String, dynamic> toJson() => {
     'id': id,
     'title': title,
+    'description': description,
     'author': author,
     'authorAvatar': authorAvatar,
     'batch': batch,
@@ -253,6 +268,7 @@ class VideoItem {
     // 缓存/记录里可能存着旧的乱码标题（latin1 误解 UTF-8 的产物），
     // 读出来时顺手修掉，乱码标题不许再上屏。
     title: repairMojibake((j['title'] ?? '') as String),
+    description: (j['description'] ?? '') as String,
     author: repairMojibake((j['author'] ?? '') as String),
     authorAvatar: (j['authorAvatar'] ?? '') as String,
     batch: (j['batch'] ?? '') as String,
@@ -261,9 +277,15 @@ class VideoItem {
     poster: (j['poster'] ?? '') as String,
     coverAspect: (j['coverAspect'] as num?)?.toDouble() ?? 16 / 9,
     streamUrl: j['streamUrl'] as String?,
-    referer: j['referer'] as String?,
+    referer: canonicalSourceUrl(
+      j['referer'] as String?,
+      (j['source'] ?? '') as String,
+    ),
     source: (j['source'] ?? '') as String,
-    pageUrl: j['pageUrl'] as String?,
+    pageUrl: canonicalSourceUrl(
+      j['pageUrl'] as String?,
+      (j['source'] ?? '') as String,
+    ),
     keywords: ((j['keywords'] ?? []) as List).map((e) => e.toString()).toList(),
     needsRelink: (j['needsRelink'] ?? false) as bool,
     views: ((j['views'] ?? 0) as num).toInt(),
