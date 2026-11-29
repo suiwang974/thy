@@ -1,3 +1,4 @@
+import '../playback/playback_context.dart';
 import '../services/sniffer.dart';
 import '../source/source_registry.dart';
 import '../source/source_session_policy.dart';
@@ -147,6 +148,27 @@ class NativeSnifferBridge {
     } catch (_) {
       return store.sorted;
     }
+  }
+
+  /// 批 L-2：挑最好的播放入口。轮询后仓库里的候选 → PlaybackContext。
+  /// 排除规则走 Sniffer.isExcludedUrl（与 candidateToSniffed 同一套，
+  /// 放这里而不是 playback_context 里——sniffer.dart 反向依赖
+  /// stream_resolver，playback_context 引它就成循环依赖）。
+  /// manifestKind 不传时不验内容，只按扩展名挑（见 pickBest）。
+  Future<PlaybackContext?> pickBestContext({
+    required String contentId,
+    required String refreshEntry,
+    Future<ManifestKind> Function(String url, Map<String, String> headers)?
+        manifestKind,
+  }) async {
+    final candidates = await pollCandidates();
+    return PlaybackContext.pickBest(
+      candidates: candidates,
+      contentId: contentId,
+      refreshEntry: refreshEntry,
+      isExcluded: Sniffer.isExcludedUrl,
+      manifestKind: manifestKind,
+    );
   }
 
   Map<String, String>? headersFor(String url) {

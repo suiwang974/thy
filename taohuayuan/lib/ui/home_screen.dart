@@ -233,10 +233,15 @@ class _HomeScreenState extends State<HomeScreen> {
         .map((entry) => entry.item)
         .where((item) => !widget.store.disabledSources.contains(item.source))
         .toList();
+    // 批 L-6：不重复开关开着时，观看历史里的 id 哪个区都不进（也不进
+    // 查看更多）。关着时传空集，不过滤。开关状态存在 Store，重启还在。
+    final excludeIds =
+        widget.store.hideWatched ? widget.store.historyIds() : const <String>{};
     final displayed = homeDisplaySections(
       playlist,
       _shortItems,
       widget.store.disabledSources,
+      excludeIds: excludeIds,
     );
     final scored = {for (final entry in _ranked) entry.item.id: entry};
     List<ScoredItem> shelf(String title, {bool full = false}) {
@@ -245,6 +250,7 @@ class _HomeScreenState extends State<HomeScreen> {
               title,
               title == '短视频区' ? _shortItems : playlist,
               widget.store.disabledSources,
+              excludeIds: excludeIds,
             )
           : displayed[title]!;
       return [
@@ -282,6 +288,60 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                   ),
+                  // 批 L-6：不重复开关——默认关，点一下开/关。
+                  // 开着首页各区不再推观看历史里的条目；立刻重算分区，
+                  // 不用重新拉网络。测试时大多只看几秒，先关着；
+                  // 正经想看时再点开，之前扫过的就不再推了。
+                  GestureDetector(
+                    onTap: () async {
+                      await widget.store.setHideWatched(
+                        !widget.store.hideWatched,
+                      );
+                      if (mounted) setState(() {});
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: widget.store.hideWatched
+                            ? Colors.pinkAccent.withValues(alpha: 0.2)
+                            : const Color(0xFF2A2A35),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: widget.store.hideWatched
+                              ? Colors.pinkAccent
+                              : Colors.white24,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            widget.store.hideWatched
+                                ? Icons.visibility_off
+                                : Icons.visibility,
+                            size: 16,
+                            color: widget.store.hideWatched
+                                ? Colors.pinkAccent
+                                : Colors.white54,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '不重复',
+                            style: TextStyle(
+                              color: widget.store.hideWatched
+                                  ? Colors.pinkAccent
+                                  : Colors.white54,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
                   const TranslationControls(),
                 ],
               ),

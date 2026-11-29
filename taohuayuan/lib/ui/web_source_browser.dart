@@ -1027,7 +1027,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
 
   /// 第 35 条 + 批次 D 任务 10：页内翻译——开关开着、当前页还没翻过，
   /// 就把可见文字翻成中文，不经过 translate.goog 整页代理。
-  /// 用共享 [BrowserPageTranslator]：googleapis gtx 优先 + 6 接口兜底链。
+  /// 用共享 [BrowserPageTranslator]：国内网络优先的 6 接口兜底链
+  ///（Bilibili 首选，批 L-8）。
   /// 同一地址翻成功或失败后都不再自动重翻，手动点翻译按钮才重试。
   Future<void> _maybeTranslate() async {
     if (!_translateOn) return;

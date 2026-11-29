@@ -13,6 +13,9 @@ import '../data/additional_short_sources.dart';
 import 'short_video_hls.dart';
 import 'playback_fallback.dart';
 import 'web_search.dart';
+import '../playback/playback_context.dart';
+import '../sniffer/native_sniffer_bridge.dart';
+import '../source/source_registry.dart';
 
 /// 播之前把“视频页”解析成“能直接播的直链”。
 /// 规则（用户 2026-11-08 定：播放一律走直链、原生播）：
@@ -161,6 +164,15 @@ class StreamResolver {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
+  /// 批 L-4：Pornhub HLS 清单请求头（yt-dlp `PornHubIE._get_headers`，
+  /// GPT 第二轮已对源码核对：Origin + 站根 Referer，防 manifest 请求 412）。
+  /// HLS master 与画质档位都带这套头；get_media 的 mp4 直链不用
+  ///（2026-11-09 VM 已实测通，不动它）。
+  static const pornhubManifestHeaders = {
+    'Origin': 'https://www.pornhub.com',
+    'Referer': 'https://www.pornhub.com/',
+  };
+
   static final Map<String, ResolvedStream> _cache = {};
 
   /// 隐藏嗅探拿到的直链，按 pageUrl 记一会话（批 M-3）：播放页 hidden 阶段
@@ -169,6 +181,14 @@ class StreamResolver {
   /// 后，同一会话内同一页只嗅一次（不同 id 指向同一页也一样）。签名源不进
   /// 缓存（地址短时效、绑 IP）。
   static final Map<String, ResolvedStream> _sniffCache = {};
+
+  /// 批 L-1：原生桥嗅到的播放上下文（带请求头、到期、刷新入口），按条目记。
+  /// 播放页拿它做播中刷新与播中升级（L-3）；签名源不进缓存（同 _sniffCache）。
+  static final Map<String, PlaybackContext> _contextCache = {};
+
+  /// 取某条目最近一次嗅到的播放上下文（没有返回 null）。
+  static PlaybackContext? playbackContextFor(String itemId) =>
+      _contextCache[itemId];
 
   static void clearSniffCacheForPage(String? pageUrl) {
     if (pageUrl == null || pageUrl.isEmpty) return;
@@ -948,6 +968,66 @@ class StreamResolver {
     return resolved;
   }
 
+  /// 批 L-2 的原生兜底：旧 runner 没嗅到时，起原生无头会话再试一次。
+  /// 只在旧 runner 已失败后调。不要放前面串行等——会堵住旧 runner 启动
+  /// （resolveViaHidden 原来是同步起 runner，测试里一次 pump 就要看到
+  /// delegate；前面多几个 await，旧 runner 起不来，H-1 回归失败）。
+  /// 也不要在 generation 不一致 / lease 已取消时调——迟到的捕获必须
+  /// 直接丢弃（H-1 的契约）。会话起不来（通道没实现）立刻返回 null，
+  /// 不硬等。起会话后轮询最多 5 秒（每 500ms 一次）：页面要在原生
+  /// 会话里加载拉流，候选不会立刻到；lease 取消立刻停。
+  /// 注意：轮询用真定时器。测试里只有 mock 了 'taohuayuan/sniffer'
+  /// 通道才会进轮询——目前 mock 通道的测试都不调 resolveViaHidden，
+  /// 别把两者拼在一起，否则假时钟里 500ms 定时器永远不走。
+  static Future<ResolvedStream?> _tryNativeFallback(
+    VideoItem item,
+    String page,
+    PlaybackLease? lease,
+  ) async {
+    final bridge = NativeSnifferBridge();
+    final client = http.Client();
+    var started = false;
+    try {
+      try {
+        started = await bridge.startSession(
+          page,
+          SourceRegistry.bindingFor(item.source),
+        );
+      } catch (_) {
+        started = false;
+      }
+      if (!started) return null;
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while ((lease?.isActive ?? true) &&
+          DateTime.now().isBefore(deadline)) {
+        final ctx = await bridge.pickBestContext(
+          contentId: item.id,
+          refreshEntry: page,
+          manifestKind: (url, headers) =>
+              PlaybackContext.fetchManifestKind(client, url, headers),
+        );
+        if (ctx != null) {
+          final resolved = ResolvedStream(ctx.entryUrl, ctx.headers);
+          _contextCache[item.id] = ctx;
+          if (!_signedSources.contains(item.source)) {
+            if (_sniffCache.length > 50) _sniffCache.clear();
+            _sniffCache[page] = resolved;
+          }
+          return resolved;
+        }
+        await Future.delayed(const Duration(milliseconds: 500));
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close();
+      if (started) {
+        await bridge.stopSession();
+      }
+    }
+  }
+
   /// Run only the hidden-player sniff stage. The phone captures media requests
   /// on the source page so short-lived tokens stay bound to the phone's IP.
   static Future<ResolvedStream?> resolveViaHidden(
@@ -955,15 +1035,19 @@ class StreamResolver {
     PlaybackLease? lease,
   }) async {
     final page = item.pageUrl;
-    if (page == null ||
-        page.isEmpty ||
-        _hiddenRunners.isEmpty ||
-        !(lease?.isActive ?? true)) {
+    if (page == null || page.isEmpty || !(lease?.isActive ?? true)) {
       return null;
     }
     // 批 M-3：同一页本会话已嗅过，直接复用，不重下整页。
     final cached = _sniffCache[page];
     if (cached != null) return cached;
+    // 批 L-2：原生桥是旧 runner 失败后的兜底，不放前面（见 _tryNativeFallback）。
+    if (_hiddenRunners.isEmpty) {
+      final native = await _tryNativeFallback(item, page, lease);
+      if (native != null) return native;
+      lastFailureReason = '隐藏播放器未就绪';
+      return null;
+    }
     final runner = _hiddenRunners.last;
     final generation = ++_captureGeneration;
     void release() {
@@ -984,6 +1068,8 @@ class StreamResolver {
       }
       if (media == null || !isSaneStreamUrl(media.url)) {
         lastFailureReason = '隐藏播放器在 25 秒内没嗅到可播媒体';
+        final native = await _tryNativeFallback(item, page, lease);
+        if (native != null) return native;
         return null;
       }
       final resolved = ResolvedStream(media.url, media.headers);
@@ -994,9 +1080,13 @@ class StreamResolver {
       return resolved;
     } on TimeoutException {
       lastFailureReason = '隐藏播放器嗅流超过 25 秒';
+      final native = await _tryNativeFallback(item, page, lease);
+      if (native != null) return native;
       return null;
     } catch (error) {
       lastFailureReason = '隐藏播放器嗅流失败：$error';
+      final native = await _tryNativeFallback(item, page, lease);
+      if (native != null) return native;
       return null;
     } finally {
       lease?.removeOnCancel(release);
@@ -1182,7 +1272,11 @@ class StreamResolver {
         }
       } else if (e.format == 'hls') {
         variants.add(
-          StreamVariant(e.quality.isEmpty ? 'HLS 自适应' : '${e.quality}p', e.url),
+          StreamVariant(
+            e.quality.isEmpty ? 'HLS 自适应' : '${e.quality}p',
+            e.url,
+            pornhubManifestHeaders,
+          ),
         );
         if (q > bestHlsQ) {
           bestHlsQ = q;
@@ -1206,7 +1300,10 @@ class StreamResolver {
       lastFailureReason = 'Pornhub 只给了接口地址，没拿到真视频，去内置浏览器里嗅探下载';
       return null;
     }
-    return ResolvedStream(url);
+    // 批 L-4：默认播 HLS 时带清单请求头（见 pornhubManifestHeaders）；
+    // mp4 直链照旧不带。
+    if (bestMp4 != null) return ResolvedStream(bestMp4);
+    return ResolvedStream(bestHls!, pornhubManifestHeaders);
   }
 
   static Future<List<({String quality, String url})>> _fetchPornhubGetMedia(

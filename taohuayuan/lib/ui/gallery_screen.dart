@@ -100,7 +100,16 @@ class _GalleryHomeScreenState extends State<GalleryHomeScreen> {
     enabled: _store?.translateEnabled ?? false,
     onEnabledChanged: (enabled) => _store?.setTranslateEnabled(enabled),
     child: Scaffold(
+      // 批 L-7（补）：透明，让 main.dart 的 AppBackground 透出来——跟
+      //「我的」页同款（profile_screen.dart 第 61 条）。不透明的话图库
+      // 整页就是不透明深色，他的 DS娘背景图被盖住——就是他 2026-11-29
+      // 20:23 那张截图的样子。卡片自带深色底，字不受影响。
+      backgroundColor: Colors.transparent,
       appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        surfaceTintColor: Colors.transparent,
         title: const Text('图库'),
         actions: const [TranslationControls()],
       ),

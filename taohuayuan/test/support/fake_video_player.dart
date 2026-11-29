@@ -13,6 +13,15 @@ class FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   final disposed = <int>[];
   final playing = <int>{};
 
+  // 批 L-3：按 player 记位置——seekTo 赋值，play 后每次 getPosition
+  // +100ms（video_player 2.14.1 的 play() 乐观置 isPlaying=true，位置
+  // 靠 play 后每 100ms 的轮询读出来）。没有现有测试断言 fake 的
+  // .position，改它安全。
+  // 反向开关：置 true 时位置不再推进（模拟只出声不出画面的卡住播放器），
+  // H-1 的“卡住的原生播放”用它；默认健康（播着位置就往前走）。
+  final positions = <int, Duration>{};
+  var stallPositions = false;
+
   @override
   Future<void> init() async {}
 
@@ -38,6 +47,7 @@ class FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   Future<void> dispose(int playerId) async {
     disposed.add(playerId);
     playing.remove(playerId);
+    positions.remove(playerId);
     await streams[playerId]!.close();
   }
 
@@ -52,9 +62,20 @@ class FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async {}
   @override
-  Future<void> seekTo(int playerId, Duration position) async {}
+  Future<void> seekTo(int playerId, Duration position) async {
+    positions[playerId] = position;
+  }
+
   @override
-  Future<Duration> getPosition(int playerId) async => Duration.zero;
+  Future<Duration> getPosition(int playerId) async {
+    final pos = positions[playerId] ?? Duration.zero;
+    if (playing.contains(playerId) && !stallPositions) {
+      final next = pos + const Duration(milliseconds: 100);
+      positions[playerId] = next;
+      return next;
+    }
+    return pos;
+  }
   @override
   Future<void> setPreventsDisplaySleepDuringVideoPlayback(
     int playerId,

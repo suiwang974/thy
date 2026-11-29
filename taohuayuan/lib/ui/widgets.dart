@@ -867,6 +867,12 @@ class QualityImage extends StatefulWidget {
   final BoxFit fit;
   final Map<String, String> headers;
   final Widget? placeholder;
+
+  /// 本地 asset 图（批 L-7：图库“我的背景”）：`asset://` 前缀指 App 内置
+  /// 图片，不走磁盘缓存/网络，直接 Image.asset。调用方传原图地址就行。
+  static bool isAssetUrl(String url) => url.startsWith('asset://');
+  static String assetPath(String url) => url.substring('asset://'.length);
+
   @override
   State<QualityImage> createState() => _QualityImageState();
 }
@@ -895,6 +901,11 @@ class _QualityImageState extends State<QualityImage> {
   @override
   void initState() {
     super.initState();
+    // 批 L-7：asset 图不走缓存/网络/重试，直接显示，不启动定时器。
+    if (QualityImage.isAssetUrl(widget.url)) {
+      _loading = false;
+      return;
+    }
     _startDeadline();
     _load();
   }
@@ -906,10 +917,16 @@ class _QualityImageState extends State<QualityImage> {
         oldWidget.cacheWidth != widget.cacheWidth ||
         oldWidget.headers.toString() != widget.headers.toString()) {
       _backoff?.cancel();
+      _deadline?.cancel();
       _timedOut = false;
       _attempts = 0;
       _autoRetryScheduled = false;
       _retry++;
+      // 批 L-7：换成 asset 图就直接显示，不再下；换回网络图走老路。
+      if (QualityImage.isAssetUrl(widget.url)) {
+        _loading = false;
+        return;
+      }
       _startDeadline();
       _load();
     }
@@ -1064,6 +1081,13 @@ class _QualityImageState extends State<QualityImage> {
 
   @override
   Widget build(BuildContext context) {
+    // 批 L-7：asset 图直接显示，不进加载/超时/重试那套。
+    if (QualityImage.isAssetUrl(widget.url)) {
+      return Image.asset(
+        QualityImage.assetPath(widget.url),
+        fit: widget.fit,
+      );
+    }
     final width =
         widget.cacheWidth ??
         (MediaQuery.sizeOf(context).width *

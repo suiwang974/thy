@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:taohuayuan/playback/playback_context.dart';
 import 'package:taohuayuan/sniffer/native_sniffer_bridge.dart';
 import 'package:taohuayuan/source/source_registry.dart';
 import 'package:taohuayuan/transfer/download_candidate.dart';
@@ -353,6 +354,74 @@ void main() {
       await bridge.pollCandidates();
       expect(bridge.sniffedMedia.length, 1);
       expect(bridge.sniffedMedia.first.url, 'https://cdn.example/a.m3u8');
+    });
+  });
+
+  group('pickBestContext（批 L-2）', () {
+    test('轮询后挑最好的播放入口：HLS 优先，预览与分片不要', () async {
+      final bridge = NativeSnifferBridge();
+      await bridge.startSession('https://test.example/v/1', _testBinding);
+      candidatesReply = [
+        {
+          'url': 'https://cdn.example/hls/seg1.ts',
+          'confidence': 0.95,
+          'source': 'NETWORK',
+        },
+        {
+          'url': 'https://cdn.example/preview.mp4',
+          'confidence': 0.99,
+          'source': 'NETWORK',
+        },
+        {
+          'url': 'https://cdn.example/a.mp4',
+          'confidence': 0.5,
+          'source': 'NETWORK',
+        },
+        {
+          'url': 'https://cdn.example/master.m3u8',
+          'headers': {'Referer': 'https://test.example/v/1'},
+          'confidence': 0.9,
+          'source': 'NETWORK',
+        },
+      ];
+      final ctx = await bridge.pickBestContext(
+        contentId: 'c1',
+        refreshEntry: 'https://test.example/v/1',
+        manifestKind: (_, _) async => ManifestKind.master,
+      );
+      expect(ctx?.entryUrl, 'https://cdn.example/master.m3u8');
+      expect(ctx?.headers['Referer'], 'https://test.example/v/1');
+      expect(ctx?.refreshEntry, 'https://test.example/v/1');
+    });
+
+    test('没有可播入口返回 null', () async {
+      final bridge = NativeSnifferBridge();
+      await bridge.startSession('https://test.example/v/1', _testBinding);
+      candidatesReply = [
+        {
+          'url': 'https://cdn.example/hls/seg1.ts',
+          'confidence': 0.9,
+          'source': 'NETWORK',
+        },
+      ];
+      expect(
+        await bridge.pickBestContext(
+          contentId: 'c1',
+          refreshEntry: 'https://test.example/v/1',
+        ),
+        isNull,
+      );
+    });
+
+    test('会话没起时返回 null，不抛错', () async {
+      final bridge = NativeSnifferBridge();
+      expect(
+        await bridge.pickBestContext(
+          contentId: 'c1',
+          refreshEntry: 'https://test.example/v/1',
+        ),
+        isNull,
+      );
     });
   });
 }

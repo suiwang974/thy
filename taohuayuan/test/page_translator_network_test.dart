@@ -10,13 +10,13 @@ const String successResponseBody =
 void main() {
   setUp(PageTranslator.resetProviderHealthForTesting);
   group('translateOne 重试与失败', () {
-    test('首选 googleapis gtx 成功', () async {
+    test('首选 Bilibili 成功', () async {
       var calls = 0;
       final mock = MockClient((http.Request request) async {
         calls++;
-        if (request.url.queryParameters['client'] == 'gtx') {
+        if (request.url.host == 'index-translate.bilibili.com') {
           return http.Response(
-            successResponseBody,
+            '{"choices":[{"message":{"role":"assistant","content":"你好"}}]}',
             200,
             headers: const {'content-type': 'application/json; charset=utf-8'},
           );

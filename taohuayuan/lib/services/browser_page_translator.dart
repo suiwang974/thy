@@ -84,7 +84,9 @@ class BrowserPageTranslator {
   }
 
   /// 直接调 Hentai-Park 验过的 googleapis gtx 端点翻一条（不需要 key）。
-  /// 作为兜底链之前的首选：成功即返回；失败交给调用方走 6 接口兜底链。
+  /// 保留给直接调用和单测；translatePage 不再拿它当首选（批 L-8）——
+  /// 它绕过失败计数/冷却，国内被墙时每条文本都先烧 4 秒超时。
+  /// 页内翻译走 PageTranslator.translateOne 的统一链（Bilibili 首选）。
   static Future<String> translateViaGoogleApis(
     String text, {
     String target = PageTranslator.targetLang,
@@ -138,9 +140,13 @@ class BrowserPageTranslator {
     }
   }
 
-  /// 当前页整页翻译：抽节点 → 去重 → googleapis 优先 + 6 接口兜底 → 写回。
+  /// 当前页整页翻译：抽节点 → 去重 → 统一走 PageTranslator.translateOne
+  ///（6 接口兜底链，国内网络优先）→ 写回。
   /// 返回写入的节点数；没有任何可翻节点返回 0；失败抛 [BrowserTranslationFailure]。
   /// 单条失败不打断整页：那条留原文，其余照翻；全部失败才抛。
+  /// 批 L-8：不要再先单调 googleapis gtx——它绕过失败计数/冷却，
+  /// 国内被墙时每条文本都先烧 4 秒超时，一页几十条永远翻不完。
+  /// 文本 4 条一组并发翻，一页几十条几秒翻完，不再一条一条等。
   Future<int> translatePage({http.Client? client}) async {
     final httpClient = client ?? _client ?? http.Client();
     final ownsClient = client == null && _client == null;
@@ -156,25 +162,13 @@ class BrowserPageTranslator {
       }
 
       final byText = <String, String>{};
-      for (final text in texts) {
+      Future<void> translateOneText(String text) async {
         try {
-          String? translated;
-          try {
-            translated = await translateViaGoogleApis(text, client: httpClient);
-          } on BrowserTranslationFailure {
-            // googleapis 不通（国内网络常见），走桃花源自己的 6 接口兜底链。
-            try {
-              translated = await PageTranslator.translateOne(
-                text,
-                client: httpClient,
-                skipProviders: const {'google-gtx'},
-              );
-            } on PageTranslationException catch (e) {
-              translated = null;
-              _lastReason = e.message;
-            }
-          }
-          if (translated != null && translated.trim().isNotEmpty) {
+          final translated = await PageTranslator.translateOne(
+            text,
+            client: httpClient,
+          );
+          if (translated.trim().isNotEmpty) {
             byText[text] = translated.trim();
           } else {
             _lastReason ??= '该段所有翻译接口都失败';
@@ -184,6 +178,12 @@ class BrowserPageTranslator {
         } catch (e) {
           _lastReason = e.toString();
         }
+      }
+
+      const concurrency = 4;
+      for (var i = 0; i < texts.length; i += concurrency) {
+        final chunk = texts.skip(i).take(concurrency);
+        await Future.wait(chunk.map(translateOneText));
       }
 
       final writes = <String, String>{};

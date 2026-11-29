@@ -137,13 +137,13 @@ void main() {
   });
 
   group('translateOne 兜底链', () {
-    test('首选 googleapis gtx 成功', () async {
+    test('首选 Bilibili 成功', () async {
       var calls = 0;
       final mock = MockClient((http.Request request) async {
         calls++;
-        if (request.url.queryParameters['client'] == 'gtx') {
+        if (request.url.host == 'index-translate.bilibili.com') {
           return http.Response(
-            '[[["你好","Hello",null,null,10]],null,"en",null,null,null,null,[]]',
+            '{"choices":[{"message":{"role":"assistant","content":"你好"}}]}',
             200,
             headers: const {'content-type': 'application/json; charset=utf-8'},
           );
@@ -225,7 +225,7 @@ void main() {
       expect(result, '你好');
     });
 
-    test('5 个接口全失败抛异常', () async {
+    test('6 个接口全失败抛异常', () async {
       final mock = MockClient((http.Request request) async {
         return http.Response('error', 500);
       });

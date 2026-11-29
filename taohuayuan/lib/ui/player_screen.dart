@@ -4,10 +4,12 @@ import 'dart:io';
 import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:video_player/video_player.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../models/video_item.dart';
+import '../playback/playback_context.dart';
 import '../services/adblock_service.dart';
 import '../services/browser_page_translator.dart';
 import '../services/external_browser.dart';
@@ -20,6 +22,8 @@ import '../services/shorts_preload.dart';
 import '../services/video_controller_disposal.dart';
 import '../services/playback_fallback.dart';
 import '../services/official_player_layout.dart';
+import '../sniffer/native_sniffer_bridge.dart';
+import '../source/source_registry.dart';
 import 'author_screen.dart';
 import 'official_player_page.dart';
 import 'content_translation.dart';
@@ -96,6 +100,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _webDeadline;
   Timer? _embedPoll;
   bool _embedPolling = false;
+
+  // 批 L-3：播中升级——官方播放器在播时，后台原生会话跑同一 pageUrl
+  // 抓直链；抓到就先在隐藏原生控制器里试播，验过才切。
+  // 一轮只跑一次（_upgradeRoundDone），失败/抓不到就锁官方
+  //（_upgradeLocked），本次不再试。试播期间官方继续播、继续出声，
+  // 试播控制器静音；切过去前官方页视频先暂停，只留一路声音。
+  // 升级后官方 WebView 不销毁，暂停留在 _pausedWebController 里——
+  // 原生失败回官方时直接复用它（还在原来进度上），不用重新加载。
+  NativeSnifferBridge? _upgradeBridge;
+  bool _upgrading = false;
+  bool _upgradeLocked = false;
+  bool _upgradeRoundDone = false;
+  WebViewController? _pausedWebController;
+  String? _pausedWebItemId;
+
   PlaybackFallback? _fallback;
   VideoPlayerController? _initializingController;
   bool _webLoading = false;
@@ -229,6 +248,24 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // 换片才清空线路（新片的嗅探从头来）；自动切（同条换地址）不走这
     // 里——_pollEmbed 刚记下的线路表不能被 _play 清掉。
     final isNewVideo = item.id != _current.id;
+    // 批 L-3：每次 _play 都是一次新的播放尝试，升级状态清掉——进
+    // 官方页后重新给一轮机会（重试/切线路后页重嵌了，值得再试一次）。
+    // 换片才丢掉升级留下的已暂停官方页（旧片的页，留着也没用）；
+    // 同条重试/自动切不动它（回官方复用还要用）。
+    _upgradeLocked = false;
+    _upgradeRoundDone = false;
+    if (isNewVideo) {
+      final paused = _pausedWebController;
+      _pausedWebController = null;
+      _pausedWebItemId = null;
+      if (paused != null) {
+        unawaited(
+          paused
+              .loadRequest(Uri.parse('about:blank'))
+              .catchError((Object _) {}),
+        );
+      }
+    }
     setState(() {
       _loading = true;
       _loadingStep = '正在获取播放地址…';
@@ -546,6 +583,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
             .catchError((Object _) {}),
       );
     }
+    // 批 L-3：升级后留下的已暂停官方页还在、还是这条、且没有在播的
+    // 官方页——直接复用，不重嵌。页还在原来进度上暂停着，比重新加
+    // 载强；原生失败回官方时走这里。升级轮次重置一次（试播成功过、
+    // 后来原生播失败的，再给一轮机会抓别的候选；试播本身失败的
+    // _upgradeLocked 仍锁着，不会再试）。
+    if (previousWeb == null &&
+        _pausedWebController != null &&
+        _pausedWebItemId == _current.id) {
+      final paused = _pausedWebController!;
+      _pausedWebController = null;
+      _pausedWebItemId = null;
+      _webController = paused;
+      _upgradeRoundDone = false;
+      _embedPoll?.cancel();
+      _embedPoll = Timer.periodic(
+        const Duration(seconds: 3),
+        (_) => _pollEmbed(paused),
+      );
+      _webLandscape = false;
+      unawaited(
+        SystemChrome.setPreferredOrientations([
+          DeviceOrientation.portraitUp,
+          DeviceOrientation.portraitDown,
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]),
+      );
+      setState(() {
+        _webLoading = false;
+        _loading = false;
+        _error = reason;
+      });
+      return;
+    }
     final embed = _current.embedUrl;
     if (embed.isEmpty) {
       setState(() {
@@ -753,10 +824,203 @@ class _PlayerScreenState extends State<PlayerScreen> {
           await _play(next);
           return;
         }
+        // 批 L-3：N-6b 没切（m3u8 之类它不自动切），但官方页确实在出
+        // 线路——跑一轮原生桥：网络拦截能抓到 Dart 嗅探看不到的清单/
+        // 分片入口，试播验过再切。一轮只跑一次，失败就锁官方。
+        if (!_upgradeLocked && !_upgradeRoundDone && !_upgrading) {
+          unawaited(_runUpgradeRound());
+        }
       }
     } catch (_) {
     } finally {
       _embedPolling = false;
+    }
+  }
+
+  /// 批 L-3：一轮原生桥升级。后台会话跑同一 pageUrl，最多等 10 秒；
+  /// 抓到候选就试播验证，验过切原生；抓不到/验不过就锁官方。
+  /// 会话只活这一轮，不长期挂着——原生 WebView 允许自动播放，
+  /// 长期挂着可能从隐藏页里漏出声音；一轮 ≤10 秒 + 试播时间，
+  /// 暴露面有限。Dart 嗅探已在出线路时才触发本轮（页面确实在播），
+  /// 不是无意义空转。
+  Future<void> _runUpgradeRound() async {
+    if (_upgrading || _upgradeLocked || _upgradeRoundDone) return;
+    final page = _current.pageUrl;
+    final webAtStart = _webController;
+    if (page == null || page.isEmpty || webAtStart == null) return;
+    final itemId = _current.id;
+    _upgrading = true;
+    _upgradeRoundDone = true;
+    final bridge = _upgradeBridge = NativeSnifferBridge();
+    var started = false;
+    try {
+      try {
+        started = await bridge.startSession(
+          page,
+          SourceRegistry.bindingFor(_current.source),
+        );
+      } catch (_) {
+        started = false;
+      }
+      if (!started) {
+        _upgradeLocked = true;
+        return;
+      }
+      final client = http.Client();
+      try {
+        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        while (mounted &&
+            identical(_webController, webAtStart) &&
+            _current.id == itemId &&
+            DateTime.now().isBefore(deadline)) {
+          final ctx = await bridge.pickBestContext(
+            contentId: itemId,
+            refreshEntry: page,
+            manifestKind: (url, headers) =>
+                PlaybackContext.fetchManifestKind(client, url, headers),
+          );
+          if (ctx != null) {
+            await _tryUpgrade(ctx, webAtStart, itemId);
+            return;
+          }
+          await Future.delayed(const Duration(seconds: 1));
+        }
+        _upgradeLocked = true;
+      } finally {
+        client.close();
+      }
+    } catch (_) {
+      _upgradeLocked = true;
+    } finally {
+      _upgrading = false;
+      try {
+        await bridge.stopSession();
+      } catch (_) {}
+      if (identical(_upgradeBridge, bridge)) _upgradeBridge = null;
+    }
+  }
+
+  /// 批 L-3：试播验证 + 切换。隐藏控制器静音试播：初始化 → 时长
+  /// 对得上同一片 → 有画面尺寸 → 回到官方当前进度 → 播 2 秒位置往
+  /// 前走（真出帧，不是 STATE_READY）→ 官方页视频先暂停（只留一路
+  /// 声音）→ 试播控制器接管，官方 WebView 留下已暂停的样子，失败可恢复。
+  /// 任何一步不通过就锁官方，本次不再试。
+  Future<void> _tryUpgrade(
+    PlaybackContext ctx,
+    WebViewController webAtStart,
+    String itemId,
+  ) async {
+    bool stillOfficial() =>
+        mounted &&
+        identical(_webController, webAtStart) &&
+        _current.id == itemId &&
+        !_upgradeLocked;
+    VideoPlayerController? trial;
+    try {
+      // ① 官方当前进度：读不到（iframe 嵌套等）就不升级，锁官方。
+      final pos = await _readOfficialPosition(webAtStart);
+      if (pos == null || !stillOfficial()) {
+        _upgradeLocked = true;
+        return;
+      }
+      // ② 试播：静音。
+      trial = VideoPlayerController.networkUrl(
+        Uri.parse(ctx.entryUrl),
+        httpHeaders: ctx.headers,
+      );
+      await trial.initialize().timeout(const Duration(seconds: 15));
+      if (!stillOfficial()) return;
+      final actualSec = trial.value.duration.inSeconds;
+      final listedSec = _current.durationSec;
+      if (actualSec > 0 &&
+          listedSec > 0 &&
+          (listedSec > actualSec * 4 || actualSec > listedSec * 4)) {
+        _upgradeLocked = true;
+        return;
+      }
+      if (StreamResolver.isPreviewDuration(
+        listedSec: listedSec,
+        actualSec: actualSec,
+      )) {
+        _upgradeLocked = true;
+        return;
+      }
+      if (trial.value.size.width <= 0 || trial.value.size.height <= 0) {
+        _upgradeLocked = true;
+        return;
+      }
+      // ③ 回到官方进度，静音播 2 秒，看位置往前走（真出帧）。
+      if (pos.inSeconds > 0 && actualSec - pos.inSeconds > 2) {
+        await trial.seekTo(pos).timeout(const Duration(seconds: 3));
+      }
+      if (!stillOfficial()) return;
+      await trial.setVolume(0);
+      await trial.setPlaybackSpeed(_speed);
+      await trial.play().timeout(const Duration(seconds: 3));
+      final startPos = trial.value.position;
+      await Future.delayed(const Duration(seconds: 2));
+      if (!stillOfficial()) return;
+      if (trial.value.position <= startPos) {
+        _upgradeLocked = true;
+        return;
+      }
+      // ④ 切：官方页视频先暂停（只留一路声音），试播控制器接管。
+      // 官方 WebView 不销毁（不 load about:blank），暂停留在
+      // _pausedWebController 里；原生失败回官方时直接复用它。
+      await webAtStart
+          .runJavaScript(
+            'document.querySelectorAll("video,audio").forEach(function(v){v.pause();})',
+          )
+          .catchError((Object _) {});
+      if (!stillOfficial()) return;
+      await trial.setVolume(_webMuted ? 0 : 1);
+      final c = trial;
+      trial = null;
+      _pausedWebController = webAtStart;
+      _pausedWebItemId = itemId;
+      _embedPoll?.cancel();
+      _webDeadline?.cancel();
+      final enriched = actualSec > 0
+          ? _current.copyWith(durationSec: actualSec)
+          : _current;
+      setState(() {
+        _current = enriched;
+        _webController = null;
+        _controller = c;
+        _currentStreamUrl = ctx.entryUrl;
+        _loading = false;
+      });
+      // 断点记下来：万一原生失败回官方，之后重试直链能从这里续播。
+      unawaited(
+        widget.store.recordWatch(enriched, c.value.position.inSeconds),
+      );
+      _userPaused = false;
+      _fsControls.poke(isPlaying: true);
+      _startWatchdog(c);
+      unawaited(_loadVariants());
+    } catch (_) {
+      _upgradeLocked = true;
+    } finally {
+      if (trial != null) unawaited(disposeVideoController(trial));
+    }
+  }
+
+  /// 批 L-3：读官方页 video 当前进度。嵌 iframe 读不到就返回 null
+  ///（调用方锁官方，不升级）。
+  Future<Duration?> _readOfficialPosition(WebViewController web) async {
+    try {
+      final raw = await web
+          .runJavaScriptReturningResult(
+            '(function(){var v=document.querySelector("video");'
+            'if(!v||!isFinite(v.currentTime))return -1;'
+            'return Math.floor(v.currentTime);})()',
+          )
+          .timeout(const Duration(seconds: 3));
+      final sec = int.tryParse(raw.toString());
+      if (sec == null || sec < 0) return null;
+      return Duration(seconds: sec);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -1107,6 +1371,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _embedPoll?.cancel();
     _fallback?.cancel();
     _webDeadline?.cancel();
+    // 批 L-3：播中升级轮在跑的话停掉它用的原生会话（轮里自己的
+    // finally 也会停，这里是双保险，别让隐藏页在页面关了以后还响）。
+    unawaited(_upgradeBridge?.stopSession().catchError((Object _) {}));
+    _pausedWebController?.loadRequest(Uri.parse('about:blank'));
     disposeVideoController(_initializingController);
     _webController?.loadRequest(Uri.parse('about:blank'));
     ShortsPlaybackGate.setPlayerActive(false);

@@ -269,6 +269,10 @@ void main() {
       _phone(tester);
       final store = await _store();
       final native = FakeVideoPlayerPlatform();
+      // 批 L-3：fake 现在会模拟位置推进（播着位置就往前走）；H-1 要的
+      // 是卡住的原生播放（只出声、位置不动），必须显式打开 stallPositions，
+      // 不然看门狗看位置在走、不会切官方。
+      native.stallPositions = true;
       final previous = VideoPlayerPlatform.instance;
       VideoPlayerPlatform.instance = native;
       addTearDown(() => VideoPlayerPlatform.instance = previous);
@@ -819,7 +823,9 @@ void main() {
 
   test('H-8 provider order, phone endpoint, MyMemory fallback and four-second budget', () async {
     expect(PageTranslator.providerTimeout, const Duration(seconds: 4));
-    expect(PageTranslator.providerOrder, hasLength(5));
+    // 批 L-8：6 个接口，Bilibili 首选（国内直连通）、MyMemory 垫底。
+    expect(PageTranslator.providerOrder, hasLength(6));
+    expect(PageTranslator.providerOrder.first, 'bilibili');
     final requests = <Uri>[];
     final client = MockClient((request) async {
       requests.add(request.url);
@@ -832,9 +838,9 @@ void main() {
           : http.Response('blocked', 503);
     });
     expect(await PageTranslator.translateOne('Example', client: client), '中文');
-    expect(requests.first.host, 'translate.googleapis.com');
+    expect(requests.first.host, 'index-translate.bilibili.com');
     expect(requests.last.host, 'api.mymemory.translated.net');
-    expect(requests.length, 5);
+    expect(requests.length, 6);
   });
 
   testWidgets('H-8 queued translation expires within twenty seconds', (

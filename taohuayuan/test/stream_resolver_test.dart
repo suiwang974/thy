@@ -289,6 +289,13 @@ setVideoUrlLow('https://xh2-cdn.example.com/video_360p.mp4')
     expect(StreamResolver.parsePornhubGetMedia('not json'), isEmpty);
   });
 
+  test('批 L-4：pornhub HLS 清单请求头是 Origin + 站根 Referer（防 412）', () {
+    expect(StreamResolver.pornhubManifestHeaders['Origin'],
+        'https://www.pornhub.com');
+    expect(StreamResolver.pornhubManifestHeaders['Referer'],
+        'https://www.pornhub.com/');
+  });
+
   test('第 29 条：xhamster 合成夹具解析（noscript mp4 + HLS，thumb 预览排除）', () async {
     final html = await File('test/fixtures/xhamster-video.html').readAsString();
     final (mp4: mp4, hls: hls) = StreamResolver.parseXhamsterDirectLinks(html);

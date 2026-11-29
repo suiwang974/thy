@@ -178,6 +178,10 @@ class Store {
     return out;
   }
 
+  /// 观看记录里的条目 id（轻量版，不解析整条 JSON；首页“不重复”
+  /// 过滤用）。最近 100 条，见 addHistory。
+  Set<String> historyIds() => _strList(_historyKey).toSet();
+
   // ---- 看完比例 + 观看位置：recordWatch(条目, 已看秒数)，只在知道总时长时记 ----
   // 位置（秒）单独存一份，续播用：点开接着看。
   Future<void> recordWatch(VideoItem item, int watchedSec) async {
@@ -519,6 +523,17 @@ class Store {
 
   Future<void> setTranslateEnabled(bool v) async {
     await _prefs.setBool(_translateKey, v);
+  }
+
+  // ---- 首页“不重复”开关（批 L-6）：开着时首页各区（推荐/3D区/国产区/
+  // 外国区/短视频区 + 查看更多）不再推观看历史里的条目。默认关——
+  // 用户正在测试，大多只看几秒；等他正经想看时再手动开。
+  static const _hideWatchedKey = 'taohuayuan_hide_watched';
+
+  bool get hideWatched => _prefs.getBool(_hideWatchedKey) ?? false;
+
+  Future<void> setHideWatched(bool v) async {
+    await _prefs.setBool(_hideWatchedKey, v);
   }
 
   // ---- 全局搜索默认引擎（实现 5；默认 Bing，地址栏可切）----

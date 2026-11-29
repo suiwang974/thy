@@ -3,8 +3,9 @@
 // 之前用 translate.goog 代理整页抓取，XHamster 这类站直接返回
 // "Can't translate this page"，Bing 代理也失败，还会死循环重翻。
 // 这里改成：收集页面可见文本节点 -> 调免费翻译接口逐条翻 -> 按 id 写回 DOM。
-// 接口是 Google 的免费翻译接口（无需 key），一次请求只翻一条；
-// 同一页里相同的文本只翻一次；失败就整体抛异常，调用方不写回、不假装成功。
+// 接口链（批 L-8，国内网络优先）：Bilibili、爱词霸、Yandex、Google gtx、
+// Google dict、MyMemory，一次请求只翻一条；同一页里相同的文本只翻一次；
+// 失败就整体抛异常，调用方不写回、不假装成功。
 // 翻译失败的地址由 TranslationAttemptTracker 记下来，不再自动重翻，
 // 只有用户手动点翻译按钮才重试。
 
@@ -95,11 +96,18 @@ class PageTranslator {
   static const Duration requestGap = Duration(milliseconds: 120);
   static const Duration providerTimeout = Duration(seconds: 4);
   static const int providerFailureLimit = 3;
+  // 批 L-8（2026-11-29 用户真机：内置浏览器根本翻译不了）：
+  // 国内网络先走 Bilibili/爱词霸/Yandex，Google 放后面。
+  // 之前 Google 在最前：他手机在中国，googleapis 直连被墙，每条文本
+  // 都先在 Google 上烧 4 秒超时，一页几十条就永远翻不完，看起来就是
+  // “根本翻译不了”。2026-11-29 代理实测：Bilibili/爱词霸/Yandex 都 200 通，
+  // googleapis 429、MyMemory 429、彩云 403——国内能用的排前面才是对的。
   static const List<String> providerOrder = [
-    'google-gtx',
-    'yandex',
-    'google-dict-chrome-ex',
+    'bilibili',
     'iciba',
+    'yandex',
+    'google-gtx',
+    'google-dict-chrome-ex',
     'mymemory',
   ];
   static final Map<String, int> _providerFailures = {};
@@ -317,10 +325,12 @@ class PageTranslator {
 
   /// 翻译单条文本并返回译文。
   ///
-  /// 快速端点优先：Google gtx、Yandex、Google dict、爱词霸、MyMemory。
-  /// 每个端点最多等待 4 秒，整条链最长约 20 秒。
-  /// 某个接口失败（网络异常、超时、状态码非 200、解析失败）就换下一个；
-  /// 6 个全失败则抛出 [PageTranslationException]。
+  /// 顺序（批 L-8）：Bilibili、爱词霸、Yandex、Google gtx、Google dict、
+  /// MyMemory。国内网络先走 Bilibili/爱词霸/Yandex——2026-11-29 实测
+  /// 都通；Google 放后面（国内被墙、代理下也 429）。每个端点最多等待
+  /// 4 秒，整条链最长约 24 秒。某个接口失败（网络异常、超时、状态码非
+  /// 200、解析失败）就换下一个；6 个全失败则抛出 [PageTranslationException]。
+  /// 失败 3 次的接口冷却 2 分钟不再试（见 _providerFailures/_disabledUntil）。
   ///
   /// 传入 [client] 时复用该客户端且不会关闭它；未传入时内部新建一个，
   /// 用完自动关闭。
@@ -334,13 +344,14 @@ class PageTranslator {
 
     try {
       final attempts = <(String, Future<String> Function())>[
-        ('google-gtx', () => _requestOnce(httpClient, text, 'gtx')),
+        ('bilibili', () => _requestBilibili(httpClient, text)),
+        ('iciba', () => _requestIciba(httpClient, text)),
         ('yandex', () => _requestYandex(httpClient, text)),
+        ('google-gtx', () => _requestOnce(httpClient, text, 'gtx')),
         (
           'google-dict-chrome-ex',
           () => _requestOnce(httpClient, text, 'dict-chrome-ex'),
         ),
-        ('iciba', () => _requestIciba(httpClient, text)),
         ('mymemory', () => _requestMyMemory(httpClient, text)),
       ];
       for (final (name, attempt) in attempts) {
@@ -551,7 +562,8 @@ class PageTranslator {
   }
 
   /// 调 Bilibili 翻译接口（OpenAI 兼容 chat completions）翻一条（内部使用）。
-  // ignore: unused_element
+  /// 批 L-8：国内网络首选——Bilibili 自己的翻译服务，国内直连通，
+  /// 2026-11-29 代理实测 200。之前写好了没接进链，白白放着。
   static Future<String> _requestBilibili(http.Client client, String text) {
     final Uri uri = Uri.parse(
       'https://index-translate.bilibili.com/v1/chat/completions',

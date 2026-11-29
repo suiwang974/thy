@@ -352,10 +352,11 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
   });
 
   group('注册表', () {
-    test('8 个源：中文站优先，再加 nhentai、E-Hentai、Danbooru 系；哔咔不在里面', () {
+    test('9 个源：本地背景图 + 中文站优先，再加 nhentai、E-Hentai、Danbooru 系；哔咔不在里面', () {
       final sources = allGallerySources();
-      expect(sources.length, 8);
+      expect(sources.length, 9);
       expect(sources.map((s) => s.id).toList(), [
+        'local-background',
         'nhentai',
         'wnacg',
         'jm',
@@ -368,7 +369,7 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
       expect(sources.any((s) => s.id == 'pica'), isFalse);
     });
 
-    test('分区：本子 4 个、美图 4 个、CG 3 个', () {
+    test('分区：本子 4 个、美图 5 个、CG 3 个', () {
       expect(
         gallerySourcesByCategory(GalleryCategory.doujin)
             .map((s) => s.id)
@@ -379,7 +380,7 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
         gallerySourcesByCategory(GalleryCategory.photo)
             .map((s) => s.id)
             .toList(),
-        ['xiuren', 'danbooru', 'gelbooru', 'yandere'],
+        ['local-background', 'xiuren', 'danbooru', 'gelbooru', 'yandere'],
       );
       expect(
         gallerySourcesByCategory(GalleryCategory.cg).map((s) => s.id).toList(),
@@ -387,10 +388,13 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
       );
     });
 
-    test('直连能力：5 个通、3 个不通（jm / yandere / danbooru）', () {
+    test('直连能力：6 个通、3 个不通（jm / yandere / danbooru）', () {
       final sources = allGallerySources();
       final ok = sources.where((s) => s.directCapable).map((s) => s.id);
-      expect(ok.toSet(), {'nhentai', 'wnacg', 'xiuren', 'ehentai', 'gelbooru'});
+      expect(
+        ok.toSet(),
+        {'local-background', 'nhentai', 'wnacg', 'xiuren', 'ehentai', 'gelbooru'},
+      );
       final pending = sources.where((s) => !s.directCapable).map((s) => s.id);
       expect(pending.toSet(), {'jm', 'yandere', 'danbooru'});
       // 不通的源都有原因说明，不许静默失败。
@@ -413,6 +417,42 @@ mReader.initData({"page_url":["http://img1.qy0.ru/data/0104/66/13983332055337.jp
         const GalleryItem(id: '1', title: 't', source: 'nhentai').pageCountText,
         '',
       );
+    });
+  });
+
+  group('批 L-7：本地背景图源（App 背景进图库）', () {
+    test('home 直接给一条：我的背景图，封面就是 App 内置 asset', () async {
+      const source = AppBackgroundGallerySource();
+      expect(source.id, 'local-background');
+      expect(source.category, GalleryCategory.photo);
+      expect(source.directCapable, isTrue);
+      final home = await source.home();
+      expect(home.items.length, 1);
+      final item = home.items.first;
+      expect(item.title, '我的背景图');
+      expect(item.cover, 'asset://assets/app-background.jpg');
+      expect(item.originalUrl, 'asset://assets/app-background.jpg');
+      expect(item.pageCount, 1);
+    });
+
+    test('detail 一章原图，chapter 给 asset 地址，不走网络', () async {
+      const source = AppBackgroundGallerySource();
+      final detail = await source.detail('app-background');
+      expect(detail.chapters.length, 1);
+      expect(detail.chapters.first.id, '_');
+      final pages = await source.chapter('app-background', '_');
+      expect(pages.length, 1);
+      expect(pages.first.url, 'asset://assets/app-background.jpg');
+      expect(pages.first.width, 960);
+      expect(pages.first.height, 1403);
+    });
+
+    test('search：空词/背景/DS 能搜到，cosplay 搜不到', () async {
+      const source = AppBackgroundGallerySource();
+      expect((await source.search('')).items.length, 1);
+      expect((await source.search('背景')).items.length, 1);
+      expect((await source.search('DS')).items.length, 1);
+      expect((await source.search('cosplay')).items, isEmpty);
     });
   });
 }

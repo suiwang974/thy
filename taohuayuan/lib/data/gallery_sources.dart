@@ -1352,7 +1352,83 @@ class JmGallerySource extends GallerySource {
 /// （插件 assets/sources/pica.js 明确要求账号；按任务文件要求跳过接入。）
 
 /// 全部图集源：中文站优先，再加 nhentai、E-Hentai、Danbooru 系。
+/// 本地图库源：App 背景图（批 L-7）。
+/// 用户 2026-11-29 问“画廊里为什么没有我的背景图”——背景图是 App 内置
+/// asset（assets/app-background.jpg，DS娘比基尼吃冰棍，见
+/// lib/ui/app_background.dart），图库之前只接远程站，所以从来没出现过。
+/// 这里把它当成本地源挂进图库：首页“最新套图”和美图分区直接能看到，
+/// 点进去原图查看。不走网络：home/search/detail/chapter 全是同步返回，
+/// 不调 http；图片走 QualityImage 的 `asset://` 分支直接 Image.asset。
+class AppBackgroundGallerySource extends GallerySource {
+  const AppBackgroundGallerySource();
+
+  static const assetUrl = 'asset://assets/app-background.jpg';
+
+  static const _item = GalleryItem(
+    id: 'app-background',
+    title: '我的背景图',
+    subtitle: 'App 背景 · DS娘比基尼吃冰棍',
+    cover: assetUrl,
+    originalUrl: assetUrl,
+    width: 960,
+    height: 1403,
+    tags: ['背景', 'DS娘'],
+    pageCount: 1,
+    source: 'local-background',
+  );
+
+  @override
+  String get id => 'local-background';
+
+  @override
+  String get name => '我的背景';
+
+  @override
+  GalleryCategory get category => GalleryCategory.photo;
+
+  @override
+  String get homepage => 'App 内置图片';
+
+  @override
+  Future<GalleryResult> search(String query, {int page = 1}) async {
+    final q = query.trim().toLowerCase();
+    final hit = q.isEmpty ||
+        '我的背景图'.contains(q) ||
+        _item.tags.any((t) => t.toLowerCase().contains(q));
+    return GalleryResult(
+      sourceId: id,
+      sourceName: name,
+      items: hit ? const [_item] : const [],
+      page: 1,
+    );
+  }
+
+  @override
+  Future<GalleryResult> home({int page = 1}) async => const GalleryResult(
+        sourceId: 'local-background',
+        sourceName: '我的背景',
+        items: [_item],
+        page: 1,
+      );
+
+  @override
+  Future<GalleryDetail> detail(String id) async => const GalleryDetail(
+        item: _item,
+        chapters: [GalleryChapter(id: '_', title: '原图', count: 1)],
+        description: 'App 背景图（DS娘比基尼吃冰棍），存在 App 里，不用下载。',
+      );
+
+  @override
+  Future<List<GalleryPage>> chapter(String id, String chapterId) async =>
+      const [
+        GalleryPage(url: assetUrl, width: 960, height: 1403),
+      ];
+}
+
 List<GallerySource> allGallerySources() => [
+  // 批 L-7：本地背景图放最前——它是用户自己的图，不用等网络，
+  // 首页“最新套图”里第一个就能看到。
+  const AppBackgroundGallerySource(),
   NhentaiGallerySource(),
   WnacgGallerySource(),
   JmGallerySource(),
@@ -1375,6 +1451,7 @@ List<GallerySource> gallerySourcesByCategory(GalleryCategory category) {
       ];
     case GalleryCategory.photo:
       return const [
+        AppBackgroundGallerySource(),
         XiurenGallerySource(),
         DanbooruGallerySource(),
         GelbooruGallerySource(),

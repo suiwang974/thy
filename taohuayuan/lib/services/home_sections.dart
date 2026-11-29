@@ -45,12 +45,15 @@ List<VideoItem> homeSectionItems(
   // 前 12 条全被他俩占。被截掉的条不进本区返回列表 → 外层跨区 seen 没记
   // 它 → 仍能进 3D 区/国产区/外国区。
   int? perSourceCap,
+  // 批 L-6：不重复——这些 id 不进本区（首页开关开着时传观看历史 id）。
+  Set<String> excludeIds = const {},
 }) {
   final seen = _DisplaySeen();
   final kept = <VideoItem>[];
   final perSource = <String, int>{};
   for (final item in items) {
     if (disabled.contains(item.source)) continue;
+    if (excludeIds.contains(item.id)) continue;
     var eligible =
         section == '推荐' ||
         (section == '短视频区'
@@ -84,6 +87,8 @@ Map<String, List<VideoItem>> homeDisplaySections(
   Iterable<VideoItem> shorts,
   Set<String> disabled, {
   int limit = 12,
+  // 批 L-6：不重复——这些 id 哪个区都不进。
+  Set<String> excludeIds = const {},
 }) {
   final seen = _DisplaySeen();
   return {
@@ -94,6 +99,7 @@ Map<String, List<VideoItem>> homeDisplaySections(
         disabled,
         // 批 N-7a：推荐每源最多 3 条（12 个位置至少 4 个源才填满）。
         perSourceCap: section == '推荐' ? 3 : null,
+        excludeIds: excludeIds,
       ).where(seen.add).take(limit).toList(),
   };
 }

@@ -69,18 +69,22 @@ void main() {
     });
 
     test('translatePage 抽节点 → 翻 → 写回 JS；失败带原因，不静默', () async {
+      // 批 L-8：首选 Bilibili（国内直连通），Google 不通也不再先烧 4 秒。
       final mock = MockClient((request) async {
-        if (request.url.host == 'translate.googleapis.com') {
-          return http.Response('blocked', 403); // 模拟 googleapis 不通
+        if (request.url.host == 'index-translate.bilibili.com') {
+          return http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {'role': 'assistant', 'content': '视频标题'},
+                },
+              ],
+            }),
+            200,
+            headers: const {'content-type': 'application/json'},
+          );
         }
-        return http.Response(
-          jsonEncode({
-            'code': 200,
-            'text': ['视频标题'],
-          }),
-          200,
-          headers: const {'content-type': 'application/json'},
-        );
+        return http.Response('blocked', 403);
       });
       final applied = <String>[];
       final translator = BrowserPageTranslator(
