@@ -884,6 +884,9 @@ class _ShortPageState extends State<_ShortPage>
   ResolvedStream? _capturedStream;
   int _webProgress = 0;
   bool _webFailed = false;
+  // 批 K-4：网页版短视频的横屏态——_fullscreen 里没有 VideoPlayerController
+  // 进不了全屏对话框时，改为整页横屏（转横屏 + 沉浸 + 藏信息层）。
+  bool _webLandscape = false;
   Timer? _webDeadline;
   Timer? _nativeWatchdog;
   PlaybackFallback? _fallback;
@@ -1054,6 +1057,13 @@ class _ShortPageState extends State<_ShortPage>
     _nativeWatchdog?.cancel();
     _webDeadline?.cancel();
     _embedPoll?.cancel();
+    // 批 K-4：网页版横屏时滑走了，方向锁要还回来，不然下一条也被锁横屏。
+    if (_webLandscape) {
+      unawaited(
+        SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]),
+      );
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
     if (_webController != null && !ShortsPlaybackGate.playerActive.value) {
       StreamResolver.resumeHiddenRunners();
     }
@@ -1535,7 +1545,21 @@ class _ShortPageState extends State<_ShortPage>
   }
 
   Future<void> _fullscreen() async {
-    if (_controller == null || _webController != null) return;
+    if (_controller == null && _webController == null) return;
+    if (_webController != null) {
+      // 批 K-4：网页版短视频没有 VideoPlayerController，进不了
+      // _FullscreenShorts 对话框——之前这里直接 return，全屏按钮是死的
+      // （他 13:14 的短视频截图就是这个情况）。改为整页横屏：转横屏 +
+      // 沉浸，藏掉信息层，留一颗退出按钮；站内播放器自己在横屏里铺开。
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      if (!mounted) return;
+      setState(() => _webLandscape = true);
+      return;
+    }
     await SystemChrome.setPreferredOrientations([
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
@@ -1564,6 +1588,14 @@ class _ShortPageState extends State<_ShortPage>
     );
     await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
+
+  /// 批 K-4：网页版短视频横屏的退出（和 _fullscreen 的网页分支配对）。
+  Future<void> _exitWebLandscape() async {
+    await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (!mounted) return;
+    setState(() => _webLandscape = false);
   }
 
   void _openAuthor(String author) {
@@ -1968,11 +2000,12 @@ class _ShortPageState extends State<_ShortPage>
                 ),
               ),
             ),
-          Positioned(
-            left: 12,
-            right: 70,
-            bottom: 76,
-            child: Column(
+          if (!_webLandscape)
+            Positioned(
+              left: 12,
+              right: 70,
+              bottom: 76,
+              child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 ShortTitle(
@@ -1990,6 +2023,11 @@ class _ShortPageState extends State<_ShortPage>
                       : () => _openAuthor(_displayItem.author),
                   child: Text(
                     '${_displayItem.author.isEmpty ? _displayItem.source : '👤 ${_displayItem.author}'}${_displayItem.durationText.isEmpty ? ' · 时长未知' : ' · ${_displayItem.durationText}'}',
+                    // 批 K-4：作者行最多 2 行截断——rule34 的作者字段是二十多
+                    // 个名字的长串，不截断直接占半屏（他 13:14 原话“介绍什么鬼啊？
+                    // 这么长一串”）。
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: Colors.white70,
                       fontSize: 13,
@@ -2006,12 +2044,72 @@ class _ShortPageState extends State<_ShortPage>
               ],
             ),
           ),
-          Positioned(
-            right: 12,
-            bottom: 76,
-            child: Column(
-              children: [
-                // 第 47 条：作者头像 + 关注一直显示（没作者时显示来源 + “找作者”）。
+          // 批 K-4：横片（16:9 这类）在竖屏里永远铺不满，出“横屏看”药丸
+          // 直达横屏全屏；竖片不显示。Hentai-Park 的法子是流里只进竖片，
+          // 咱们流里混了横片，只能靠横着播解决。
+          if (c != null &&
+              c.value.isInitialized &&
+              c.value.aspectRatio > 1.1 &&
+              _webController == null &&
+              !_webLandscape)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 220,
+              child: Center(
+                child: GestureDetector(
+                  onTap: _fullscreen,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: Colors.white38),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.screen_rotation,
+                          color: Colors.white,
+                          size: 16,
+                        ),
+                        SizedBox(width: 6),
+                        Text(
+                          '横屏看',
+                          style: TextStyle(color: Colors.white, fontSize: 13),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          // 批 K-4：网页版短视频横屏时的退出按钮（信息层已藏掉）。
+          if (_webLandscape)
+            Positioned(
+              top: 12,
+              right: 12,
+              child: Material(
+                color: Colors.transparent,
+                child: IconButton(
+                  key: const ValueKey('web-landscape-exit'),
+                  icon: const Icon(Icons.close, color: Colors.white),
+                  tooltip: '退出横屏',
+                  onPressed: _exitWebLandscape,
+                ),
+              ),
+            ),
+          if (!_webLandscape)
+            Positioned(
+              right: 12,
+              bottom: 76,
+              child: Column(
+                children: [
+                  // 第 47 条：作者头像 + 关注一直显示（没作者时显示来源 + “找作者”）。
                 _authorAvatarButton(),
                 const SizedBox(height: 8),
                 IconButton(
@@ -2204,23 +2302,41 @@ class _FullscreenShortsState extends State<_FullscreenShorts> {
               _zoom = clampShortsZoom(_scaleStartZoom * details.scale);
               _fsControls.poke(isPlaying: c?.value.isPlaying ?? false);
             }),
-            child: Container(
-              color: Colors.black,
-              child: c != null && c.value.isInitialized
-                  ? Center(
-                      child: Transform.scale(
-                        scale: _zoom,
-                        child: AspectRatio(
-                          aspectRatio: c.value.aspectRatio,
-                          child: VideoPlayer(c),
-                        ),
-                      ),
-                    )
-                  : const Center(
-                      child: CircularProgressIndicator(
-                        color: Colors.pinkAccent,
-                      ),
-                    ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Container(color: Colors.black),
+                if (c != null && c.value.isInitialized)
+                  c.value.aspectRatio > 1.1
+                      // 批 K-4：横屏全屏里横片用 cover 铺满（裁掉上下边），
+                      // 不再留侧边黑条；竖片仍按比例居中。
+                      ? Positioned.fill(
+                          child: Transform.scale(
+                            scale: _zoom,
+                            child: FittedBox(
+                              fit: BoxFit.cover,
+                              child: SizedBox(
+                                width: c.value.size.width,
+                                height: c.value.size.height,
+                                child: VideoPlayer(c),
+                              ),
+                            ),
+                          ),
+                        )
+                      : Center(
+                          child: Transform.scale(
+                            scale: _zoom,
+                            child: AspectRatio(
+                              aspectRatio: c.value.aspectRatio,
+                              child: VideoPlayer(c),
+                            ),
+                          ),
+                        )
+                else
+                  const Center(
+                    child: CircularProgressIndicator(color: Colors.pinkAccent),
+                  ),
+              ],
             ),
           ),
           if (c != null && !c.value.isPlaying)

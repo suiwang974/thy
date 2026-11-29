@@ -22,8 +22,21 @@ const officialPlayerLayoutJs = r'''
         !el.closest('[data-ad],.advertisement,.ad-banner,.adsbygoogle');
     });
   }
+  function fitViewport() {
+    // 批 J-4：站页常带固定宽度 viewport 或干脆没有，手机上缩成桌面版、
+    // 两边留白——强制按设备宽度铺满。
+    var viewport = document.querySelector('meta[name="viewport"]');
+    if (!viewport) {
+      viewport = document.createElement('meta');
+      viewport.setAttribute('name', 'viewport');
+      (document.head || document.documentElement).appendChild(viewport);
+    }
+    viewport.setAttribute('content',
+      'width=device-width, initial-scale=1, viewport-fit=cover');
+  }
   function focus() {
     scheduled = false;
+    fitViewport();
     if (document.fullscreenElement || document.webkitFullscreenElement) return;
     var media = player();
     if (!media) return;
@@ -33,7 +46,8 @@ const officialPlayerLayoutJs = r'''
       style.id = 'thy-official-player-style';
       style.textContent =
         '[data-thy-chrome="hidden"]{display:none!important}' +
-        'html,body{margin:0!important;padding:0!important;background:#000!important}' +
+        'html,body{margin:0!important;padding:0!important;background:#000!important;' +
+          'width:100%!important;max-width:none!important}' +
         '[data-thy-player="root"]{width:100%!important;max-width:none!important;' +
           'min-height:100vh!important;min-height:100dvh!important;' +
           'margin:0!important;padding:0!important;background:#000!important}' +
@@ -82,12 +96,20 @@ const officialPlayerLayoutJs = r'''
     if (!scheduled) { scheduled = true; setTimeout(focus, 100); }
   });
   observer.observe(document.documentElement, {childList: true, subtree: true});
-  window.__thyOfficialLayout = {focus: focus};
+  window.__thyOfficialLayout = {
+    focus: focus,
+    // 批 K-5：Dart 侧 20 秒后查一次——播放器一直没出现就别让用户
+    // 对着黑框干等，显示“没找到视频播放器”提示条。
+    hasPlayer: function () { return !!player(); },
+  };
   focus();
   var attempts = 0;
   var poll = setInterval(function () {
     focus();
-    if (++attempts >= 15) clearInterval(poll);
+    // 批 K-5：15 次 → 45 次。kfan2 这类 Next.js 重页播放器出现得晚，
+    // 15 秒就停的话，站就一直不隔离、整站露出来（他说的“黑框里出现
+    // 整个网站”）；45 秒和 observer 的 45 秒对齐。
+    if (++attempts >= 45) clearInterval(poll);
   }, 1000);
   setTimeout(function () { observer.disconnect(); }, 45000);
 })();

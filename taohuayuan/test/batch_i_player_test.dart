@@ -60,28 +60,34 @@ void main() {
   });
 
   testWidgets(
-    'I-6 official page fills phone and has only three toolbar actions',
+    'J-4/J-5 official page fills the phone with a floating bar and a rotate button',
     (tester) async {
       phone(tester);
       await openOfficial(tester, await store());
       expect(find.byType(OfficialPlayerPage), findsOneWidget);
       expect(find.byKey(const ValueKey('player-video')), findsNothing);
       expect(find.text('相关影片'), findsNothing);
+      // 批 J-4：没有 AppBar 压着，WebView 从屏幕顶一直铺到底。
+      expect(find.byType(AppBar), findsNothing);
       final rect = tester.getRect(find.byKey(const ValueKey('fake-web-view')));
       expect(rect.width, 390);
-      expect(rect.height, greaterThan(750));
+      expect(rect.height, greaterThan(800));
       expect(
         find.descendant(
-          of: find.byType(AppBar),
+          of: find.byType(OfficialPlayerPage),
           matching: find.byType(IconButton),
         ),
-        findsNWidgets(2),
+        findsNWidgets(3),
       );
       expect(
         find.descendant(
-          of: find.byType(AppBar),
+          of: find.byType(OfficialPlayerPage),
           matching: find.byType(TextButton),
         ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('official-player-rotate')),
         findsOneWidget,
       );
       expect(web.controllers.single.url, 'https://example.test/watch/1');
@@ -150,7 +156,7 @@ void main() {
   );
 
   testWidgets(
-    'I-6 related-size image retry performs another HTTP fetch with Referer',
+    'J-2 failed image retries itself three times before showing the retry button',
     (tester) async {
       phone(tester);
       final client = ImageClient();
@@ -184,11 +190,23 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump();
-      expect(find.byKey(const ValueKey('quality-image-retry')), findsOneWidget);
+      // 第一次失败不立刻露重试按钮，先自己重试（1s、2s、4s 退避）。
+      expect(find.byKey(const ValueKey('quality-image-retry')), findsNothing);
       expect(client.requests, hasLength(1));
+      for (final wait in [1, 2, 4]) {
+        await tester.pump(Duration(seconds: wait));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      expect(client.requests, hasLength(4));
+      expect(find.byKey(const ValueKey('quality-image-retry')), findsOneWidget);
       expect(
-        client.requests.single.headers.values['Referer'],
-        'https://example.test/watch/1',
+        client.requests
+            .map((r) => r.headers.values['Referer'])
+            .toSet(),
+        {'https://example.test/watch/1'},
       );
       client.status = 200;
       await tester.tap(find.byKey(const ValueKey('quality-image-retry')));
@@ -197,7 +215,7 @@ void main() {
       );
       await tester.pump();
       await tester.pump();
-      expect(client.requests, hasLength(2));
+      expect(client.requests, hasLength(5));
       expect(find.byKey(const ValueKey('quality-image-retry')), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
@@ -205,7 +223,7 @@ void main() {
     },
   );
 
-  testWidgets('I-6 hung image reaches retry instead of spinning forever', (
+  testWidgets('J-2 hung image retries itself, then reaches retry instead of spinning forever', (
     tester,
   ) async {
     phone(tester);
@@ -227,6 +245,11 @@ void main() {
       ),
     );
     await tester.pump(const Duration(seconds: 12));
+    // 12 秒没出图先自己重试，不是一上来就挂重试按钮。
+    expect(find.byKey(const ValueKey('quality-image-retry')), findsNothing);
+    // 三次重试各等一个 12 秒期限（1s、2s、4s 退避夹在中间），
+    // 第四次期限到才露出手动重试。
+    await tester.pump(const Duration(seconds: 1 + 12 + 2 + 12 + 4 + 12));
     expect(find.byKey(const ValueKey('quality-image-retry')), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsNothing);
     await tester.pumpWidget(const SizedBox());

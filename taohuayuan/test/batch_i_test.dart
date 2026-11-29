@@ -182,7 +182,7 @@ void main() {
               children: [
                 SizedBox(
                   width: 120,
-                  height: 206,
+                  height: 236,
                   child: VideoCard(
                     item: const VideoItem(
                       id: 'badge',
@@ -213,7 +213,7 @@ void main() {
                 ),
                 SizedBox(
                   width: 120,
-                  height: 206,
+                  height: 236,
                   child: VideoCard(
                     item: video('unknown'),
                     store: local,
@@ -234,7 +234,7 @@ void main() {
     );
     final rect = tester.getRect(image);
     expect(rect.width, 120);
-    expect(rect.height, 120);
+    expect(rect.height, 150);
     expect(
       find.descendant(of: image, matching: find.byType(IconButton)),
       findsNothing,
@@ -329,7 +329,7 @@ void main() {
           expect(b.top, c.top);
           expect(c.right, lessThanOrEqualTo(width - 9));
           expect(b.left - a.right, closeTo(6, .01));
-          expect(a.height, closeTo(a.width, .01));
+          expect(a.height, closeTo(a.width / 0.8, .01));
           expect(tester.takeException(), isNull);
           if (width == 390 && scale == 1) {
             await capture(tester, key, 'video-list');
@@ -455,7 +455,7 @@ void main() {
     },
   );
   testWidgets(
-    'I-5 gallery has same seven categories; Korean/Japanese switch feed',
+    'J-7 gallery filter is a website-source selector, not the video categories',
     (tester) async {
       await phone(tester);
       final local = await store();
@@ -472,20 +472,23 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      for (final category in ['韩漫', '日漫']) {
-        await tester.tap(find.byKey(const ValueKey('gallery-category-filter')));
-        await tester.pumpAndSettle();
-        final button = tester
-            .widgetList<DropdownButton<String>>(
-              find.byType(DropdownButton<String>),
-            )
-            .first;
-        expect(button.items!.map((i) => i.value), contentCategories);
-        await tester.tap(find.byKey(ValueKey('dropdown-类别-$category')).last);
-        await tester.pumpAndSettle();
-        expect(source.queries.last, category);
-        expect(find.byType(GalleryCard), findsOneWidget);
-      }
+      await tester.tap(find.byKey(const ValueKey('gallery-source-filter')));
+      await tester.pumpAndSettle();
+      final button = tester
+          .widgetList<DropdownButton<String>>(
+            find.byType(DropdownButton<String>),
+          )
+          .first;
+      expect(button.items!.map((i) => i.value), ['全部源', '图集']);
+      expect(
+        button.items!.map((i) => i.value),
+        isNot(containsAll(contentCategories)),
+      );
+      await tester.tap(find.byKey(const ValueKey('dropdown-网址源-图集')).last);
+      await tester.pumpAndSettle();
+      expect(find.byType(GalleryCard), findsOneWidget);
+      // 封面原图解析失败会自己重试两次（1s、2s 退避），把退避计时器跑完再收尾。
+      await tester.pump(const Duration(seconds: 5));
       expect(tester.takeException(), isNull);
     },
   );

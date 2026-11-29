@@ -132,8 +132,10 @@ class PosterThumb extends StatelessWidget {
   );
 }
 
-/// Shared video card: square high-resolution cover, corner text only,
+/// Shared video card: tall high-resolution cover, corner text only,
 /// then a two-line title with favorite, tags and compact metadata.
+/// 批 J-1：封面从正方形改成 0.8 竖版，和图集卡片一致——三列不变的前提下
+/// 预览图再放大一圈（119x119 → 119x149），标题区不加高。
 class VideoCard extends StatelessWidget {
   final VideoItem item;
   final VoidCallback onTap;
@@ -245,7 +247,7 @@ class VideoCard extends StatelessWidget {
         children: [
           AspectRatio(
             key: const ValueKey('video-card-image'),
-            aspectRatio: 1,
+            aspectRatio: 0.8,
             child: Stack(
               children: [
                 Positioned.fill(
@@ -396,6 +398,15 @@ class SectionTitle extends StatelessWidget {
 
 /// 一张图集卡片：封面占大头，标题一行，下面一行小字（作者/来源/页数）。
 /// 右上角小字显示真实页数/语言；收藏与标题同一行。
+/// 图集图片的 Referer：不少源站（wnacg、E-Hentai 等）会拦无 Referer 的
+/// 盗链图片，封面和阅读器里的图都必须带上本站首页做 Referer（批 J-6）。
+Map<String, String> galleryImageHeaders(GallerySource? source) {
+  final homepage = source?.homepage ?? '';
+  if (homepage.isEmpty) return const {};
+  final base = homepage.endsWith('/') ? homepage : '$homepage/';
+  return {'Referer': base};
+}
+
 class GalleryCard extends StatefulWidget {
   final GalleryItem item;
   final GallerySource? source;
@@ -418,6 +429,10 @@ class _GalleryCardState extends State<GalleryCard> {
   Future<GalleryItem>? _preview;
   int _previewGeneration = 0;
   Store? _store;
+
+  /// 批 J-6：解析出来的原图地址记在 state 里——列表刷新重建、
+  /// 再次解析在途时，已经出过图的卡片不许再变回占位/重试。
+  String _resolvedUrl = '';
   @override
   void initState() {
     super.initState();
@@ -433,7 +448,11 @@ class _GalleryCardState extends State<GalleryCard> {
   @override
   void didUpdateWidget(GalleryCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.item != widget.item || oldWidget.source != widget.source) {
+    // 批 J-6：按源+编号判断是不是同一条，不按对象身份——列表刷新
+    // 重建对象时不许重解析（GalleryItem 已按源+编号实现 ==）。
+    if (oldWidget.item.source != widget.item.source ||
+        oldWidget.item.id != widget.item.id ||
+        oldWidget.source != widget.source) {
       _resolve();
     }
   }
@@ -441,15 +460,47 @@ class _GalleryCardState extends State<GalleryCard> {
   void _resolve() {
     final generation = ++_previewGeneration;
     final source = widget.source;
-    _preview = widget.item.originalUrl.isNotEmpty
-        ? Future.value(widget.item)
-        : source == null
-        ? null
-        : GalleryPreview.load(
-            source,
-            widget.item,
-            isActive: () => mounted && generation == _previewGeneration,
-          );
+    _resolvedUrl = '';
+    if (widget.item.originalUrl.isNotEmpty) {
+      _resolvedUrl = widget.item.originalUrl;
+      _preview = Future.value(widget.item);
+      return;
+    }
+    if (source == null) {
+      _preview = null;
+      return;
+    }
+    _preview = _loadWithRetry(source, widget.item, generation);
+  }
+
+  /// 封面原图解析失败自己先重试两次（1s、2s 退避），不要一失败就
+  /// 停在“重试”按钮上；解析出来的原图地址记下来，后面重建也不丢图。
+  Future<GalleryItem> _loadWithRetry(
+    GallerySource source,
+    GalleryItem item,
+    int generation,
+  ) async {
+    var attempt = 0;
+    while (true) {
+      try {
+        final resolved = await GalleryPreview.load(
+          source,
+          item,
+          isActive: () => mounted && generation == _previewGeneration,
+        );
+        if (mounted && generation == _previewGeneration) {
+          _resolvedUrl = resolved.originalUrl;
+        }
+        return resolved;
+      } catch (_) {
+        attempt++;
+        if (attempt > 2) rethrow;
+        await Future.delayed(Duration(seconds: attempt));
+        if (!mounted || generation != _previewGeneration) {
+          throw const GalleryPreviewCancelled();
+        }
+      }
+    }
   }
 
   @override
@@ -483,23 +534,42 @@ class _GalleryCardState extends State<GalleryCard> {
                     child: FutureBuilder<GalleryItem>(
                       future: _preview,
                       builder: (context, result) {
-                        final url = result.data?.originalUrl ?? '';
+                        final dataUrl = result.data?.originalUrl ?? '';
+                        if (dataUrl.isNotEmpty) _resolvedUrl = dataUrl;
+                        // 批 J-6：已经解析出过原图的卡片，重建/再次解析
+                        // 在途时继续显示那张图，不许变回占位/重试。
+                        final url = _resolvedUrl.isNotEmpty
+                            ? _resolvedUrl
+                            : dataUrl;
                         final placeholder = item.cover.isEmpty
                             ? const ColoredBox(color: Color(0xFF24242D))
-                            : Image.network(
-                                item.cover,
+                            : QualityImage(
                                 key: const ValueKey(
                                   'gallery-preview-thumbnail',
                                 ),
+                                url: item.cover,
                                 cacheWidth: 320,
                                 fit: BoxFit.cover,
-                                errorBuilder: (_, _, _) =>
-                                    const ColoredBox(color: Color(0xFF24242D)),
+                                headers: galleryImageHeaders(widget.source),
+                                placeholder: const ColoredBox(
+                                  color: Color(0xFF24242D),
+                                ),
                               );
                         if (url.isNotEmpty) {
                           return QualityImage(
                             key: const ValueKey('gallery-preview-original'),
                             url: url,
+                            // 批 K-2：原图按卡片宽解码（两列宽 × DPR），不再按整屏
+                            // 宽解码——大图解码是卡片慢的另一半原因。
+                            cacheWidth:
+                                (ContentCardLayout.galleryWidth(
+                                          MediaQuery.sizeOf(context).width,
+                                        ) *
+                                        MediaQuery.devicePixelRatioOf(
+                                          context,
+                                        ))
+                                    .round(),
+                            headers: galleryImageHeaders(widget.source),
                             placeholder: placeholder,
                           );
                         }
@@ -701,8 +771,16 @@ abstract final class ContentCardLayout {
   static double width(double available) =>
       (available - inset * 2 - gap * (columns(available) - 1)) /
       columns(available);
+
+  /// 批 K-1：图库改两列大图（他 13:14 发的参考截图：两列、图片占大头）。
+  /// 视频卡片仍用 3 列（I-2 他定的），图库单独走 2 列。
+  static int galleryColumns(double width) =>
+      width >= 700 ? (width / 160).floor() : 2;
+  static double galleryWidth(double available) =>
+      (available - inset * 2 - gap * (galleryColumns(available) - 1)) /
+      galleryColumns(available);
   static double videoHeight(BuildContext context, double width) =>
-      width + 86 * MediaQuery.textScalerOf(context).scale(1);
+      width / 0.8 + 86 * MediaQuery.textScalerOf(context).scale(1);
   static double galleryHeight(BuildContext context, double width) =>
       width / 0.8 + 86 * MediaQuery.textScalerOf(context).scale(1);
 }
@@ -728,9 +806,16 @@ class QualityImage extends StatefulWidget {
 class _QualityImageState extends State<QualityImage> {
   int _retry = 0;
   Timer? _deadline;
+  Timer? _backoff;
   bool _timedOut = false;
   bool _retrying = false;
+  bool _autoRetryScheduled = false;
   ImageProvider? _provider;
+
+  /// 批 J-2：失败先自己重试（最多 3 次、1s/2s/4s 退避），实在不行才
+  /// 露出手动重试按钮——卡片图不能一失败就一直占位/一直挂着重试。
+  static const _maxAutoRetries = 3;
+  int _attempts = 0;
 
   @override
   void initState() {
@@ -744,7 +829,10 @@ class _QualityImageState extends State<QualityImage> {
     if (oldWidget.url != widget.url ||
         oldWidget.cacheWidth != widget.cacheWidth ||
         oldWidget.headers.toString() != widget.headers.toString()) {
+      _backoff?.cancel();
       _timedOut = false;
+      _attempts = 0;
+      _autoRetryScheduled = false;
       _retry++;
       _startDeadline();
     }
@@ -752,8 +840,26 @@ class _QualityImageState extends State<QualityImage> {
 
   void _startDeadline() {
     _deadline?.cancel();
-    _deadline = Timer(const Duration(seconds: 12), () {
-      if (mounted) setState(() => _timedOut = true);
+    _deadline = Timer(const Duration(seconds: 12), _onTimeout);
+  }
+
+  void _onTimeout() {
+    if (!mounted) return;
+    if (_attempts < _maxAutoRetries) {
+      _scheduleAutoRetry();
+    } else {
+      setState(() => _timedOut = true);
+    }
+  }
+
+  void _scheduleAutoRetry() {
+    _attempts++;
+    _timedOut = false;
+    _autoRetryScheduled = false;
+    final delay = Duration(seconds: 1 << (_attempts - 1));
+    _backoff?.cancel();
+    _backoff = Timer(delay, () {
+      if (mounted) unawaited(_retryImage());
     });
   }
 
@@ -767,6 +873,7 @@ class _QualityImageState extends State<QualityImage> {
     if (!mounted) return;
     setState(() {
       _timedOut = false;
+      _autoRetryScheduled = false;
       _retry++;
       _startDeadline();
     });
@@ -818,6 +925,19 @@ class _QualityImageState extends State<QualityImage> {
       },
       errorBuilder: (context, error, stack) {
         _deadline?.cancel();
+        if (_attempts < _maxAutoRetries && !_autoRetryScheduled) {
+          _autoRetryScheduled = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _scheduleAutoRetry();
+          });
+          return widget.placeholder ??
+              const Center(
+                child: SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              );
+        }
         return _retryButton();
       },
     );
@@ -826,6 +946,7 @@ class _QualityImageState extends State<QualityImage> {
   @override
   void dispose() {
     _deadline?.cancel();
+    _backoff?.cancel();
     super.dispose();
   }
 }

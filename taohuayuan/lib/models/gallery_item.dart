@@ -71,6 +71,16 @@ class GalleryItem {
 
   /// 页数文案：有就 “[12页]”这种，没有就 ''（不显示、不编）。
   String get pageCountText => pageCount > 0 ? '$pageCount页' : '';
+
+  /// 同一个图集就是同一个东西：卡片只按源+编号判断是不是同一条，
+  /// 列表刷新重建对象时不许因此重解析封面（批 J-6：重试出图两三秒
+  /// 又消失的根因就是 GalleryItem 没重写 ==，每次重建都当新条重解析）。
+  @override
+  bool operator ==(Object other) =>
+      other is GalleryItem && other.source == source && other.id == id;
+
+  @override
+  int get hashCode => Object.hash(source, id);
 }
 
 /// 画廊里的一个章节（话 / 卷 / 分册）。单图站（Danbooru 系、Gelbooru）

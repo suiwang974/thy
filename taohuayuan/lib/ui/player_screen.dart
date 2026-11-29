@@ -88,6 +88,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // 画质档位（全屏分辨率菜单用）：当前在播的是哪一档。
   List<StreamVariant> _variants = [];
   String? _variantLabel;
+  // 线路（批 K-8）：官方播放器里嗅到的多条直链（lianzu11 的线路1/2/3
+  // 是同一部片在不同服务器上的几份），按质量排好序；播放器里点一下切。
+  List<SniffedMedia> _lineCandidates = [];
   // 无画面看门狗：原生播放器播出声音但画面纹理一直没出帧时自动切官方播放器。
   Timer? _watchdog;
   Timer? _webDeadline;
@@ -97,10 +100,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
   VideoPlayerController? _initializingController;
   bool _webLoading = false;
   int _webProgress = 0;
+
+  /// 批 J-5：官方播放器页当前是不是强制横屏（旋转按钮切出来的）。
+  bool _webLandscape = false;
   int _playGeneration = 0;
   String _loadingStep = '正在获取播放地址…';
   // 第 32 条：官方播放器页主框加载失败时的原因（不拿空白页充数）。
   String? _webError;
+  // 批 K-5：官方播放器轮询里嗅到直链就切原生——已试过失败的地址不再切，
+  // 避免切过去播不了又回来死循环。换一条视频时 _play 里清掉。
+  String? _webSwitchedUrl;
+  // 批 K-5：20 秒后仍没找到播放器时的提示条（不要静默黑框）。
+  bool _webNoPlayer = false;
   // 第 54 条：详情页附加信息（标签/点赞率/相关视频），打开后异步拉一次；
   // 拉不到就是空 extras，UI 写“未知”/“暂无”，不编数据。
   DetailExtras? _extras;
@@ -190,6 +201,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _fallback?.cancel();
     _watchdog?.cancel();
     _webDeadline?.cancel();
+    // 离开官方播放器就停轮询（轮询只在官方页里跑；切线路/重试直链
+    // 也是离开，漏了会每 3 秒空转一次）。
+    _embedPoll?.cancel();
     _recordProgress();
     item = StreamResolver.enrich(item);
     final previous = _controller;
@@ -205,6 +219,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
         web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
       );
     }
+    // 换片才清空线路（新片的嗅探从头来）；自动切（同条换地址）不走这
+    // 里——_pollEmbed 刚记下的线路表不能被 _play 清掉。
+    final isNewVideo = item.id != _current.id;
     setState(() {
       _loading = true;
       _loadingStep = '正在获取播放地址…';
@@ -214,7 +231,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _disliked = widget.store.isDisliked(item);
       _variants = [];
       _variantLabel = null;
+      if (isNewVideo) _lineCandidates = [];
       _webError = null;
+      _webSwitchedUrl = null;
+      _webNoPlayer = false;
       _extras = null;
     });
     unawaited(_loadExtras(item));
@@ -394,6 +414,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 切画质档位：不断流重进——记下当前位置/倍速，换新地址重建播放器，
   /// 回到原位置继续播。同一档不重复切。
   Future<void> _switchVariant(StreamVariant v) async {
+    await _switchStream(
+      url: v.url,
+      headers: v.headers,
+      failureLabel: '切画质失败',
+      variantLabel: v.label,
+    );
+  }
+
+  /// 切线路（批 K-8）：和切画质同一套不断流重进，失败回官方播放器
+  /// （轮询会再嗅到最好的那条自动切回来）。同一条不重复切。
+  Future<void> _switchLine(SniffedMedia m) async {
+    final host = Uri.tryParse(_current.pageUrl ?? '')?.host ?? '';
+    await _switchStream(
+      url: m.url,
+      headers: host.isEmpty ? const {} : {'Referer': 'https://$host/'},
+      failureLabel: '切线路失败',
+    );
+  }
+
+  /// 换地址重建播放器（切画质/切线路共用）：记位置/倍速，重建后回到
+  /// 原位置继续播；失败回官方播放器。
+  Future<void> _switchStream({
+    required String url,
+    required Map<String, String> headers,
+    required String failureLabel,
+    String? variantLabel,
+  }) async {
     _preparationClock
       ..reset()
       ..start();
@@ -401,7 +448,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     VideoPlayerController? pending;
     var attached = false;
     final old = _controller;
-    if (old == null || v.url == _currentStreamUrl) return;
+    if (old == null || url == _currentStreamUrl) return;
     final pos = old.value.position;
     final wasPlaying = old.value.isPlaying;
     _watchdog?.cancel();
@@ -411,8 +458,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (!mounted || generation != _playGeneration) return;
     try {
       final c = pending = VideoPlayerController.networkUrl(
-        Uri.parse(v.url),
-        httpHeaders: v.headers,
+        Uri.parse(url),
+        httpHeaders: headers,
       );
       _initializingController = c;
       await c.initialize().timeout(const Duration(seconds: 15));
@@ -421,8 +468,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (identical(_initializingController, c)) _initializingController = null;
       setState(() {
         _controller = c;
-        _currentStreamUrl = v.url;
-        _variantLabel = v.label;
+        _currentStreamUrl = url;
+        if (variantLabel != null) _variantLabel = variantLabel;
         _loading = false;
       });
       await c.seekTo(pos).timeout(const Duration(seconds: 3));
@@ -433,7 +480,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _fsControls.poke(isPlaying: wasPlaying);
     } catch (e) {
       if (!mounted || generation != _playGeneration) return;
-      _embedOfficial('切画质失败：${_shortReason(e)}');
+      _embedOfficial('$failureLabel：${_shortReason(e)}');
     } finally {
       if (identical(_initializingController, pending)) {
         _initializingController = null;
@@ -541,6 +588,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
               .catchError((Object _) {});
           if (!mounted || !identical(_webController, wc)) return;
           await _sniffEmbed(wc);
+          // 批 K-5：20 秒后查一次有没有播放器——一直没出现就别让用户
+          // 对着黑框干等，显示“没找到视频播放器”提示条。
+          unawaited(
+            Future.delayed(const Duration(seconds: 20), () async {
+              if (!mounted ||
+                  !identical(_webController, wc) ||
+                  _webLoading) {
+                return;
+              }
+              try {
+                final raw = await wc.runJavaScriptReturningResult(
+                  'window.__thyOfficialLayout ? (window.__thyOfficialLayout.hasPlayer ? window.__thyOfficialLayout.hasPlayer() : true) : true',
+                );
+                if (mounted &&
+                    identical(_webController, wc) &&
+                    raw.toString() == 'false') {
+                  setState(() => _webNoPlayer = true);
+                }
+              } catch (_) {}
+            }),
+          );
           // 任务 10：官方播放器内嵌页面也要翻中文（rule34 那页的根因）。
           await _translateEmbed(wc);
         },
@@ -570,14 +638,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
     _webController = wc;
+    // 批 J-5：官方播放器页允许横屏（手机横过来自动转；旋转按钮强制切换）。
+    _webLandscape = false;
+    unawaited(
+      SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.portraitDown,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]),
+    );
+    // 批 J-3：官方播放器加载至少给 8 秒（慢网下直链尝试吃掉预算后，
+    // WebView 只剩两三秒就报超时、灰框转圈看着像打不开）；最多 15 秒，
+    // 20 秒总预算不变（H-1：双端都卡住时 20 秒内一定出报错卡片）。
     final remaining = const Duration(seconds: 20) - _preparationClock.elapsed;
-    _webDeadline = Timer(
-      remaining <= Duration.zero
-          ? Duration.zero
-          : remaining < const Duration(seconds: 15)
-          ? remaining
-          : const Duration(seconds: 15),
-      () {
+    final window = remaining < const Duration(seconds: 8)
+        ? const Duration(seconds: 8)
+        : remaining < const Duration(seconds: 15)
+        ? remaining
+        : const Duration(seconds: 15);
+    _webDeadline = Timer(window, () {
         if (mounted && identical(_webController, wc) && _webLoading) {
           setState(() {
             _webLoading = false;
@@ -620,6 +700,45 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (mounted && identical(_webController, web)) {
         if (result.author.isNotEmpty && _current.author.isEmpty) {
           setState(() => _current = _current.copyWith(author: result.author));
+        }
+        // 批 K-8：把嗅到的全部可播直链记下来当“线路”（lianzu11 的
+        // 线路1/2/3 就是同一部片在不同服务器上的几份）；按质量排
+        // 好序，新的排后面（已有的不重复记）。自动切走后这张表还在，
+        // 播放器里点一下就能换线。
+        final lines = SniffedMedia.linesOf(result.items);
+        if (lines.isNotEmpty) {
+          final seen = _lineCandidates.map((m) => m.url).toSet();
+          final fresh = lines.where((m) => !seen.contains(m.url)).toList();
+          if (fresh.isNotEmpty) {
+            setState(() => _lineCandidates = [..._lineCandidates, ...fresh]);
+          }
+        }
+        // 批 K-5：官方播放器里嗅到可播直链就切回原生播放器（Hentai-Park
+        // 的法子：候选线路挨个试，单条失败不直接报错）。bestOf 已排除
+        // 预览/下不了的、要求有分辨率/时长/大小/码率任一元数据。
+        final best = SniffedMedia.bestOf(result.items);
+        if (best != null &&
+            best.url.isNotEmpty &&
+            best.url != _currentStreamUrl &&
+            best.url != _webSwitchedUrl) {
+          _webSwitchedUrl = best.url;
+          _embedPoll?.cancel();
+          _webDeadline?.cancel();
+          final wc2 = _webController;
+          _webController = null;
+          if (wc2 != null) {
+            unawaited(
+              wc2.loadRequest(Uri.parse('about:blank')).catchError((_) {}),
+            );
+          }
+          if (!mounted) return;
+          final host = Uri.tryParse(_current.pageUrl ?? '')?.host ?? '';
+          final next = _current.copyWith(
+            streamUrl: best.url,
+            referer: host.isEmpty ? null : 'https://$host/',
+          );
+          await _play(next);
+          return;
         }
       }
     } catch (_) {
@@ -761,11 +880,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
       );
     }
     _webController = null;
+    _webLandscape = false;
+    unawaited(
+      SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]),
+    );
     setState(() {
       _loading = false;
       _webError = null;
       _error = '官方播放器已关闭';
     });
+  }
+
+  /// 批 J-5：官方播放器页的旋转按钮——强制横屏/竖屏各一次，
+  /// 系统自动旋转关着也能转。
+  Future<void> _toggleWebOrientation() async {
+    final landscape = !_webLandscape;
+    await SystemChrome.setPreferredOrientations(
+      landscape
+          ? [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]
+          : [DeviceOrientation.portraitUp],
+    );
+    if (mounted) setState(() => _webLandscape = landscape);
   }
 
   /// 播放器报错的简短原因（PlatformException 的 message 太长，截到一行）。
@@ -957,6 +1092,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
             _embedOfficial('正在刷新官方播放器');
           },
           onRetryDirect: _retryDirect,
+          onToggleRotate: _toggleWebOrientation,
+          isLandscape: _webLandscape,
           child: _buildVideoArea(null),
         ),
       );
@@ -1063,9 +1200,77 @@ class _PlayerScreenState extends State<PlayerScreen> {
               minHeight: 2,
               value: _webProgress > 0 ? _webProgress / 100 : null,
             ),
+          if (_webLoading)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                '正在加载官方播放器… $_webProgress%',
+                style: const TextStyle(color: Colors.white70, fontSize: 12),
+              ),
+            ),
+          // 批 K-5：20 秒了还没找到播放器——别让用户对着黑框干等，
+          // 明说这是原站页面，给“用浏览器打开”。
+          if (_webNoPlayer && !_webLoading && _webError == null)
+            Container(
+              width: double.infinity,
+              color: const Color(0xFF3A2A1A),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      '没找到视频播放器，正在显示原站页面',
+                      style: TextStyle(color: Colors.amber, fontSize: 12),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      final url = _current.pageUrl ?? _current.embedUrl;
+                      if (url.isEmpty) return;
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => WebSourceBrowser(
+                            title: _current.title,
+                            url: url,
+                            sourceId: _current.source,
+                            store: widget.store,
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('用浏览器打开'),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             child: _webError != null
-                ? Center(child: Text(_webError!, textAlign: TextAlign.center))
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(_webError!, textAlign: TextAlign.center),
+                          const SizedBox(height: 12),
+                          FilledButton(
+                            key: const ValueKey('official-web-retry'),
+                            onPressed: () {
+                              _preparationClock
+                                ..reset()
+                                ..start();
+                              _embedOfficial('正在重试官方播放器');
+                            },
+                            child: const Text('重试官方播放器'),
+                          ),
+                          TextButton(
+                            onPressed: _retryDirect,
+                            child: const Text('重试直链'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
                 : GestureDetector(
                     onLongPress: _showOfficialSelection,
                     child: Semantics(
@@ -1186,14 +1391,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             });
                           },
                         ),
-                        Text(
-                          '${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
+                        // 时间：窄屏/大字体时允许收（批 K-8 加了线路按钮后控制
+                        // 条变满了；不收会在 390 屏上溢出 27px）。
+                        Flexible(
+                          child: Text(
+                            '${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
                           ),
                         ),
                         const Spacer(),
+                        // 线路（批 K-8）：嗅到的多条直链，两条以上才显示。
+                        _lineButton(),
                         // 画质：多档才显示，当前档标 ✓。切档不断流重进（记位置、倍速）。
                         _qualityButton(),
                         _speedButton(),
@@ -1261,6 +1474,67 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     ),
   );
+
+  /// 线路菜单（批 K-8）：官方播放器里嗅到的多条直链就是线路（lianzu11
+  /// 的线路1/2/3 是同一部片在不同服务器上的几份）；两条以上才显示，
+  /// 当前在播的那条标 ✓，点别的线不断流重进（和切画质同一套）。
+  /// 线路菜单（批 K-8）：官方播放器里嗅到的多条直链就是线路（lianzu11
+  /// 的线路1/2/3 是同一部片在不同服务器上的几份）；两条以上才显示，
+  /// 当前在播的那条标 ✓，点别的线不断流重进（和切画质同一套）。
+  ///
+  /// 2026-11-29 实测：PopupMenuButton 在这块视频区里弹出的菜单会跑到
+  /// 屏幕左边外面去（390 屏上第二条菜单项中心 x=-5，点不到），是
+  /// PopupMenu 在 AspectRatio+Stack 视频区里的定位问题。改成底部
+  /// 弹出菜单：整宽在屏内、手指好点，手机上也更顺眼。
+  Widget _lineButton() {
+    if (_lineCandidates.length < 2) return const SizedBox.shrink();
+    final currentIndex =
+        _lineCandidates.indexWhere((m) => m.url == _currentStreamUrl);
+    return InkWell(
+      onTap: () {
+        final candidates = List<SniffedMedia>.of(_lineCandidates);
+        final currentUrl = _currentStreamUrl;
+        showModalBottomSheet<void>(
+          context: context,
+          builder: (sheetContext) => SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+                  child: Text(
+                    '切换线路',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                  ),
+                ),
+                for (var i = 0; i < candidates.length; i++)
+                  ListTile(
+                    key: ValueKey('player-line-$i'),
+                    title: Text(
+                      '线路${i + 1}'
+                      '${candidates[i].url == currentUrl ? ' ✓' : ''}'
+                      '${candidates[i].resolution != null && candidates[i].resolution!.isNotEmpty ? ' · ${candidates[i].resolution}' : ''}',
+                    ),
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      _switchLine(candidates[i]);
+                    },
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Text(
+          currentIndex >= 0 ? '线路${currentIndex + 1}' : '线路',
+          style: const TextStyle(color: Colors.white, fontSize: 12),
+        ),
+      ),
+    );
+  }
 
   /// 画质菜单：当前档标 ✓，点别的档不断流重进。
   Widget _qualityButton() {

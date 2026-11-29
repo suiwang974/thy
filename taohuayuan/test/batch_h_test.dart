@@ -706,14 +706,15 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(GallerySectionScreen), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('gallery-category-filter')),
+        find.byKey(const ValueKey('gallery-source-filter')),
         findsOneWidget,
       );
       expect(find.byKey(const ValueKey('gallery-sort-filter')), findsOneWidget);
       final grid = tester.widget<SliverGrid>(find.byType(SliverGrid));
       final delegate =
           grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
-      expect(delegate.crossAxisCount, 3);
+      // 批 K-1：图库改两列大图（他 13:14 发的参考截图：两列、图片占大头）。
+      expect(delegate.crossAxisCount, 2);
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -1033,7 +1034,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('H-6 known gallery totals enable a real last-page request', (
+  testWidgets('H-6/J-7 known gallery totals enable a real last-page request; picking a source reloads from it', (
     tester,
   ) async {
     _phone(tester);
@@ -1058,16 +1059,17 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(source.loadedPages, [3]);
-    await tester.tap(find.byKey(const ValueKey('gallery-category-filter')));
+    await tester.tap(find.byKey(const ValueKey('gallery-source-filter')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.text('CG').last);
+    await tester.tap(find.text('测试画廊').last);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
+    expect(source.loadedPages, [3, 1]);
     final tail = tester.widget<TextButton>(
       find.ancestor(of: find.text('尾页'), matching: find.byType(TextButton)),
     );
-    expect(tail.onPressed, isNull);
+    expect(tail.onPressed, isNotNull);
     expect(tester.takeException(), isNull);
   });
 

@@ -166,7 +166,9 @@ class _GalleryHomeScreenState extends State<GalleryHomeScreen> {
                 SizedBox(
                   height: ContentCardLayout.galleryHeight(
                     context,
-                    ContentCardLayout.width(MediaQuery.sizeOf(context).width),
+                    ContentCardLayout.galleryWidth(
+                      MediaQuery.sizeOf(context).width,
+                    ),
                   ),
                   child: ListView.builder(
                     scrollCacheExtent: ScrollCacheExtent.pixels(
@@ -181,7 +183,7 @@ class _GalleryHomeScreenState extends State<GalleryHomeScreen> {
                       final (source, item) = _items[section.$1]![index];
                       return SizedBox(
                         width:
-                            ContentCardLayout.width(
+                            ContentCardLayout.galleryWidth(
                               MediaQuery.sizeOf(context).width,
                             ) +
                             ContentCardLayout.gap,
@@ -235,7 +237,11 @@ class GallerySectionScreen extends StatefulWidget {
 
 class _GallerySectionScreenState extends State<GallerySectionScreen> {
   late List<(GallerySource, GalleryItem)> _items;
-  String _category = '全部';
+
+  /// 批 J-7：本本列表的下拉是选网址源，不是视频那 7 个类别——两个系统
+  /// 不许共用一个。'全部源' = 本分区的全部源。
+  static const _allSourcesLabel = '全部源';
+  String _sourceName = _allSourcesLabel;
   String _sort = '最新';
   int _page = 1;
   int _generation = 0;
@@ -243,6 +249,17 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
   bool _hasNext = false;
   int? _lastPage;
   String? _error;
+
+  /// 本分区的源（按分区类别过滤，与视频源互不串）。
+  List<GallerySource> get _sectionSources =>
+      (widget.sources ?? allGallerySources())
+          .where((source) => source.category == widget.category)
+          .toList();
+
+  List<String> get _sourceOptions => [
+    _allSourcesLabel,
+    for (final source in _sectionSources) source.name,
+  ];
 
   @override
   void initState() {
@@ -262,21 +279,9 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
       _loading = true;
       _error = null;
     });
-    final category = switch (_category) {
-      '本子' || '韩漫' || '日漫' => GalleryCategory.doujin,
-      'CG' => GalleryCategory.cg,
-      'COS' || '套图' => GalleryCategory.photo,
-      _ => widget.category,
-    };
-    final query = _category == 'COS'
-        ? 'cosplay'
-        : _category == '全部'
-        ? widget.query
-        : const ['韩漫', '日漫'].contains(_category)
-        ? _category
-        : '';
-    final sources = (widget.sources ?? allGallerySources()).where(
-      (source) => source.category == category,
+    final sources = _sectionSources.where(
+      (source) =>
+          _sourceName == _allSourcesLabel || source.name == _sourceName,
     );
     final rows = <(GallerySource, GalleryItem)>[];
     var hasNext = false;
@@ -286,9 +291,9 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
       sources.map((source) async {
         try {
           final result =
-              await (query.isEmpty
+              await (widget.query.isEmpty
                       ? source.home(page: _page)
-                      : source.search(query, page: _page))
+                      : source.search(widget.query, page: _page))
                   .timeout(const Duration(seconds: 12));
           hasNext = hasNext || result.hasNext;
           if (result.totalPages == null) {
@@ -297,6 +302,11 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
             lastPage = result.totalPages!;
           }
           rows.addAll(result.items.map((item) => (source, item)));
+          // 批 K-2：逐源增量上屏——哪个源先回来就先出卡片，不等最慢的源
+          // （COS/美图/套图慢，就是 Future.wait 在等最慢的那个源）。
+          if (mounted && generation == _generation && rows.isNotEmpty) {
+            setState(() => _items = List.of(rows));
+          }
         } catch (_) {
           allTotalsKnown = false;
           /* Surface one clear section error after all sources fail. */
@@ -309,7 +319,7 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
       _hasNext = hasNext;
       _lastPage = allTotalsKnown ? lastPage : null;
       _loading = false;
-      if (rows.isEmpty) _error = '该页暂无内容，请重试或切换类别';
+      if (rows.isEmpty) _error = '该页暂无内容，请重试或切换网址源';
     });
   }
 
@@ -340,13 +350,13 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
                   children: [
                     Expanded(
                       child: CompactDropdown(
-                        key: const ValueKey('gallery-category-filter'),
-                        label: '类别',
-                        value: _category,
-                        options: contentCategories,
+                        key: const ValueKey('gallery-source-filter'),
+                        label: '网址源',
+                        value: _sourceName,
+                        options: _sourceOptions,
                         onChanged: (value) {
                           setState(() {
-                            _category = value;
+                            _sourceName = value;
                             _page = 1;
                             _lastPage = null;
                           });
@@ -383,14 +393,16 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
               padding: const EdgeInsets.all(ContentCardLayout.inset),
               sliver: SliverGrid.builder(
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: ContentCardLayout.columns(
+                  crossAxisCount: ContentCardLayout.galleryColumns(
                     MediaQuery.sizeOf(context).width,
                   ),
                   crossAxisSpacing: ContentCardLayout.gap,
                   mainAxisSpacing: 8,
                   mainAxisExtent: ContentCardLayout.galleryHeight(
                     context,
-                    ContentCardLayout.width(MediaQuery.sizeOf(context).width),
+                    ContentCardLayout.galleryWidth(
+                      MediaQuery.sizeOf(context).width,
+                    ),
                   ),
                 ),
                 itemCount: rows.length,
@@ -815,6 +827,8 @@ Future<void> _openOriginal(
         source: source,
         item: item,
         chapter: GalleryChapter(id: '_', title: '原图', count: item.pageCount),
+        // 批 J-8：点进本本默认竖向下拉连续翻页，像看漫画一样。
+        vertical: true,
       ),
     ),
   );
@@ -923,12 +937,16 @@ class _GalleryDetailScreenState extends State<GalleryDetailScreen> {
             AspectRatio(
               aspectRatio: 1,
               child: GestureDetector(
-                onTap: () => _read(false),
+                // 批 J-8：点封面也默认下拉阅读，和卡片点进去一致。
+                onTap: () => _read(true),
                 child: FutureBuilder<GalleryItem>(
                   future: _preview,
                   builder: (context, result) {
                     if (result.hasData) {
-                      return QualityImage(url: result.data!.originalUrl);
+                      return QualityImage(
+                        url: result.data!.originalUrl,
+                        headers: galleryImageHeaders(widget.source),
+                      );
                     }
                     if (result.hasError) {
                       return Center(
@@ -967,10 +985,14 @@ class _GalleryDetailScreenState extends State<GalleryDetailScreen> {
                                           title: '原图',
                                         ),
                                     initialIndex: index,
+                                    vertical: true,
                                   ),
                                 ),
                               ),
-                              child: QualityImage(url: result.data!),
+                              child: QualityImage(
+                                url: result.data!,
+                                headers: galleryImageHeaders(widget.source),
+                              ),
                             )
                           : const Icon(Icons.photo),
                     ),
@@ -1053,9 +1075,13 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
   late final PageController _pageController;
   int _index = 0;
 
+  /// 批 J-8：下拉/分页可在看图页里随时切换，默认下拉。
+  late bool _vertical;
+
   @override
   void initState() {
     super.initState();
+    _vertical = widget.vertical;
     _index = widget.initialIndex;
     _pageController = PageController(initialPage: _index);
     _load();
@@ -1123,6 +1149,12 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
       appBar: AppBar(
         actions: [
           IconButton(
+            key: const ValueKey('gallery-viewer-mode'),
+            tooltip: _vertical ? '切换为分页阅读' : '切换为下拉阅读',
+            icon: Icon(_vertical ? Icons.view_column : Icons.view_stream),
+            onPressed: () => setState(() => _vertical = !_vertical),
+          ),
+          IconButton(
             tooltip: '作者与图集详情',
             icon: const Icon(Icons.person),
             onPressed: () =>
@@ -1142,7 +1174,7 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
           ),
         ],
         title: Text(
-          pages == null || pages.isEmpty
+          _vertical || pages == null || pages.isEmpty
               ? widget.item.title
               : '${_index + 1} / ${pages.length}',
         ),
@@ -1171,7 +1203,7 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
             )
           : pages == null || pages.isEmpty
           ? const Center(child: Text('这一章没有图片'))
-          : widget.vertical
+          : _vertical
           ? ListView.builder(
               itemCount: pages.length,
               itemBuilder: (context, i) {
@@ -1187,9 +1219,6 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
               },
             )
           : PageView.builder(
-              scrollDirection: widget.vertical
-                  ? Axis.vertical
-                  : Axis.horizontal,
               controller: _pageController,
               itemCount: pages.length,
               onPageChanged: (i) {
@@ -1208,29 +1237,13 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
       minScale: 0.5,
       maxScale: 4,
       child: Center(
-        child: Image.network(
-          url,
+        // 批 J-6：阅读器里的图也要带本站 Referer，不然 wnacg 这类站
+        // 直接拦图、点进去一片“图片加载失败”。
+        child: QualityImage(
           key: ValueKey('gallery-$i-${_resolved[i] ?? url}'),
+          url: url,
+          headers: galleryImageHeaders(widget.source),
           fit: BoxFit.contain,
-          loadingBuilder: (context, child, progress) {
-            if (progress == null) return child;
-            return const Center(child: CircularProgressIndicator());
-          },
-          errorBuilder: (_, _, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.broken_image, size: 48),
-              const SizedBox(height: 8),
-              const Text('图片加载失败'),
-              TextButton(
-                onPressed: () async {
-                  await NetworkImage(url).evict();
-                  if (mounted) setState(() {});
-                },
-                child: const Text('重试'),
-              ),
-            ],
-          ),
         ),
       ),
     );

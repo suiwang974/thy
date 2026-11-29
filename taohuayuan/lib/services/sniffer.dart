@@ -263,24 +263,28 @@ class SniffedMedia {
     return _kindRank(a.kind).compareTo(_kindRank(b.kind));
   }
 
+  /// 有元数据（分辨率/时长/大小/预估大小/码率任一）：能当线路播的底线。
+  static bool hasUsableMeta(SniffedMedia m) =>
+      (m.resolution != null && m.resolution!.isNotEmpty) ||
+      (m.durationSec != null && m.durationSec! > 0) ||
+      (m.sizeBytes != null && m.sizeBytes! > 0) ||
+      (m.estimatedSizeBytes != null && m.estimatedSizeBytes! > 0) ||
+      (m.bandwidth != null && m.bandwidth! > 0);
+
+  /// 可下、非预览、有元数据的条目（按质量排好序）：就是播放器的“线路”
+  /// 列表（lianzu11 的线路1/2/3 是同一部片在不同服务器上的几份）。
+  static List<SniffedMedia> linesOf(Iterable<SniffedMedia> items) {
+    final lines = items
+        .where((m) => m.downloadable && !m.looksLikePreview && hasUsableMeta(m))
+        .toList();
+    lines.sort(compareQuality);
+    return lines;
+  }
+
   /// 可下、非预览、有元数据的条目里质量最好的一条；没有就返回 null（不默认勾选）。
   static SniffedMedia? bestOf(Iterable<SniffedMedia> items) {
-    SniffedMedia? best;
-    bool hasMeta(SniffedMedia m) =>
-        (m.resolution != null && m.resolution!.isNotEmpty) ||
-        (m.durationSec != null && m.durationSec! > 0) ||
-        (m.sizeBytes != null && m.sizeBytes! > 0) ||
-        (m.estimatedSizeBytes != null && m.estimatedSizeBytes! > 0) ||
-        (m.bandwidth != null && m.bandwidth! > 0);
-    for (final item in items) {
-      if (!item.downloadable) continue;
-      if (item.looksLikePreview) continue;
-      if (!hasMeta(item)) continue;
-      if (best == null || compareQuality(item, best) < 0) {
-        best = item;
-      }
-    }
-    return best;
+    final lines = linesOf(items);
+    return lines.isEmpty ? null : lines.first;
   }
 
 }

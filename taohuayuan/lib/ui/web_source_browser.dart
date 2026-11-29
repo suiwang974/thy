@@ -28,6 +28,12 @@ import '../source/source_session_policy.dart';
 import 'player_screen.dart';
 import 'sniff_sheet.dart';
 
+/// 批 K-3：只调 viewport、不动站页结构——站还是原来的站，只是按手机
+/// 宽度排版。很多聚合站的 viewport 是按桌面写的，不改它页面永远
+/// 缩成一小条、字小得看不清（他说的“没优化成原网站那种感觉”）。
+const browserViewportJs =
+    "(() => { var m = document.querySelector('meta[name=\"viewport\"]'); if (!m) { m = document.createElement('meta'); m.setAttribute('name', 'viewport'); (document.head || document.documentElement).appendChild(m); } m.setAttribute('content', 'width=device-width, initial-scale=1, viewport-fit=cover'); })();";
+
 /// 内置浏览器（要过验证的源站都在这里打开：Hanime1 / HanimeOne、Niacg、Lianzu11，
 /// 以及搜索页里某个源失败时点状态条进来的其他源）：
 /// App 的纯 HTTP 请求会被 Cloudflare / WAF 拦，真浏览器带 JS，验证能过；
@@ -133,6 +139,38 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   // 上次发给原生会话的地址（去 # 后比较，防同一页反复 navigate）。
   String _nativeUrl = '';
 
+  bool _immersive = false;
+
+  void _injectViewport() {
+    unawaited(
+      _controller.runJavaScript(browserViewportJs).catchError((Object _) {}),
+    );
+  }
+
+  /// 批 K-3：自有沉浸全屏——站里自己的全屏按钮在 WebView 里会卡死
+  /// （webview_flutter 的全屏视频走插件层，站的代码修不了），
+  /// 用咱们自己的：藏 chrome、横屏、沉浸，再点回来。
+  Future<void> _toggleImmersive() async {
+    final next = !_immersive;
+    if (next) {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } else {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.portraitDown,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+    if (!mounted) return;
+    setState(() => _immersive = next);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -165,12 +203,15 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
           // 尽早注入拦截 JS（fetch/XHR 覆盖越早越好；页面还没准备好时会抛错，
           // 忽略，等 onPageFinished 再注一次）。
           unawaited(_injectAdblock().catchError((_) {}));
+          // 批 K-3：viewport 和拦截一起尽早注。
+          _injectViewport();
         },
         onPageFinished: (_) async {
           if (!mounted) return;
           setState(() => _loading = false);
           await _selectionMenu.attach();
           await _injectAdblock();
+          _injectViewport();
           await _sniffVideo();
           // 视频可能是懒加载的：4 秒后再嗅一次。
           await Future.delayed(const Duration(seconds: 4));
@@ -310,6 +351,17 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
       const Duration(seconds: 3),
       (_) => _pollSniff(),
     );
+    // 批 K-3：进浏览器放开四个方向——之前看过视频/短视频后全 App 被锁
+    // 竖屏，浏览器也跟着转不了（他 13:14 “为什么无法横屏观看”）。
+    // 退出时 dispose 还回竖屏。
+    unawaited(
+      SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.portraitDown,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]),
+    );
   }
 
   void _onPlaybackGate() {
@@ -340,6 +392,11 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
 
   @override
   void dispose() {
+    // 批 K-3：退出浏览器把方向锁还回竖屏，不影响别的页面。
+    unawaited(
+      SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]),
+    );
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     ShortsPlaybackGate.playerActive.removeListener(_onPlaybackGate);
     _pollTimer?.cancel();
     // 集成：浏览器关掉就销毁原生会话（MainActivity 侧只停实例、不取消 scope，
@@ -1090,7 +1147,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
       },
       child: Scaffold(
         backgroundColor: Colors.black,
-        appBar: AppBar(
+        appBar: _immersive ? null : AppBar(
           backgroundColor: Colors.black,
           iconTheme: const IconThemeData(color: Colors.white),
           // 上面这个退出按钮：随时直接退出，不走 WebView 历史。
@@ -1151,6 +1208,13 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                 await Future.delayed(const Duration(seconds: 2));
                 await _sniffVideo();
               },
+            ),
+            // 批 K-3：自有沉浸全屏——站里自己的全屏按钮会卡死，点这个：
+            // 藏 AppBar/地址栏/嗅探条、横屏、沉浸，再点回来。
+            IconButton(
+              icon: const Icon(Icons.fullscreen, color: Colors.white),
+              tooltip: '全屏（横屏）',
+              onPressed: _toggleImmersive,
             ),
             // 第 40 条 + 第 53 条：手动嗅探入口常驻（页里有视频却没出嗅探条时点一下）。
             // 嗅不到不再写“列表页没有可播的视频”——这就是视频页，那句话本身是错的；
@@ -1271,11 +1335,16 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
             ),
           ],
         ),
-        body: Column(
+        body: Stack(
+          fit: StackFit.expand,
           children: [
-            // 实现 5：地址栏——输网址直接打开，输词走搜索引擎出结果（像 1DM+ 那样）。
-            Container(
-              color: const Color(0xFF1A1A22),
+            Column(
+              children: [
+                // 实现 5：地址栏——输网址直接打开，输词走搜索引擎出结果（像 1DM+ 那样）。
+                // 批 K-3：沉浸全屏时藏掉地址栏（和 AppBar 一起）。
+                if (!_immersive)
+                  Container(
+                    color: const Color(0xFF1A1A22),
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Row(
                 children: [
@@ -1346,7 +1415,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               ),
             ),
             // 实现 5：全部引擎都打不开时的横幅（已降级打开首条历史地址）。
-            if (_searchUnavailable)
+            if (_searchUnavailable && !_immersive)
               Container(
                 width: double.infinity,
                 color: const Color(0xFF3A2A1A),
@@ -1380,7 +1449,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                 ),
               ),
             // 实现 6：回滚停用横幅——该源嗅探已停，只当浏览器用。
-            if (_sniffDisabled)
+            if (_sniffDisabled && !_immersive)
               Container(
                 width: double.infinity,
                 color: const Color(0xFF3A2A2A),
@@ -1395,7 +1464,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
               ),
             if (_loading)
               const LinearProgressIndicator(color: Colors.pinkAccent),
-            if (_mirrorNote.isNotEmpty)
+            if (_mirrorNote.isNotEmpty && !_immersive)
               Container(
                 width: double.infinity,
                 color: const Color(0xFF2A2A35),
@@ -1418,7 +1487,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
             // 第 34 条：嗅到视频就弹出瘦条（播/下载两个按钮）。
             // 只有 blob、没找到底层地址时只显示条目说明（清单里写明下不了）。
             // 集成：条数与清单走合并清单（原生候选在前）；下载用原生真实请求头。
-            if (_mergedSniffed().isNotEmpty)
+            if (_mergedSniffed().isNotEmpty && !_immersive)
               Container(
                 width: double.infinity,
                 color: const Color(0xFF1F2A1F),
@@ -1483,6 +1552,24 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                       ),
                     ],
                   ],
+                ),
+              ),
+              ],
+            ),
+            // 批 K-3：沉浸全屏的退出按钮（AppBar 已藏掉，这是唯一出口）。
+            if (_immersive)
+              Positioned(
+                top: 12,
+                right: 12,
+                child: Material(
+                  color: Colors.black54,
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    key: const ValueKey('browser-immersive-exit'),
+                    icon: const Icon(Icons.close, color: Colors.white),
+                    tooltip: '退出全屏',
+                    onPressed: _toggleImmersive,
+                  ),
                 ),
               ),
           ],
