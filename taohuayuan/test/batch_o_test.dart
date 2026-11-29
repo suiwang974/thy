@@ -68,6 +68,9 @@ void main() {
             onToggleMute: () => mutedTaps++,
             isMuted: true,
             isLandscape: false,
+            // Q-1 新增必填参数（批 Q 顶栏自藏）：测试里控制条常显。
+            controlsVisible: true,
+            onPointerDown: () {},
             child: const SizedBox.expand(),
           ),
         ),
@@ -91,6 +94,9 @@ void main() {
             onToggleMute: () {},
             isMuted: false,
             isLandscape: false,
+            // Q-1 新增必填参数（批 Q 顶栏自藏）：测试里控制条常显。
+            controlsVisible: true,
+            onPointerDown: () {},
             child: const SizedBox.expand(),
           ),
         ),

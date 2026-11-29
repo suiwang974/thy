@@ -22,6 +22,7 @@ import '../services/page_translator.dart';
 import '../services/browser_page_translator.dart';
 import '../services/external_browser.dart';
 import 'web_selection_menu.dart';
+import 'translation_source_sheet.dart';
 import '../sniffer/native_sniffer_bridge.dart';
 import '../source/source_registry.dart';
 import '../source/source_session_policy.dart';
@@ -232,6 +233,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
           if (AdblockService.instance.isBlockedUrl(
             url,
             firstPartyHost: firstParty,
+            // 批 Q-8：本源关了过滤就不拦导航。
+            sourceId: _sourceId,
           )) {
             return NavigationDecision.prevent;
           }
@@ -671,6 +674,10 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   Future<void> _injectAdblock() async {
     final svc = AdblockService.instance;
     if (!svc.isReady) return;
+    // 批 Q-8：总开关关了、或本源关了过滤，就不注拦截 JS（该源的广告会出来，
+    // 这是它能播的代价）。
+    if (!svc.globalEnabled) return;
+    if (!svc.isVideoSourceEnabled(_sourceId)) return;
     try {
       await _controller.runJavaScript(svc.injectionJs);
     } catch (_) {}
@@ -1022,6 +1029,23 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
         if (selection?.link case final link?) await _openExternal(link);
       case 'translate':
         await _toggleTranslate();
+      case 'translation-source':
+        await _showTranslationSourceSheet();
+      case 'adblock-source':
+        // 批 Q-8：本源广告拦截开/关——关掉后刷新本页（不注拦截 JS、不拦导航），
+        // 该源的广告会出来，这是它能播的代价。
+        final svc = AdblockService.instance;
+        final nowOn = !svc.isVideoSourceEnabled(_sourceId);
+        await svc.setVideoSourceEnabled(_sourceId, nowOn);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              nowOn ? '已打开本源的广告拦截' : '已关掉本源的广告拦截（广告会出来）',
+            ),
+          ),
+        );
+        await _controller.reload();
     }
   }
 
@@ -1046,6 +1070,8 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
       final translator = BrowserPageTranslator(
         runJs: (js) => _controller.runJavaScriptReturningResult(js),
         applyJs: (js) => _controller.runJavaScript(js),
+        // 批 Q-7：长按换源选的源（null = 自动整条链），全 App 共用。
+        onlyProvider: widget.store.preferredTranslationProvider,
       );
       final written = await translator.translatePage();
       if (written == 0) {
@@ -1078,6 +1104,15 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     } else {
       await _controller.reload();
     }
+  }
+
+  /// 批 Q-7：长按 AppBar 翻译按钮换翻译源——单子里哪个源行、哪个不行、
+  /// 为什么不行都写清楚，点哪个就只用哪个翻，选完马上重翻本页。
+  Future<void> _showTranslationSourceSheet() async {
+    final picked = await TranslationSourceSheet.show(context, widget.store);
+    if (!picked || !mounted) return;
+    _translationTracker.clear(_currentUrl);
+    await _maybeTranslate();
   }
 
   String get _cleanPageTitle {
@@ -1183,17 +1218,23 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
             ),
             // 第 35 条 + 任务 10：翻译按钮（默认开，翻成中文；点一下切回原文）。
             // 颜色 + tooltip + 角标三处都明确当前状态，关了就是关了、开了就是开了。
-            IconButton(
-              icon: Badge(
-                isLabelVisible: _translateOn,
-                backgroundColor: Colors.pinkAccent,
-                child: Icon(
-                  Icons.translate,
-                  color: _translateOn ? Colors.pinkAccent : Colors.white70,
+            // 批 Q-7：长按出换源单子（点哪个只用哪个翻，方便逐个测）。
+            GestureDetector(
+              onLongPress: _showTranslationSourceSheet,
+              child: IconButton(
+                icon: Badge(
+                  isLabelVisible: _translateOn,
+                  backgroundColor: Colors.pinkAccent,
+                  child: Icon(
+                    Icons.translate,
+                    color: _translateOn ? Colors.pinkAccent : Colors.white70,
+                  ),
                 ),
+                tooltip: _translateOn
+                    ? '翻译成中文（已开，点一下切回原文；长按换翻译源）'
+                    : '翻译成中文（已关，点一下打开；长按换翻译源）',
+                onPressed: _toggleTranslate,
               ),
-              tooltip: _translateOn ? '翻译成中文（已开，点一下切回原文）' : '翻译成中文（已关，点一下打开）',
-              onPressed: _toggleTranslate,
             ),
             // 任务 11：用系统默认浏览器（1DM）打开当前页；只加入口，不强制跳出。
             IconButton(

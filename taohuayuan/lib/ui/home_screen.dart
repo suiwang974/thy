@@ -242,6 +242,11 @@ class _HomeScreenState extends State<HomeScreen> {
       _shortItems,
       widget.store.disabledSources,
       excludeIds: excludeIds,
+      // 批 Q-6：分区选源——每区只留选中的源（空 = 不过滤，全部）。
+      onlySourcesBySection: {
+        for (final title in homeSectionSources.keys)
+          title: widget.store.sectionSourcesFor(title),
+      },
     );
     final scored = {for (final entry in _ranked) entry.item.id: entry};
     List<ScoredItem> shelf(String title, {bool full = false}) {
@@ -251,6 +256,7 @@ class _HomeScreenState extends State<HomeScreen> {
               title == '短视频区' ? _shortItems : playlist,
               widget.store.disabledSources,
               excludeIds: excludeIds,
+              onlySources: widget.store.sectionSourcesFor(title),
             )
           : displayed[title]!;
       return [
@@ -441,27 +447,46 @@ class _HomeScreenState extends State<HomeScreen> {
             for (final title in homeSectionSources.keys) ...[
               SectionTitle(
                 title,
-                trailing: TextButton(
-                  key: ValueKey('home-more-$title'),
-                  onPressed: () => Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => HomeCategoryScreen(
-                        title: title,
-                        items: shelf(title, full: true),
-                        fetchPages: widget.autoLoad,
-                        webSearch: _webRunner,
-                        store: widget.store,
-                        onOpen: (item, {playlist}) =>
-                            _openSectionItem(title, item, playlist ?? const []),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // 批 Q-6：单开的选源功能——推荐可选全部源，其他分区只列该分区的源。
+                    TextButton(
+                      key: ValueKey('home-pick-sources-$title'),
+                      onPressed: () => _pickSources(title),
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 30),
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
+                      child: const Text('选源'),
                     ),
-                  ),
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 30),
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  child: const Text('查看更多…'),
+                    TextButton(
+                      key: ValueKey('home-more-$title'),
+                      onPressed: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => HomeCategoryScreen(
+                            title: title,
+                            items: shelf(title, full: true),
+                            fetchPages: widget.autoLoad,
+                            webSearch: _webRunner,
+                            store: widget.store,
+                            onOpen: (item, {playlist}) => _openSectionItem(
+                              title,
+                              item,
+                              playlist ?? const [],
+                            ),
+                          ),
+                        ),
+                      ),
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 30),
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text('查看更多…'),
+                    ),
+                  ],
                 ),
               ),
               shelf(title).isEmpty
@@ -483,6 +508,109 @@ class _HomeScreenState extends State<HomeScreen> {
             // 批 N-8：主页分区之间太松垮，底留白 24 → 12。
             const SizedBox(height: 12),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// 批 Q-6：单开的选源功能——推荐可选全部源，其他分区只列该分区的源。
+  /// 选中的源立刻过滤当页列表（存在 Store，跨页保留）；全选/全不选 = 不过滤。
+  Future<void> _pickSources(String title) async {
+    final byId = {for (final s in allSources()) s.id: s.name};
+    // 候选条目：(显示名, 源 id 集合)。推荐按名字合并重复镜像
+    //（hanime1/hanimeone 同名 Hanime，只出一行）；其他分区按分区名单。
+    final entries = <({String label, Set<String> ids})>[];
+    if (title == '推荐') {
+      final byName = <String, Set<String>>{};
+      for (final s in allSources()) {
+        (byName[s.name] ??= {}).add(s.id);
+      }
+      for (final e in byName.entries) {
+        entries.add((label: e.key, ids: e.value));
+      }
+    } else {
+      for (final id in homeSectionSources[title] ?? <String>{}) {
+        entries.add((label: byId[id] ?? id, ids: {id}));
+      }
+    }
+    final allIds = entries.expand((e) => e.ids).toSet();
+    var selected = widget.store.sectionSourcesFor(title);
+    if (selected.isEmpty) selected = allIds;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1C1C1E),
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                title: Text(
+                  '$title · 选择源',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                subtitle: Text(
+                  selected.length >= allIds.length
+                      ? '当前：全部源'
+                      : '当前：${selected.length} 个源',
+                  style: const TextStyle(
+                    color: Colors.white54,
+                    fontSize: 12,
+                  ),
+                ),
+                trailing: TextButton(
+                  onPressed: () async {
+                    await widget.store.setSectionSources(title, {});
+                    setState(() {});
+                    if (sheetContext.mounted) {
+                      Navigator.of(sheetContext).pop();
+                    }
+                  },
+                  child: const Text(
+                    '全部',
+                    style: TextStyle(color: Colors.pinkAccent),
+                  ),
+                ),
+              ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final entry in entries)
+                      CheckboxListTile(
+                        title: Text(
+                          entry.label,
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                        value: entry.ids.every(selected.contains),
+                        activeColor: Colors.pinkAccent,
+                        onChanged: (checked) async {
+                          final next = Set<String>.from(selected);
+                          if (checked == true) {
+                            next.addAll(entry.ids);
+                          } else {
+                            next.removeAll(entry.ids);
+                          }
+                          final toSave =
+                              next.length >= allIds.length || next.isEmpty
+                              ? <String>{}
+                              : next;
+                          await widget.store.setSectionSources(title, toSave);
+                          setSheetState(() {
+                            selected = toSave.isEmpty ? allIds : toSave;
+                          });
+                          setState(() {});
+                        },
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
         ),
       ),
     );

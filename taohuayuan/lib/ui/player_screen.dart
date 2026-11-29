@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:clock/clock.dart';
@@ -26,6 +27,7 @@ import '../sniffer/native_sniffer_bridge.dart';
 import '../source/source_registry.dart';
 import 'author_screen.dart';
 import 'official_player_page.dart';
+import 'translation_source_sheet.dart';
 import 'content_translation.dart';
 import 'download_button.dart';
 import 'search_screen.dart' deferred as search_screen;
@@ -125,6 +127,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // 批 O-2：官方播放器页内视频是不是静音——站默认静音播，顶栏喇叭键
   // 显示当前态；点一下才改（用户点的，不进布局脚本，不破 K-5/I-6）。
   bool _webMuted = true;
+  // 批 Q-1：官方播放器控制条（顶栏 + Q-4 底栏）自动隐藏——3 秒无操作淡出，
+  // 点屏任意处再出现。复用 FullscreenControls（poke(isPlaying: true) 即 3 秒藏条）。
+  late final FullscreenControls _webControls;
+  // 批 Q-2：黑屏加载盖——WebView 盖住直到布局 JS 报 hasPlayer 真；10 秒兜底必揭盖。
+  bool _webPlayerFound = false;
+  Timer? _webPlayerPoll;
+  // 批 Q-4：我们自己的底部 seek 条——只在 JS 摸到 video 时出现。
+  Timer? _webPosPoll;
+  bool _webVideoFound = false;
+  bool _webVideoPaused = true;
+  double _webVideoDuration = 0;
+  double _webVideoPosition = 0;
+  bool _webSeeking = false;
+  bool _webOwnControlsOn = false;
   int _playGeneration = 0;
   String _loadingStep = '正在获取播放地址…';
   // 第 32 条：官方播放器页主框加载失败时的原因（不拿空白页充数）。
@@ -147,6 +163,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   void initState() {
     _fsControls = FullscreenControls(
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+    _webControls = FullscreenControls(
       onChanged: () {
         if (mounted) setState(() {});
       },
@@ -228,8 +249,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _watchdog?.cancel();
     _webDeadline?.cancel();
     // 离开官方播放器就停轮询（轮询只在官方页里跑；切线路/重试直链
-    // 也是离开，漏了会每 3 秒空转一次）。
+    // 也是离开，漏了会每 3 秒空转一次）。批 Q-2/Q-4 的两个轮询也停。
     _embedPoll?.cancel();
+    _webPlayerPoll?.cancel();
+    _webPosPoll?.cancel();
+    _webControls.reset();
     _recordProgress();
     item = StreamResolver.enrich(item);
     final previous = _controller;
@@ -431,6 +455,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _embedOfficial('原生播放器出不来画面（只有声音），已切官方播放器');
         return;
       }
+      // 批 Q-5：5 秒时位置往前走了、有画面尺寸 = 原生真播出来了，
+      // 记一次直链覆盖（静态解析器或钩子都算，本地文件不走这里）。
+      if (v.position > startPosition) {
+        unawaited(widget.store.recordDirectLinkPlayed(_current.source));
+      }
       if (!_userPaused &&
           v.position <= startPosition &&
           v.duration.inSeconds > 0) {
@@ -602,13 +631,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
         (_) => _pollEmbed(paused),
       );
       _webLandscape = false;
+      // 批 Q-3：复用的已暂停官方页也是锁竖屏（不许一歪就横屏）；
+      // 批 Q-2：页里早有播放器，不盖黑屏。
+      _webPlayerFound = true;
+      _webControls.reset();
+      _webControls.poke(isPlaying: true);
       unawaited(
-        SystemChrome.setPreferredOrientations([
-          DeviceOrientation.portraitUp,
-          DeviceOrientation.portraitDown,
-          DeviceOrientation.landscapeLeft,
-          DeviceOrientation.landscapeRight,
-        ]),
+        SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]),
       );
       setState(() {
         _webLoading = false;
@@ -666,6 +695,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
               .runJavaScript(officialPlayerLayoutJs)
               .catchError((Object _) {});
           if (!mounted || !identical(_webController, wc)) return;
+          // 批 Q-3：注入后先按当前方向同步一次（开局竖屏，不拉满）。
+          await _syncWebLandscape(wc);
+          _startWebPlayerPoll(wc);
+          _startWebPosPoll(wc);
           await _sniffEmbed(wc);
           // 批 K-5：20 秒后查一次有没有播放器——一直没出现就别让用户
           // 对着黑框干等，显示“没找到视频播放器”提示条。
@@ -709,6 +742,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
           if (AdblockService.instance.isBlockedUrl(
             req.url,
             firstPartyHost: host,
+            // 批 Q-8：本源关了过滤就不拦导航。
+            sourceId: _current.source,
           )) {
             return NavigationDecision.prevent;
           }
@@ -717,15 +752,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
     _webController = wc;
-    // 批 J-5：官方播放器页允许横屏（手机横过来自动转；旋转按钮强制切换）。
+    // 批 Q-3：开官方播放器默认锁竖屏（手机一歪不自动横屏；横屏只由
+    // 他点顶栏旋转键触发）。批 J-5 的“允许横屏”至此作废。
     _webLandscape = false;
+    _webPlayerFound = false;
+    _webControls.reset();
+    _webControls.poke(isPlaying: true);
     unawaited(
-      SystemChrome.setPreferredOrientations([
-        DeviceOrientation.portraitUp,
-        DeviceOrientation.portraitDown,
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]),
+      SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]),
     );
     // 批 J-3：官方播放器加载至少给 8 秒（慢网下直链尝试吃掉预算后，
     // WebView 只剩两三秒就报超时、灰框转圈看着像打不开）；最多 15 秒，
@@ -760,6 +794,309 @@ class _PlayerScreenState extends State<PlayerScreen> {
           });
         }
       }),
+    );
+  }
+
+  /// 批 Q-1：点屏/点底栏键都算一次操作——控制条重新出现并重新计时 3 秒。
+  /// 注意 FullscreenControls.poke 只改 flag、不回调 onChanged，
+  /// 这里必须自己 setState，否则顶栏/底栏重建不了（批 Q 回归教训）。
+  void _pokeWebControls() {
+    _webControls.poke(isPlaying: true);
+    if (mounted) setState(() {});
+  }
+
+  /// 批 Q-3：把当前横/竖屏状态同步给布局 JS（横屏才拉满 100vh）。
+  Future<void> _syncWebLandscape(WebViewController wc) async {
+    try {
+      await wc.runJavaScript(
+        'window.__thyOfficialLayout && window.__thyOfficialLayout.setLandscape '
+        '? window.__thyOfficialLayout.setLandscape(${_webLandscape ? 'true' : 'false'}) : 0',
+      );
+    } catch (_) {}
+  }
+
+  /// 批 Q-2：黑屏加载盖的轮询——每秒查一次布局 JS 的 hasPlayer()，
+  /// 报真就揭盖；10 轮（约 10 秒）兜底必揭盖（慢站别把他困在黑屏），
+  /// 没找到就顺带立起 _webNoPlayer 横幅。盖子只盖视觉，WebView 在下面照常加载。
+  /// 按轮次计（不用 DateTime 差值——假时间测试里 DateTime 是真时间，
+  /// 差值永远到不了 10 秒）。
+  void _startWebPlayerPoll(WebViewController wc) {
+    _webPlayerPoll?.cancel();
+    var attempts = 0;
+    _webPlayerPoll = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (!mounted || !identical(_webController, wc)) {
+        _webPlayerPoll?.cancel();
+        return;
+      }
+      var found = false;
+      try {
+        final raw = await wc
+            .runJavaScriptReturningResult(
+              'window.__thyOfficialLayout && window.__thyOfficialLayout.hasPlayer ? window.__thyOfficialLayout.hasPlayer() : true',
+            )
+            .timeout(const Duration(seconds: 2));
+        found = raw.toString() == 'true';
+      } catch (_) {
+        found = false;
+      }
+      if (!mounted || !identical(_webController, wc)) return;
+      attempts++;
+      if (found || attempts >= 10) {
+        _webPlayerPoll?.cancel();
+        setState(() {
+          _webPlayerFound = true;
+          if (!found) _webNoPlayer = true;
+        });
+      }
+    });
+  }
+
+  /// 批 Q-4：找页面里的 video（三级：document → #mse → 递归穿 open shadow root），
+  /// 返回 JSON：{found, duration, currentTime, paused}。
+  /// 注意：这是 Dart 侧内联 JS（用户点的才跑），不是布局脚本——
+  /// 布局脚本的 .play()/.muted = 禁字面量约束不管这里。
+  static const _webVideoProbeJs =
+      r'''(function(){
+    function findVideo(root){
+      if(!root || !root.querySelector) return null;
+      var v = root.querySelector('video');
+      if(v) return v;
+      var mse = root.querySelector('#mse');
+      if(mse){ var mv = mse.querySelector('video'); if(mv) return mv; }
+      var els = root.querySelectorAll('*');
+      for(var i=0;i<els.length;i++){
+        var sr = els[i].shadowRoot;
+        if(sr){ var sv = findVideo(sr); if(sv) return sv; }
+      }
+      return null;
+    }
+    var v = findVideo(document);
+    if(!v) return '{"found":false}';
+    return JSON.stringify({found:true,
+      duration: isFinite(v.duration)?v.duration:0,
+      currentTime: isFinite(v.currentTime)?v.currentTime:0,
+      paused: v.paused});
+  })()''';
+
+  /// 批 Q-4：用户点的播放/暂停（只在用户点我们底栏的键时跑）。
+  static const _webVideoToggleJs =
+      r'''(function(){
+    function findVideo(root){
+      if(!root || !root.querySelector) return null;
+      var v = root.querySelector('video');
+      if(v) return v;
+      var mse = root.querySelector('#mse');
+      if(mse){ var mv = mse.querySelector('video'); if(mv) return mv; }
+      var els = root.querySelectorAll('*');
+      for(var i=0;i<els.length;i++){
+        var sr = els[i].shadowRoot;
+        if(sr){ var sv = findVideo(sr); if(sv) return sv; }
+      }
+      return null;
+    }
+    var v = findVideo(document);
+    if(!v) return 'none';
+    if(v.paused){ v.play(); } else { v.pause(); }
+    return v.paused ? 'paused' : 'playing';
+  })()''';
+
+  /// 批 Q-4：我们的条激活时藏站内控制条（防“两个进度条”）——
+  /// 已知播放器的控制条用 CSS 藏，裸 video 摘 controls（记标记以便还原）。
+  static const _webOwnControlsJs =
+      r'''(function(){
+    if(!document.getElementById('thy-own-controls-style')){
+      var s = document.createElement('style');
+      s.id = 'thy-own-controls-style';
+      s.textContent = '[data-thy-own-controls="1"] .vjs-control-bar,' +
+        '[data-thy-own-controls="1"] .plyr__controls,' +
+        '[data-thy-own-controls="1"] .dplayer-controller,' +
+        '[data-thy-own-controls="1"] .jw-controls{display:none!important}';
+      (document.head||document.documentElement).appendChild(s);
+    }
+    document.documentElement.setAttribute('data-thy-own-controls','1');
+    var vs = document.querySelectorAll('video');
+    for(var i=0;i<vs.length;i++){
+      var v = vs[i];
+      if(v.hasAttribute('controls') &&
+          !v.closest('.video-js,.plyr,.dplayer,.jwplayer')){
+        v.setAttribute('data-thy-had-controls','1');
+        v.removeAttribute('controls');
+      }
+    }
+  })()''';
+
+  /// 批 Q-4：还回站内控制条（离开官方页 / video 丢了时）。
+  static const _webRestoreControlsJs =
+      r'''(function(){
+    document.documentElement.removeAttribute('data-thy-own-controls');
+    var vs = document.querySelectorAll('video[data-thy-had-controls]');
+    for(var i=0;i<vs.length;i++){
+      vs[i].setAttribute('controls','');
+      vs[i].removeAttribute('data-thy-had-controls');
+    }
+  })()''';
+
+  /// 批 Q-4：500ms 位置轮询。video 出现了才出我们的底栏；拖动 Slider 时
+  /// 暂停轮询，别跟拇指打架。setState 只在值真的变了时触发（半秒一格），
+  /// 别每 500ms 无脑重建整个播放页。
+  void _startWebPosPoll(WebViewController wc) {
+    _webPosPoll?.cancel();
+    _webPosPoll = Timer.periodic(
+      const Duration(milliseconds: 500),
+      (_) => _pollWebVideo(wc),
+    );
+  }
+
+  Future<void> _pollWebVideo(WebViewController wc) async {
+    if (!mounted || !identical(_webController, wc) || _webSeeking) return;
+    try {
+      final raw = await wc
+          .runJavaScriptReturningResult(_webVideoProbeJs)
+          .timeout(const Duration(seconds: 2));
+      if (!mounted || !identical(_webController, wc) || _webSeeking) return;
+      final parsed = _parseWebVideoProbe(raw);
+      if (parsed == null) return;
+      final found = parsed['found'] as bool? ?? false;
+      if (!found) {
+        if (_webVideoFound || _webOwnControlsOn) {
+          _webOwnControlsOn = false;
+          unawaited(
+            wc.runJavaScript(_webRestoreControlsJs).catchError((Object _) {}),
+          );
+          setState(() => _webVideoFound = false);
+        }
+        return;
+      }
+      final duration = (parsed['duration'] as num?)?.toDouble() ?? 0;
+      final position = (parsed['currentTime'] as num?)?.toDouble() ?? 0;
+      final paused = parsed['paused'] as bool? ?? true;
+      if (!_webOwnControlsOn) {
+        _webOwnControlsOn = true;
+        unawaited(
+          wc.runJavaScript(_webOwnControlsJs).catchError((Object _) {}),
+        );
+      }
+      final positionChanged =
+          (_webVideoPosition - position).abs() >= 0.5 ||
+          (_webVideoDuration - duration).abs() >= 0.5;
+      if (!_webVideoFound ||
+          _webVideoPaused != paused ||
+          positionChanged) {
+        setState(() {
+          _webVideoFound = true;
+          _webVideoPaused = paused;
+          _webVideoDuration = duration;
+          _webVideoPosition = position;
+        });
+      } else {
+        _webVideoFound = true;
+      }
+    } catch (_) {
+      // WebView 刚关掉之类，静默失败，下轮再试。
+    }
+  }
+
+  /// 批 Q-4：解析 probe 返回（webview_flutter 可能套 1–2 层 JSON 字符串）。
+  static Map<String, Object?>? _parseWebVideoProbe(Object? raw) {
+    try {
+      Object? data = raw;
+      if (data is String) {
+        data = jsonDecode(data);
+        if (data is String) data = jsonDecode(data);
+      }
+      if (data is! Map) return null;
+      return Map<String, Object?>.from(data);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 批 Q-4：用户拖 Slider 松手后跳进度（只在用户松手时跑）。
+  Future<void> _seekWebVideo(double seconds) async {
+    final web = _webController;
+    if (web == null) return;
+    try {
+      await web.runJavaScript(
+        '(function(){'
+        'var v=document.querySelector("#mse video")||document.querySelector("video");'
+        'if(!v) return; v.currentTime = $seconds;'
+        '})()',
+      );
+    } catch (_) {}
+  }
+
+  /// 批 Q-4：用户点我们底栏的播放/暂停键。
+  Future<void> _toggleWebVideo() async {
+    final web = _webController;
+    if (web == null) return;
+    try {
+      final result = await web.runJavaScriptReturningResult(_webVideoToggleJs);
+      if (!mounted) return;
+      if (result == 'paused') {
+        setState(() => _webVideoPaused = true);
+      } else if (result == 'playing') {
+        setState(() => _webVideoPaused = false);
+      }
+    } catch (_) {}
+  }
+
+  String _fmtWebTime(double seconds) {
+    if (!seconds.isFinite || seconds < 0) seconds = 0;
+    final total = seconds.round();
+    final m = total ~/ 60;
+    final s = total % 60;
+    return '$m:${s.toString().padLeft(2, '0')}';
+  }
+
+  /// 批 Q-4：我们自己的底部控制条（播放/暂停 + 可拖 Slider + 当前/总时长）。
+  Widget _webBottomBar() {
+    final max = _webVideoDuration > 0 ? _webVideoDuration : 1.0;
+    final value = _webVideoPosition.clamp(0.0, max);
+    return Container(
+      key: const ValueKey('official-bottom-bar'),
+      color: Colors.black54,
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      child: Row(
+        children: [
+          IconButton(
+            key: const ValueKey('official-web-play-pause'),
+            tooltip: _webVideoPaused ? '播放' : '暂停',
+            icon: Icon(
+              _webVideoPaused ? Icons.play_arrow : Icons.pause,
+              color: Colors.white,
+            ),
+            onPressed: () {
+              _pokeWebControls();
+              unawaited(_toggleWebVideo());
+            },
+          ),
+          Expanded(
+            child: Slider(
+              key: const ValueKey('official-web-seek'),
+              value: value,
+              max: max,
+              activeColor: Colors.pinkAccent,
+              inactiveColor: Colors.white24,
+              onChanged: (v) {
+                _pokeWebControls();
+                setState(() {
+                  _webSeeking = true;
+                  _webVideoPosition = v;
+                });
+              },
+              onChangeEnd: (v) {
+                setState(() => _webSeeking = false);
+                unawaited(_seekWebVideo(v));
+              },
+            ),
+          ),
+          Text(
+            '${_fmtWebTime(_webVideoPosition)} / ${_fmtWebTime(_webVideoDuration)}',
+            style: const TextStyle(color: Colors.white, fontSize: 12),
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
     );
   }
 
@@ -1037,6 +1374,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final translator = BrowserPageTranslator(
         runJs: (js) => wc.runJavaScriptReturningResult(js),
         applyJs: (js) => wc.runJavaScript(js),
+        // 批 Q-7：长按换源选的源（null = 自动整条链），全 App 共用。
+        onlyProvider: widget.store.preferredTranslationProvider,
       );
       final written = await translator.translatePage();
       if (!mounted) return;
@@ -1103,6 +1442,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Future<void> _injectAdblock(WebViewController wc) async {
     final svc = AdblockService.instance;
     if (!svc.isReady) return;
+    // 批 Q-8：总开关关了、或本源关了过滤，就不注拦截 JS。
+    if (!svc.globalEnabled) return;
+    if (!svc.isVideoSourceEnabled(_current.source)) return;
     try {
       await wc.runJavaScript(svc.injectionJs);
     } catch (_) {}
@@ -1134,6 +1476,30 @@ class _PlayerScreenState extends State<PlayerScreen> {
       case 'translate':
         _webTranslationTracker.clearAll();
         if (_webController != null) await _translateEmbed(_webController!);
+      case 'translation-source':
+        // 批 Q-7：官方播放器里也能换翻译源（选完马上重翻本页）。
+        final picked = await TranslationSourceSheet.show(
+          context,
+          widget.store,
+        );
+        if (!picked || !mounted) return;
+        _webTranslationTracker.clearAll();
+        if (_webController != null) await _translateEmbed(_webController!);
+      case 'adblock-source':
+        // 批 Q-8：本源广告拦截开/关——关掉后重嵌官方页（不注拦截 JS、不拦导航），
+        // 该源的广告会出来，这是它能播的代价。
+        final svc = AdblockService.instance;
+        final nowOn = !svc.isVideoSourceEnabled(_current.source);
+        await svc.setVideoSourceEnabled(_current.source, nowOn);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              nowOn ? '已打开本源的广告拦截' : '已关掉本源的广告拦截（广告会出来）',
+            ),
+          ),
+        );
+        _embedOfficial('已切换本源广告拦截，正在重新打开官方播放器');
     }
   }
 
@@ -1141,7 +1507,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _closeWeb() {
     final web = _webController;
     _embedPoll?.cancel();
+    _webPlayerPoll?.cancel();
+    _webPosPoll?.cancel();
     _webDeadline?.cancel();
+    _webControls.reset();
+    _webPlayerFound = false;
+    _webVideoFound = false;
+    if (_webOwnControlsOn && web != null) {
+      _webOwnControlsOn = false;
+      unawaited(
+        web.runJavaScript(_webRestoreControlsJs).catchError((Object _) {}),
+      );
+    }
     if (web != null) {
       unawaited(
         web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
@@ -1169,7 +1546,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   /// 批 J-5：官方播放器页的旋转按钮——强制横屏/竖屏各一次，
-  /// 系统自动旋转关着也能转。
+  /// 系统自动旋转关着也能转。批 Q-3：横屏只由他点这颗键触发，
+  /// 切完把方向同步给布局 JS（横屏才拉满 100vh）。
   Future<void> _toggleWebOrientation() async {
     final landscape = !_webLandscape;
     await SystemChrome.setPreferredOrientations(
@@ -1178,6 +1556,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
           : [DeviceOrientation.portraitUp],
     );
     if (mounted) setState(() => _webLandscape = landscape);
+    final web = _webController;
+    if (web != null) await _syncWebLandscape(web);
   }
 
   /// 批 O-2：官方播放器顶栏的喇叭键——站默认静音播，站内静音键又常被
@@ -1369,6 +1749,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void dispose() {
     _playGeneration++;
     _embedPoll?.cancel();
+    _webPlayerPoll?.cancel();
+    _webPosPoll?.cancel();
     _fallback?.cancel();
     _webDeadline?.cancel();
     // 批 L-3：播中升级轮在跑的话停掉它用的原生会话（轮里自己的
@@ -1380,6 +1762,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     ShortsPlaybackGate.setPlayerActive(false);
     StreamResolver.resumeHiddenRunners();
     _fsControls.dispose();
+    _webControls.dispose();
     _watchdog?.cancel();
     _recordProgress();
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
@@ -1407,6 +1790,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
           onToggleMute: _toggleWebMute,
           isMuted: _webMuted,
           isLandscape: _webLandscape,
+          // 批 Q-1：顶栏 3 秒无操作自藏，点屏任意处再出现。
+          controlsVisible: _webControls.visible,
+          onPointerDown: _pokeWebControls,
+          // 批 Q-4：摸到 video 才给底栏，没摸到传 null（不做假条）。
+          bottomBar: _webVideoFound ? _webBottomBar() : null,
           child: _buildVideoArea(null),
         ),
       );
@@ -1504,23 +1892,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
+  /// 批 Q-2：黑屏加载盖可见——官方页在，但播放器还没确认出来、也没报错。
+  bool get _webCoverVisible =>
+      _webController != null && !_webPlayerFound && _webError == null;
+
   Widget _buildVideoArea(VideoPlayerController? c) {
     if (_webController != null) {
       return Column(
         children: [
-          if (_webLoading)
-            LinearProgressIndicator(
-              minHeight: 2,
-              value: _webProgress > 0 ? _webProgress / 100 : null,
-            ),
-          if (_webLoading)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(
-                '正在加载官方播放器… $_webProgress%',
-                style: const TextStyle(color: Colors.white70, fontSize: 12),
-              ),
-            ),
           // 批 K-5：20 秒了还没找到播放器——别让用户对着黑框干等，
           // 明说这是原站页面，给“用浏览器打开”。
           if (_webNoPlayer && !_webLoading && _webError == null)
@@ -1584,12 +1963,42 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       ),
                     ),
                   )
-                : GestureDetector(
-                    onLongPress: _showOfficialSelection,
-                    child: Semantics(
-                      label: _webTranslationNote,
-                      child: WebViewWidget(controller: _webController!),
-                    ),
+                : Stack(
+                    children: [
+                      GestureDetector(
+                        onLongPress: _showOfficialSelection,
+                        child: Semantics(
+                          label: _webTranslationNote,
+                          child: WebViewWidget(controller: _webController!),
+                        ),
+                      ),
+                      // 批 Q-2：黑屏加载盖——盖住整站页面，直到布局 JS 报
+                      // hasPlayer 真（或 10 秒兜底），才淡入播放器。
+                      if (_webCoverVisible)
+                        Positioned.fill(
+                          child: ColoredBox(
+                            color: Colors.black,
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const CircularProgressIndicator(
+                                    color: Colors.pinkAccent,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    '正在打开播放器… $_webProgress%',
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
           ),
         ],

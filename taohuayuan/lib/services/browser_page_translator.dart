@@ -50,11 +50,14 @@ class BrowserPageTranslator {
     required this._runJs,
     required this._applyJs,
     this._client,
+    // 批 Q-7：只用指定源翻（长按换源时用户自己逐个测），null = 自动整条链。
+    this.onlyProvider,
   });
 
   final Future<Object?> Function(String js) _runJs;
   final Future<void> Function(String js) _applyJs;
   final http.Client? _client;
+  final String? onlyProvider;
 
   /// 解析 collectVisibleTextJs 的返回（webview_flutter 可能套 1–2 层 JSON 字符串）。
   static List<PageTextNode> parseCollectedNodes(Object? raw) {
@@ -163,20 +166,26 @@ class BrowserPageTranslator {
 
       final byText = <String, String>{};
       Future<void> translateOneText(String text) async {
+        final log = <TranslationAttempt>[];
         try {
           final translated = await PageTranslator.translateOne(
             text,
             client: httpClient,
+            onlyProvider: onlyProvider,
+            attemptLog: log,
           );
           if (translated.trim().isNotEmpty) {
             byText[text] = translated.trim();
           } else {
             _lastReason ??= '该段所有翻译接口都失败';
+            _lastAttemptLog = log;
           }
         } on PageTranslationException catch (e) {
           _lastReason = e.message;
+          _lastAttemptLog = log;
         } catch (e) {
           _lastReason = e.toString();
+          _lastAttemptLog = log;
         }
       }
 
@@ -192,7 +201,9 @@ class BrowserPageTranslator {
         if (t != null && t.isNotEmpty) writes[n.id] = t;
       }
       if (writes.isEmpty) {
-        throw BrowserTranslationFailure(_lastReason ?? '翻译失败，已保留原文');
+        // 批 Q-7：失败提示带逐源原因（“Bilibili：超时；爱词霸：返回 HTTP 429；…”），
+        // 不再只报一句“全部都失败了”。
+        throw BrowserTranslationFailure(_failureDetail());
       }
       await _applyJs(applyTranslationsJs(writes));
       return writes.length;
@@ -205,4 +216,28 @@ class BrowserPageTranslator {
 
   /// 最近一次多段翻译中记录的原因（供失败提示写清为什么）。
   String? get lastReason => _lastReason;
+
+  /// 批 Q-7：最近一次失败那段的逐源尝试记录。
+  List<TranslationAttempt>? _lastAttemptLog;
+
+  List<TranslationAttempt> get lastAttemptLog =>
+      List.unmodifiable(_lastAttemptLog ?? const <TranslationAttempt>[]);
+
+  /// 批 Q-7：把逐源记录拼成“源：原因；源：原因”；没记录时退回 _lastReason。
+  String _failureDetail() {
+    final log = _lastAttemptLog;
+    if (log != null && log.isNotEmpty) {
+      final failed = log.where((a) => !a.ok).toList();
+      if (failed.isNotEmpty) {
+        return failed
+            .map(
+              (a) =>
+                  '${PageTranslator.providerDisplayName(a.provider)}'
+                  '${a.reason == null ? '失败' : '：${a.reason}'}',
+            )
+            .join('；');
+      }
+    }
+    return _lastReason ?? '翻译失败，已保留原文';
+  }
 }

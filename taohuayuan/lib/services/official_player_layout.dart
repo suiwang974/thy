@@ -8,9 +8,12 @@ const officialPlayerLayoutJs = r'''
   }
   var playerSelectors = '.video-js,.plyr,.dplayer,.jwplayer,.artplayer-app,' +
     '.stui-player__video,.video-player,#video-player,#videoPlayer,#player,' +
-    // 批 N-6a：91hub 这类自绘播放器（Shadow DOM/自定义元素）不在上面 9 个
-    // 选择器里，DOM 里也没有 video——按 class/id 里含 player 兜底找，
+    // 批 N-6a：91hub 这类自绘播放器（xgplayer，#mse 里运行时建真 video）
+    // 不在上面 9 个选择器里——按 class/id 里含 player 兜底找，
     // 否则 hasPlayer() 恒 false、20 秒后误报“没找到播放器”。
+    // （2026-11-29 纠正：91hub 不是 Shadow DOM，HTML 里 "shadow"
+    // 全是 CSS；xgplayer 在 #mse 里建真的 <video>，player() 的
+    // querySelectorAll('video') 本来就能找到，兜底只当保险。）
     '[class*="player" i],[id*="player" i]';
   var focused = false;
   var scheduled = false;
@@ -60,12 +63,20 @@ const officialPlayerLayoutJs = r'''
         'html,body{margin:0!important;padding:0!important;background:#000!important;' +
           'width:100%!important;max-width:none!important}' +
         '[data-thy-player="root"]{width:100%!important;max-width:none!important;' +
-          'min-height:100vh!important;min-height:100dvh!important;' +
           'margin:0!important;padding:0!important;background:#000!important}' +
+        // 批 Q-3：竖屏不拉满——100vh 只在横屏（html 带 data-thy-landscape）
+        // 时生效；竖屏下 video 按自然尺寸，站自己的控制条不被拉变形。
+        'html[data-thy-landscape="1"] [data-thy-player="root"]{' +
+          'min-height:100vh!important;min-height:100dvh!important}' +
         '[data-thy-player="root"] video,[data-thy-player="root"] iframe,' +
         'video[data-thy-player="root"],iframe[data-thy-player="root"]{' +
-          'width:100%!important;height:100vh!important;height:100dvh!important;' +
-          'max-height:none!important;object-fit:contain!important;border:0!important}';
+          'width:100%!important;' +
+          'max-height:none!important;object-fit:contain!important;border:0!important}' +
+        'html[data-thy-landscape="1"] [data-thy-player="root"] video,' +
+        'html[data-thy-landscape="1"] [data-thy-player="root"] iframe,' +
+        'html[data-thy-landscape="1"] video[data-thy-player="root"],' +
+        'html[data-thy-landscape="1"] iframe[data-thy-player="root"]{' +
+          'height:100vh!important;height:100dvh!important}';
       (document.head || document.documentElement).appendChild(style);
     }
     root.setAttribute('data-thy-player', 'root');
@@ -124,6 +135,12 @@ const officialPlayerLayoutJs = r'''
     // 批 K-5：Dart 侧 20 秒后查一次——播放器一直没出现就别让用户
     // 对着黑框干等，显示“没找到视频播放器”提示条。
     hasPlayer: function () { return !!player(); },
+    // 批 Q-3：横屏才满屏。Dart 侧在注入后和每次旋转后调一次；
+    // 竖屏下 root/video 不拉 100vh（自然尺寸）。
+    setLandscape: function (on) {
+      if (on) document.documentElement.setAttribute('data-thy-landscape', '1');
+      else document.documentElement.removeAttribute('data-thy-landscape');
+    },
   };
   focus();
   var attempts = 0;

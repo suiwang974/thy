@@ -9,6 +9,7 @@
 // 翻译失败的地址由 TranslationAttemptTracker 记下来，不再自动重翻，
 // 只有用户手动点翻译按钮才重试。
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -29,6 +30,14 @@ class PageTranslationException implements Exception {
 
   @override
   String toString() => 'PageTranslationException: $message';
+}
+
+/// 批 Q-7：一条翻译源的尝试记录（给长按换源的单子看：哪个源行、哪个不行、为什么）。
+class TranslationAttempt {
+  final String provider;
+  final bool ok;
+  final String? reason;
+  const TranslationAttempt(this.provider, this.ok, [this.reason]);
 }
 
 /// 翻译尝试记录器（纯 Dart，无外部依赖）。
@@ -114,6 +123,34 @@ class PageTranslator {
   static final Map<String, DateTime> _disabledUntil = {};
   static const providerCooldown = Duration(minutes: 2);
 
+  /// 批 Q-7：各源最近一次失败的原因（成功后清掉），长按换源的单子直接读它。
+  static final Map<String, String?> _lastAttemptReason = {};
+
+  /// 批 Q-7：源 id → 单子里显示的名字。
+  static const Map<String, String> providerDisplayNames = {
+    'bilibili': 'Bilibili',
+    'iciba': '爱词霸',
+    'yandex': 'Yandex',
+    'google-gtx': 'Google（gtx）',
+    'google-dict-chrome-ex': 'Google（字典）',
+    'mymemory': 'MyMemory',
+  };
+
+  static String providerDisplayName(String provider) =>
+      providerDisplayNames[provider] ?? provider;
+
+  /// 批 Q-7：某源当前状态（单子每行显示）：冷却中 / 最近失败 N 次 / 可用。
+  static String providerStatus(String provider) {
+    final until = _disabledUntil[provider];
+    if (until != null && until.isAfter(DateTime.now())) return '冷却中';
+    final failures = _providerFailures[provider] ?? 0;
+    if (failures > 0) return '最近失败 $failures 次';
+    return '可用';
+  }
+
+  static String? lastReasonFor(String provider) =>
+      _lastAttemptReason[provider];
+
   @visibleForTesting
   static Set<String> get disabledProviders =>
       Set.unmodifiable(_disabledUntil.keys);
@@ -122,6 +159,7 @@ class PageTranslator {
   static void resetProviderHealthForTesting() {
     _providerFailures.clear();
     _disabledUntil.clear();
+    _lastAttemptReason.clear();
   }
 
   /// 私有构造，禁止外部实例化。
@@ -332,12 +370,19 @@ class PageTranslator {
   /// 200、解析失败）就换下一个；6 个全失败则抛出 [PageTranslationException]。
   /// 失败 3 次的接口冷却 2 分钟不再试（见 _providerFailures/_disabledUntil）。
   ///
+  /// 批 Q-7：[onlyProvider] 只试指定源（长按换源时用户自己逐个测），
+  /// 失败即报该源原因，不静默 fallback；[attemptLog] 记下逐源尝试
+  /// （成功/失败原因/冷却中），调用方拿它拼失败提示——不再只报一句
+  /// “全部都失败了”，哪个源为什么不行都写清楚。
+  ///
   /// 传入 [client] 时复用该客户端且不会关闭它；未传入时内部新建一个，
   /// 用完自动关闭。
   static Future<String> translateOne(
     String text, {
     http.Client? client,
     Set<String> skipProviders = const {},
+    String? onlyProvider,
+    List<TranslationAttempt>? attemptLog,
   }) async {
     final http.Client httpClient = client ?? http.Client();
     final bool ownsClient = client == null;
@@ -355,9 +400,18 @@ class PageTranslator {
         ('mymemory', () => _requestMyMemory(httpClient, text)),
       ];
       for (final (name, attempt) in attempts) {
+        if (onlyProvider != null && name != onlyProvider) continue;
         if (skipProviders.contains(name)) continue;
         final disabledUntil = _disabledUntil[name];
         if (disabledUntil != null && disabledUntil.isAfter(DateTime.now())) {
+          const reason = '冷却中（2 分钟内失败 3 次）';
+          attemptLog?.add(
+            TranslationAttempt(name, false, reason),
+          );
+          _lastAttemptReason[name] = reason;
+          if (onlyProvider != null) {
+            throw PageTranslationException('$onlyProvider 翻译失败：$reason');
+          }
           continue;
         }
         if (disabledUntil != null) {
@@ -367,12 +421,20 @@ class PageTranslator {
         try {
           final translated = await attempt().timeout(providerTimeout);
           _providerFailures.remove(name);
+          _lastAttemptReason[name] = null;
+          attemptLog?.add(TranslationAttempt(name, true));
           return translated;
-        } catch (_) {
+        } catch (e) {
+          final reason = _shortAttemptReason(e);
+          attemptLog?.add(TranslationAttempt(name, false, reason));
+          _lastAttemptReason[name] = reason;
           final failures = (_providerFailures[name] ?? 0) + 1;
           _providerFailures[name] = failures;
           if (failures >= providerFailureLimit) {
             _disabledUntil[name] = DateTime.now().add(providerCooldown);
+          }
+          if (onlyProvider != null) {
+            throw PageTranslationException('$onlyProvider 翻译失败：$reason');
           }
         }
       }
@@ -382,6 +444,14 @@ class PageTranslator {
         httpClient.close();
       }
     }
+  }
+
+  /// 批 Q-7：失败原因缩成一行（超时 / 接口自带原因 / 截断的异常文本）。
+  static String _shortAttemptReason(Object e) {
+    if (e is TimeoutException) return '超时';
+    if (e is PageTranslationException) return e.message;
+    final s = e.toString().replaceAll(RegExp(r'\s+'), ' ');
+    return s.length > 40 ? '${s.substring(0, 40)}…' : s;
   }
 
   /// 批量翻译多条文本。

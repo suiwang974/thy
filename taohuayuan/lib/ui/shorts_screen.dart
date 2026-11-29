@@ -1444,8 +1444,9 @@ class _ShortPageState extends State<_ShortPage>
             if (mounted) await _muteWebVideo(wc);
           }
           // 广告拦截 JS 注入（第 26 条）：官方播放器页里也有广告。
+          // 批 Q-8：总开关关了就不注。
           final svc = AdblockService.instance;
-          if (svc.isReady) {
+          if (svc.isReady && svc.globalEnabled) {
             try {
               await wc.runJavaScript(svc.injectionJs);
             } catch (_) {}

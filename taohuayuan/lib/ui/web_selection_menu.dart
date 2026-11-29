@@ -140,6 +140,26 @@ class WebSelectionMenu {
               title: const Text('翻译本页', style: TextStyle(color: Colors.white)),
               onTap: () => Navigator.pop(ctx, 'translate'),
             ),
+            // 批 Q-7：换翻译源（长按翻译按钮同款单子）——哪个源行、哪个不行、
+            // 为什么不行都在单子里写清楚，点哪个就只用哪个翻。
+            ListTile(
+              leading: const Icon(Icons.tune, color: Colors.pinkAccent),
+              title: const Text('换翻译源…', style: TextStyle(color: Colors.white)),
+              onTap: () => Navigator.pop(ctx, 'translation-source'),
+            ),
+            // 批 Q-8：本源广告拦截开/关——某源反广告拦截、拦了不给看时，
+            // 在这里关掉就能看（广告会出来，这是能播的代价）。
+            ListTile(
+              leading: const Icon(
+                Icons.block,
+                color: Colors.white70,
+              ),
+              title: const Text(
+                '本源广告拦截开/关',
+                style: TextStyle(color: Colors.white),
+              ),
+              onTap: () => Navigator.pop(ctx, 'adblock-source'),
+            ),
             ListTile(
               leading: const Icon(Icons.close, color: Colors.white70),
               title: const Text('关闭', style: TextStyle(color: Colors.white)),

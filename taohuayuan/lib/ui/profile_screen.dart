@@ -114,6 +114,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
         '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
   }
 
+  /// 批 Q-5：已拿到直链的源名（按 id 找名字，找不到就写 id 本身）。
+  List<String> _directLinkNames() {
+    final byId = {for (final s in allSources()) s.id: s.name};
+    final names = widget.store.directLinkSources
+        .map((id) => byId[id] ?? id)
+        .toList()
+      ..sort();
+    return names;
+  }
+
   /// 一区一张卡片：标题 + 说明 + 内容，分区一眼看清。
   Widget _sectionCard({
     required String title,
@@ -380,6 +390,36 @@ class _ProfileScreenState extends State<ProfileScreen> {
               },
             ),
           ),
+          // 批 Q-5：直链覆盖——哪个源在真机上原生播出来过（静态解析器或
+          // 钩子都算），“我的”页显示 X / 20 + 名单。数字靠他日常观看攒出来，
+          // 不是我编的。
+          _sectionCard(
+            title: '直链覆盖',
+            subtitle: '在真机上原生播出来过的源（静态解析器或钩子都算）',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '已拿到 ${widget.store.directLinkSources.length} / 20 个源',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _directLinkNames().isEmpty
+                      ? '还没记到——原生播出来一部就记一个源。'
+                      : _directLinkNames().join('、'),
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 13,
+                  ),
+                ),
+              ],
+            ),
+          ),
           // 广告拦截（第 26 条）：规则来自用户 1DM 备份里的 27 个源（22 个启用）。
           // 更新按源 URL 现拉；上次更新时间与每源状态写清楚，失败的源不藏着。
           // 上限如实说：webview_flutter 没有 shouldInterceptRequest，
@@ -390,6 +430,24 @@ class _ProfileScreenState extends State<ProfileScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // 批 Q-8：总开关（默认开）。关掉后所有站都不拦截、不注拦截 JS。
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    '启用广告拦截',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                  subtitle: const Text(
+                    '关掉后所有站都不拦截；某源单独关走长按菜单“本源广告拦截开/关”',
+                    style: TextStyle(color: Colors.white54),
+                  ),
+                  value: AdblockService.instance.globalEnabled,
+                  activeThumbColor: Colors.pinkAccent,
+                  onChanged: (v) async {
+                    await AdblockService.instance.setGlobalEnabled(v);
+                    setState(() {});
+                  },
+                ),
                 Text(
                   AdblockService.instance.isReady
                       ? '已加载 ${AdblockService.instance.blockedHostCount} 个拦截域名'

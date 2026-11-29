@@ -365,10 +365,15 @@ class SearchService {
   /// 拦，搜了也是误导人的“0 条”）；设了 webSearch，webViewOnly 的源也进来
   /// 走 WebView 搜索。hanime 两个镜像只留首选的 hanimeone.me（另一个由
   /// WebSearchRunner 内部当备选），不搜两份重结果。
+  /// 批 Q-6：按 allSources() 的自然顺序返回，不再把 web 源追加在行尾——
+  /// 之前 Niacg、Lianzu11、Hanime 排在 16 个 chips 后面，用户横滑翻不到，
+  /// 以为“搜索有三个源都没有加进去”。现在 Niacg 第 3、Lianzu11 第 4、
+  /// Hanime（hanimeone）第 6，一眼就看得到。
   List<Source> get sources {
-    final http = _baseSources.where((s) => !s.webViewOnly).toList();
-    if (webSearch == null) return http;
-    return [...http, ...webSearchSources];
+    if (webSearch == null) {
+      return _baseSources.where((s) => !s.webViewOnly).toList();
+    }
+    return _baseSources.where((s) => s.id != 'hanime1').toList();
   }
 
   /// HTTP 能查的源（已启用、且不是 webViewOnly；webSearch 设了时，

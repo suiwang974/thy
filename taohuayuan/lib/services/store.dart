@@ -536,6 +536,75 @@ class Store {
     await _prefs.setBool(_hideWatchedKey, v);
   }
 
+  // ---- 直链覆盖统计（批 Q-5）：哪个源在真机上原生播出来过（静态解析器
+  // 或钩子都算，本地文件不算）。只记源 id，不记片名；“我的”页显示 X / 20。
+  static const _directLinkSourcesKey = 'taohuayuan_direct_link_sources';
+
+  Set<String> get directLinkSources =>
+      _strList(_directLinkSourcesKey).toSet();
+
+  Future<void> recordDirectLinkPlayed(String sourceId) async {
+    if (sourceId.isEmpty) return;
+    final s = directLinkSources;
+    if (s.add(sourceId)) {
+      await _prefs.setStringList(_directLinkSourcesKey, s.toList());
+    }
+  }
+
+  // ---- 分区选源（批 Q-6）：每分区单独记选中的源 id，空 = 不过滤（全部）。
+  // 推荐页可选全部源；国产区只列国产源（kfan2、91hub、lianzu11）。
+  // JSON 存 Map<String, List<String>>，读不到/解析失败当没选过。
+  static const _sectionSourcesKey = 'taohuayuan_section_sources';
+
+  Set<String> sectionSourcesFor(String section) {
+    final raw = _prefs.getString(_sectionSourcesKey);
+    if (raw == null) return <String>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return <String>{};
+      final list = decoded[section];
+      if (list is! List) return <String>{};
+      return list.whereType<String>().toSet();
+    } catch (_) {
+      return <String>{};
+    }
+  }
+
+  Future<void> setSectionSources(String section, Set<String> ids) async {
+    final raw = _prefs.getString(_sectionSourcesKey);
+    Map<String, dynamic> all = {};
+    if (raw != null) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          all = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+    }
+    if (ids.isEmpty) {
+      all.remove(section);
+    } else {
+      all[section] = ids.toList();
+    }
+    await _prefs.setString(_sectionSourcesKey, jsonEncode(all));
+  }
+
+  // ---- 翻译源偏好（批 Q-7）：长按翻译按钮选的源，null = 自动（整条链）。
+  // 单选某源时只试该源，失败即报该源原因，不静默 fallback。
+  static const _preferredTranslationProviderKey =
+      'taohuayuan_translation_provider';
+
+  String? get preferredTranslationProvider =>
+      _prefs.getString(_preferredTranslationProviderKey);
+
+  Future<void> setPreferredTranslationProvider(String? provider) async {
+    if (provider == null) {
+      await _prefs.remove(_preferredTranslationProviderKey);
+    } else {
+      await _prefs.setString(_preferredTranslationProviderKey, provider);
+    }
+  }
+
   // ---- 全局搜索默认引擎（实现 5；默认 Bing，地址栏可切）----
   static const _searchEngineKey = 'taohuayuan_search_engine';
 

@@ -201,6 +201,9 @@ void main() {
             onToggleMute: () {},
             isMuted: true,
             isLandscape: false,
+            // 批 Q-1：顶栏默认可见，点屏回调空实现（本测试只验布局）。
+            controlsVisible: true,
+            onPointerDown: () {},
             child: const SizedBox.expand(key: ValueKey('official-child')),
           ),
         ),

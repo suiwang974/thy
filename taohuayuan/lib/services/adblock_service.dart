@@ -47,6 +47,12 @@ class AdblockService {
   static const _prefsLastUpdated = 'taohuayuan_adblock_updated';
   static const _prefsEnabled = 'taohuayuan_adblock_enabled_sources';
   static const _prefsDisabled = 'taohuayuan_adblock_disabled_sources';
+  // 批 Q-8：总开关（默认开）+ 按视频源关（某源反广告拦截、拦了不给看）。
+  // 注意：上面 _prefsEnabled/_prefsDisabled 管的是过滤规则列表
+  //（EasyList 等），不是视频源——Q-8 的开关另起 key，别混。
+  static const _prefsGlobalEnabled = 'taohuayuan_adblock_global_enabled';
+  static const _prefsDisabledVideoSources =
+      'taohuayuan_adblock_disabled_video_sources';
   static const _hostsFile = 'adblock-hosts.txt';
   static const _autoUpdateInterval = Duration(days: 7);
 
@@ -190,6 +196,47 @@ class AdblockService {
   Set<String> _allowHosts = {};
   List<String> _cosmetic = [];
   bool _ready = false;
+  // 批 Q-8：总开关默认开；关掉的视频源集合（存在 prefs，init 时读进来）。
+  bool _globalEnabled = true;
+  final Set<String> _disabledVideoSources = {};
+
+  bool get globalEnabled => _globalEnabled;
+
+  Future<void> setGlobalEnabled(bool enabled) async {
+    _globalEnabled = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_prefsGlobalEnabled, enabled);
+  }
+
+  /// 某视频源开没开广告过滤（默认开；关了就是该源不拦导航、不注拦截 JS）。
+  bool isVideoSourceEnabled(String sourceId) =>
+      !_disabledVideoSources.contains(sourceId);
+
+  Future<void> setVideoSourceEnabled(String sourceId, bool enabled) async {
+    if (enabled) {
+      _disabledVideoSources.remove(sourceId);
+    } else {
+      _disabledVideoSources.add(sourceId);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+      _prefsDisabledVideoSources,
+      _disabledVideoSources.toList(),
+    );
+  }
+
+  @visibleForTesting
+  void setSwitchesForTesting({
+    bool? globalEnabled,
+    Set<String>? disabledVideoSources,
+  }) {
+    if (globalEnabled != null) _globalEnabled = globalEnabled;
+    if (disabledVideoSources != null) {
+      _disabledVideoSources
+        ..clear()
+        ..addAll(disabledVideoSources);
+    }
+  }
   int _seedHostCount = 0;
   DateTime? _lastUpdated;
   // 每个源上次更新的结果（源名 -> 状态文案），「我的」里显示。
@@ -224,6 +271,11 @@ class AdblockService {
     await _loadCachedUpdate();
     _ready = true;
     final prefs = await SharedPreferences.getInstance();
+    // 批 Q-8：读回总开关 + 按源开关（默认全开）。
+    _globalEnabled = prefs.getBool(_prefsGlobalEnabled) ?? true;
+    _disabledVideoSources
+      ..clear()
+      ..addAll(prefs.getStringList(_prefsDisabledVideoSources) ?? []);
     final ms = prefs.getInt(_prefsLastUpdated) ?? 0;
     _lastUpdated = ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms) : null;
     if (_lastUpdated == null ||
@@ -303,7 +355,9 @@ class AdblockService {
 
   /// 是否拦这个域名（第一方豁免：host 是 firstPartyHost 本身或其子域名就不拦）。
   /// allowHosts（播放器白名单）优先于拦截。
+  /// 批 Q-8：总开关关了就什么都不拦。
   bool isBlockedHost(String host, {String? firstPartyHost}) {
+    if (!_globalEnabled) return false;
     final h = host.toLowerCase().trim();
     if (h.isEmpty) return false;
     if (firstPartyHost != null && firstPartyHost.isNotEmpty) {
@@ -315,7 +369,10 @@ class AdblockService {
   }
 
   /// 是否拦这个 URL（第一方豁免同上；解析不出 host 的不拦）。
-  bool isBlockedUrl(String url, {String? firstPartyHost}) {
+  /// 批 Q-8：传了 sourceId 且该源关了过滤，就不拦（某源反广告拦截时用）。
+  bool isBlockedUrl(String url, {String? firstPartyHost, String? sourceId}) {
+    if (!_globalEnabled) return false;
+    if (sourceId != null && !isVideoSourceEnabled(sourceId)) return false;
     final host = Uri.tryParse(url)?.host ?? '';
     if (host.isEmpty) return false;
     return isBlockedHost(host, firstPartyHost: firstPartyHost);

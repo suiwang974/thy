@@ -6,6 +6,10 @@ import 'package:flutter/material.dart';
 /// 批 J-4：WebView 占满整个屏幕（包括状态栏区域），顶栏改成半透明浮层
 /// 盖在网页上面，不再用 AppBar 把网页往下压——官方播放器要的就是铺满。
 /// 批 J-5：加旋转按钮，手机横过来也能自动横屏。
+/// 批 Q-1：顶栏 3 秒无操作自动淡出（AnimatedOpacity），点屏任意处再出现。
+/// 显隐状态归父级（PlayerScreen 的 _webControls）管，这里只按
+/// [controlsVisible] 画 + 把点屏事件报上去；Listener 只观察指针，
+/// 不进手势竞技场、不抢 WebView 手势。
 class OfficialPlayerPage extends StatelessWidget {
   const OfficialPlayerPage({
     super.key,
@@ -17,6 +21,9 @@ class OfficialPlayerPage extends StatelessWidget {
     required this.onToggleMute,
     required this.isMuted,
     required this.isLandscape,
+    required this.controlsVisible,
+    required this.onPointerDown,
+    this.bottomBar,
   });
   final Widget child;
   final VoidCallback onBack;
@@ -28,6 +35,10 @@ class OfficialPlayerPage extends StatelessWidget {
   final VoidCallback onToggleMute;
   final bool isMuted;
   final bool isLandscape;
+  final bool controlsVisible;
+  final VoidCallback onPointerDown;
+  // 批 Q-4：我们自己的底部 seek 条（有 video 才传，没 video 传 null）。
+  final Widget? bottomBar;
 
   @override
   Widget build(BuildContext context) => PopScope(
@@ -38,72 +49,107 @@ class OfficialPlayerPage extends StatelessWidget {
     child: Scaffold(
       key: const ValueKey('official-player-page'),
       backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          Positioned.fill(
-            child: SafeArea(top: false, bottom: false, child: child),
-          ),
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            child: SafeArea(
-              bottom: false,
-              child: Container(
-                color: Colors.black54,
-                height: 44,
-                child: Row(
-                  children: [
-                    IconButton(
-                      key: const ValueKey('official-player-back'),
-                      tooltip: '返回详情',
-                      icon: const Icon(
-                        Icons.arrow_back,
-                        color: Colors.white,
+      body: Listener(
+        // 批 Q-1：translucent——点空白处（没点中任何子 widget 的地方）
+        // 也要算一次操作、唤出控制条。默认 deferToChild 时点空白处
+        // 根本收不到指针事件，顶栏藏了就再也唤不出来（批 Q 回归教训）。
+        // translucent 不抢手势，WebView 的手势照常走。
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => onPointerDown(),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: SafeArea(top: false, bottom: false, child: child),
+            ),
+            if (bottomBar != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: SafeArea(
+                  top: false,
+                  child: AnimatedOpacity(
+                    opacity: controlsVisible ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 200),
+                    child: IgnorePointer(
+                      ignoring: !controlsVisible,
+                      child: bottomBar,
+                    ),
+                  ),
+                ),
+              ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: SafeArea(
+                bottom: false,
+                child: AnimatedOpacity(
+                  opacity: controlsVisible ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 200),
+                  child: IgnorePointer(
+                    ignoring: !controlsVisible,
+                    child: Container(
+                      color: Colors.black54,
+                      height: 44,
+                      child: Row(
+                        children: [
+                          IconButton(
+                            key: const ValueKey('official-player-back'),
+                            tooltip: '返回详情',
+                            icon: const Icon(
+                              Icons.arrow_back,
+                              color: Colors.white,
+                            ),
+                            onPressed: onBack,
+                          ),
+                          const Spacer(),
+                          IconButton(
+                            key: const ValueKey('official-player-mute'),
+                            tooltip: isMuted ? '取消静音' : '静音',
+                            icon: Icon(
+                              isMuted ? Icons.volume_off : Icons.volume_up,
+                              color: Colors.white,
+                            ),
+                            onPressed: onToggleMute,
+                          ),
+                          IconButton(
+                            key: const ValueKey('official-player-reload'),
+                            tooltip: '刷新',
+                            icon: const Icon(
+                              Icons.refresh,
+                              color: Colors.white,
+                            ),
+                            onPressed: onReload,
+                          ),
+                          IconButton(
+                            key: const ValueKey('official-player-rotate'),
+                            tooltip: isLandscape ? '切回竖屏' : '横屏',
+                            icon: Icon(
+                              isLandscape
+                                  ? Icons.stay_current_portrait
+                                  : Icons.screen_rotation,
+                              color: Colors.white,
+                            ),
+                            onPressed: onToggleRotate,
+                          ),
+                          TextButton(
+                            key: const ValueKey('official-player-retry-direct'),
+                            onPressed: onRetryDirect,
+                            child: const Text(
+                              '重试直链',
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ),
+                        ],
                       ),
-                      onPressed: onBack,
                     ),
-                    const Spacer(),
-                    IconButton(
-                      key: const ValueKey('official-player-mute'),
-                      tooltip: isMuted ? '取消静音' : '静音',
-                      icon: Icon(
-                        isMuted ? Icons.volume_off : Icons.volume_up,
-                        color: Colors.white,
-                      ),
-                      onPressed: onToggleMute,
-                    ),
-                    IconButton(
-                      key: const ValueKey('official-player-reload'),
-                      tooltip: '刷新',
-                      icon: const Icon(Icons.refresh, color: Colors.white),
-                      onPressed: onReload,
-                    ),
-                    IconButton(
-                      key: const ValueKey('official-player-rotate'),
-                      tooltip: isLandscape ? '切回竖屏' : '横屏',
-                      icon: Icon(
-                        isLandscape
-                            ? Icons.stay_current_portrait
-                            : Icons.screen_rotation,
-                        color: Colors.white,
-                      ),
-                      onPressed: onToggleRotate,
-                    ),
-                    TextButton(
-                      key: const ValueKey('official-player-retry-direct'),
-                      onPressed: onRetryDirect,
-                      child: const Text(
-                        '重试直链',
-                        style: TextStyle(color: Colors.white),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     ),
   );

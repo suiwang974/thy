@@ -141,6 +141,10 @@ void main() {
         find.byKey(const ValueKey('official-player-retry-direct')),
         findsOneWidget,
       );
+      // 批 Q-1：顶栏 3 秒无操作自藏——先点一下屏幕唤出控制条，再点刷新。
+      // 点左上角空白处（别点到居中的报错卡片上的“重试官方播放器”按钮）。
+      await tester.tapAt(const Offset(20, 100));
+      await tester.pump();
       await tester.tap(find.byKey(const ValueKey('official-player-reload')));
       await tester.pump();
       expect(web.controllers.length, 2);

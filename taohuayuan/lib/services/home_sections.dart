@@ -47,6 +47,8 @@ List<VideoItem> homeSectionItems(
   int? perSourceCap,
   // 批 L-6：不重复——这些 id 不进本区（首页开关开着时传观看历史 id）。
   Set<String> excludeIds = const {},
+  // 批 Q-6：分区选源——只留这些源的条（空/null = 不过滤，全部）。
+  Set<String>? onlySources,
 }) {
   final seen = _DisplaySeen();
   final kept = <VideoItem>[];
@@ -54,6 +56,11 @@ List<VideoItem> homeSectionItems(
   for (final item in items) {
     if (disabled.contains(item.source)) continue;
     if (excludeIds.contains(item.id)) continue;
+    if (onlySources != null &&
+        onlySources.isNotEmpty &&
+        !onlySources.contains(item.source)) {
+      continue;
+    }
     var eligible =
         section == '推荐' ||
         (section == '短视频区'
@@ -89,6 +96,8 @@ Map<String, List<VideoItem>> homeDisplaySections(
   int limit = 12,
   // 批 L-6：不重复——这些 id 哪个区都不进。
   Set<String> excludeIds = const {},
+  // 批 Q-6：分区选源——每区只留选中的源（空 = 不过滤，全部）。
+  Map<String, Set<String>>? onlySourcesBySection,
 }) {
   final seen = _DisplaySeen();
   return {
@@ -100,6 +109,7 @@ Map<String, List<VideoItem>> homeDisplaySections(
         // 批 N-7a：推荐每源最多 3 条（12 个位置至少 4 个源才填满）。
         perSourceCap: section == '推荐' ? 3 : null,
         excludeIds: excludeIds,
+        onlySources: onlySourcesBySection?[section],
       ).where(seen.add).take(limit).toList(),
   };
 }
