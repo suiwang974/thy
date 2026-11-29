@@ -15,6 +15,12 @@ class VideoItem {
   final int durationSec;
   final String resolution; // 如 '1080p'；在线源多数不提供，空 = 未知。
   final String poster; // 网络 URL，或 ''（无封面也收，显示文字卡）。
+  /// 批 M-1：列表给的小缩略图（有才填，如 xhamster 的 thumbURL）；没有
+  /// 就空着，卡片回落 poster。详情页/原图一律用 poster，不用这个。
+  final String thumbPoster;
+
+  /// 卡片用的封面：有小图用小图，没有回落原图。
+  String get cardPoster => thumbPoster.isNotEmpty ? thumbPoster : poster;
   /// 源站返回的封面宽高比；未提供时沿用列表的 16:9。
   final double coverAspect;
   final String? streamUrl; // 能直接播的 mp4/m3u8 直链（可能为 null：要先解析详情页）。
@@ -47,6 +53,7 @@ class VideoItem {
     this.durationSec = 0,
     this.resolution = '',
     this.poster = '',
+    this.thumbPoster = '',
     this.coverAspect = 16 / 9,
     this.streamUrl,
     this.referer,
@@ -135,6 +142,7 @@ class VideoItem {
     int? durationSec,
     String? resolution,
     String? poster,
+    String? thumbPoster,
     double? coverAspect,
     String? streamUrl,
     String? referer,
@@ -155,6 +163,7 @@ class VideoItem {
     durationSec: durationSec ?? this.durationSec,
     resolution: resolution ?? this.resolution,
     poster: poster ?? this.poster,
+    thumbPoster: thumbPoster ?? this.thumbPoster,
     coverAspect: coverAspect ?? this.coverAspect,
     streamUrl: streamUrl ?? this.streamUrl,
     referer: referer ?? this.referer,
@@ -255,6 +264,7 @@ class VideoItem {
     'durationSec': durationSec,
     'resolution': resolution,
     'poster': poster,
+    'thumbPoster': thumbPoster,
     'coverAspect': coverAspect,
     'streamUrl': streamUrl,
     'referer': referer,
@@ -281,6 +291,7 @@ class VideoItem {
     durationSec: ((j['durationSec'] ?? 0) as num).toInt(),
     resolution: (j['resolution'] ?? '') as String,
     poster: (j['poster'] ?? '') as String,
+    thumbPoster: (j['thumbPoster'] ?? '') as String,
     coverAspect: (j['coverAspect'] as num?)?.toDouble() ?? 16 / 9,
     streamUrl: j['streamUrl'] as String?,
     referer: canonicalSourceUrl(

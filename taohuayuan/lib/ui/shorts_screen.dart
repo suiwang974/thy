@@ -224,6 +224,8 @@ class _ShortsScreenState extends State<ShortsScreen> {
     _feedWebRunner = WebSearchRunner(_feedWebController);
     if (!_searchMode) StreamResolver.attachHiddenRunner(_feedWebRunner);
     widget.store.proxyEnabledListenable.addListener(_onProxyChanged);
+    widget.store.dataSaverListenable.addListener(_onDataSaverChanged);
+    _preloader.dataSaver = widget.store.dataSaver;
     ShortsPlaybackGate.playerActive.addListener(_onPlayerGateChanged);
     _muted = ValueNotifier<bool>(widget.store.shortsMuted);
     if (!widget.visible || ShortsPlaybackGate.playerActive.value) {
@@ -255,6 +257,11 @@ class _ShortsScreenState extends State<ShortsScreen> {
       _continueNearEnd();
     }
     if (mounted) setState(() {});
+  }
+
+  void _onDataSaverChanged() {
+    // 批 M-5：省流量开关变了，预加载器跟着变（开=不预载）。
+    _preloader.dataSaver = widget.store.dataSaver;
   }
 
   void _onProxyChanged() {
@@ -293,6 +300,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     StreamResolver.detachHiddenRunner(_feedWebRunner);
     _feedWebRunner.close();
     widget.store.proxyEnabledListenable.removeListener(_onProxyChanged);
+    widget.store.dataSaverListenable.removeListener(_onDataSaverChanged);
     ShortsPlaybackGate.playerActive.removeListener(_onPlayerGateChanged);
     _preloader.dispose();
     _pageController?.dispose();

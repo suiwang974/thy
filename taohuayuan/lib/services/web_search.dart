@@ -5,6 +5,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../data/sources.dart';
 import '../models/video_item.dart';
+import 'adblock_service.dart';
 import 'sniffer.dart';
 
 /// WebView 内搜索用的回调接口：SearchService 通过它查 webViewOnly 的源，
@@ -463,6 +464,14 @@ class WebSearchRunner implements WebSearchHandler {
         await bounded(() => session.evaluate(_clickAgeGateJs));
         clickedAge = true;
       } else if (html.trim().isNotEmpty && !isChallengeHtml(html) && !ageGate) {
+        // 批 M-4：HTML 已拿到手（解析用的是这个字符串），再把页面里的图
+        // 删掉——隐藏页不需要图，删掉能停掉还在下的缩略图/广告图。
+        // video/audio/source 不动，嗅探不受影响；失败也不影响返回。
+        try {
+          await bounded(
+            () => session.evaluate(AdblockService.stripImagesJs),
+          );
+        } catch (_) {}
         return html;
       }
       if (i + 1 < challengePolls) {

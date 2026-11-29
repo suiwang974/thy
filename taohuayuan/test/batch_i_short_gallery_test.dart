@@ -108,7 +108,7 @@ void main() {
     );
   }
   testWidgets(
-    'I-7 standalone short route continues past empty pages and preloads the next two',
+    'I-7 standalone short route continues past empty pages and preloads the next one',
     (tester) async {
       WebViewPlatform.instance = FakeWebViewPlatform();
       ShortsPlaybackGate.setPlayerActive(false);
@@ -147,7 +147,7 @@ void main() {
       }
       expect(pages, [2, 3, 4]);
       expect(find.byType(PageView), findsOneWidget);
-      expect(native.streams.length, greaterThanOrEqualTo(3));
+      expect(native.streams.length, greaterThanOrEqualTo(2));
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 25));

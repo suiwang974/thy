@@ -1048,7 +1048,10 @@ class XhamsterSource extends Source {
               author: (landing?['name'] ?? '').toString(),
               durationSec: ((v['duration'] ?? 0) as num).toInt(),
               resolution: (v['isUHD'] == true) ? '2160p' : '',
-              poster: (v['thumbURL'] ?? v['imageURL'] ?? '').toString(),
+              poster: (v['imageURL'] ?? v['thumbURL'] ?? '').toString(),
+              // 批 M-1：xhamster 列表同时给了小图 thumbURL 和大图 imageURL，
+              // 卡片只下小图，详情页再下大图。
+              thumbPoster: (v['thumbURL'] ?? '').toString(),
               source: 'xhamster',
               pageUrl: (v['pageURL'] ?? '').toString(),
               views: ((v['views'] ?? 0) as num).toInt(),

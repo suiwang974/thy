@@ -190,6 +190,12 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump();
+      // 批 M-1：_load 多一帧才建出 NetworkImage，第一次请求的失败要再等
+      // 一轮 pump 才进 errorBuilder、把退避计时器排上。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
       // 第一次失败不立刻露重试按钮，先自己重试（1s、2s、4s 退避）。
       expect(find.byKey(const ValueKey('quality-image-retry')), findsNothing);
       expect(client.requests, hasLength(1));
@@ -198,6 +204,10 @@ void main() {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 50)),
         );
+        await tester.pump();
+        // 批 M-1：_load 多一帧才建出图，这次请求的失败要再等一帧才进
+        // errorBuilder、把下一次退避排上；少了这一帧，整条重试链每轮
+        // 都慢一拍、3 轮只跑出 2 次请求。
         await tester.pump();
       }
       expect(client.requests, hasLength(4));
@@ -249,7 +259,15 @@ void main() {
     expect(find.byKey(const ValueKey('quality-image-retry')), findsNothing);
     // 三次重试各等一个 12 秒期限（1s、2s、4s 退避夹在中间），
     // 第四次期限到才露出手动重试。
-    await tester.pump(const Duration(seconds: 1 + 12 + 2 + 12 + 4 + 12));
+    // 批 M-1：一次 pump 到底时 _load 的平台通道回包赶不上计时器，
+    // 必须一段一段 pump、每段给 runAsync 留真时间让 _load 跑完。
+    for (final wait in [1, 12, 2, 12, 4, 12]) {
+      await tester.pump(Duration(seconds: wait));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    }
     expect(find.byKey(const ValueKey('quality-image-retry')), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsNothing);
     await tester.pumpWidget(const SizedBox());

@@ -460,6 +460,23 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     setState(() {});
                   },
                 ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    '省流量',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                  subtitle: const Text(
+                    '开时封面只下小图、短视频不预载、嗅探只在点进分区时做',
+                    style: TextStyle(color: Colors.white54),
+                  ),
+                  value: widget.store.dataSaver,
+                  activeThumbColor: Colors.pinkAccent,
+                  onChanged: (v) async {
+                    await widget.store.setDataSaver(v);
+                    setState(() {});
+                  },
+                ),
                 _quotaSlider(
                   title: '国产源最低占比',
                   value: widget.store.domesticQuotaPercent,
@@ -797,7 +814,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         contentPadding: EdgeInsets.zero,
                         leading: SizedBox(
                           width: 96,
-                          child: PosterThumb(item: v, height: 54),
+                          child: PosterThumb(
+                            item: v,
+                            height: 54,
+                            dataSaver: widget.store.dataSaver,
+                          ),
                         ),
                         title: Text(
                           v.title,

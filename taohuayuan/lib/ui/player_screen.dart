@@ -1792,7 +1792,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     )
                   : ClipRRect(
                       borderRadius: BorderRadius.circular(6),
-                      child: PosterThumb(item: v, width: 112, height: 63),
+                      child: PosterThumb(
+                        item: v,
+                        width: 112,
+                        height: 63,
+                        dataSaver: widget.store.dataSaver,
+                      ),
                     ),
             ),
             const SizedBox(width: 10),

@@ -154,6 +154,18 @@ class StreamResolver {
 
   static final Map<String, ResolvedStream> _cache = {};
 
+  /// 隐藏嗅探拿到的直链，按 pageUrl 记一会话（批 M-3）：播放页 hidden 阶段
+  /// 和短视频 hidden 阶段直接调 resolveViaHidden，绕过了 _resolveBounded
+  /// 的 _cache[item.id]，同一条片反复打开会反复整页嗅探。按 pageUrl 缓存
+  /// 后，同一会话内同一页只嗅一次（不同 id 指向同一页也一样）。签名源不进
+  /// 缓存（地址短时效、绑 IP）。
+  static final Map<String, ResolvedStream> _sniffCache = {};
+
+  static void clearSniffCacheForPage(String? pageUrl) {
+    if (pageUrl == null || pageUrl.isEmpty) return;
+    _sniffCache.remove(pageUrl);
+  }
+
   /// 最近一次解析失败的具体原因（第 29 条：实在下不了要写明原因，
   /// 不要只给一句“下不了”）。resolve() 开始时清掉，失败时由各分支写；
   /// 下载按钮读它显示给用户。
@@ -861,7 +873,10 @@ class StreamResolver {
     bool includeHiddenCapture = true,
     bool forceRefresh = false,
   }) async {
-    if (forceRefresh) clearCacheFor(item.id);
+    if (forceRefresh) {
+      clearCacheFor(item.id);
+      clearSniffCacheForPage(item.pageUrl);
+    }
     try {
       return await _resolveBounded(
         item,
@@ -926,6 +941,9 @@ class StreamResolver {
         !(lease?.isActive ?? true)) {
       return null;
     }
+    // 批 M-3：同一页本会话已嗅过，直接复用，不重下整页。
+    final cached = _sniffCache[page];
+    if (cached != null) return cached;
     final runner = _hiddenRunners.last;
     final generation = ++_captureGeneration;
     void release() {
@@ -948,7 +966,12 @@ class StreamResolver {
         lastFailureReason = '隐藏播放器在 25 秒内没嗅到可播媒体';
         return null;
       }
-      return ResolvedStream(media.url, media.headers);
+      final resolved = ResolvedStream(media.url, media.headers);
+      if (!_signedSources.contains(item.source)) {
+        if (_sniffCache.length > 50) _sniffCache.clear();
+        _sniffCache[page] = resolved;
+      }
+      return resolved;
     } on TimeoutException {
       lastFailureReason = '隐藏播放器嗅流超过 25 秒';
       return null;

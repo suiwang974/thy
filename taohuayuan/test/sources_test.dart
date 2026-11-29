@@ -170,13 +170,17 @@ void main() {
 
   test('xhamster JSON 解析：videoThumbProps 里有真实标题、时长、封面、播放量、作者', () {
     const html = '''
-{"searchResult":{"videoThumbProps":[{"id":23362709,"duration":1208,"created":1685512081,"title":"Surprise Guest","thumbId":36,"pageURL":"https://xhamster.com/videos/xhu72iL","thumbURL":"https://ic-vt-nss.xhcdn.com/a/abc/023/362/709/sfw/hq.36.webp","isUHD":true,"views":1037347,"landing":{"name":"Love Her Feet"}}],"other":{}}}
+{"searchResult":{"videoThumbProps":[{"id":23362709,"duration":1208,"created":1685512081,"title":"Surprise Guest","thumbId":36,"pageURL":"https://xhamster.com/videos/xhu72iL","thumbURL":"https://ic-vt-nss.xhcdn.com/a/abc/023/362/709/sfw/hq.36.webp","imageURL":"https://ic-vt-nss.xhcdn.com/a/abc/023/362/709/sfw/full.36.jpg","isUHD":true,"views":1037347,"landing":{"name":"Love Her Feet"}}],"other":{}}}
 ''';
     final items = XhamsterSource.parseJson(html);
     expect(items.length, 1);
     expect(items[0].title, 'Surprise Guest');
     expect(items[0].durationSec, 1208);
-    expect(items[0].poster, contains('hq.36.webp'));
+    // 批 M-1：列表同时给了小图 thumbURL 和大图 imageURL——poster 用大图
+    // （详情页/原图），thumbPoster 用小图，卡片只下小图。
+    expect(items[0].poster, contains('full.36.jpg'));
+    expect(items[0].thumbPoster, contains('hq.36.webp'));
+    expect(items[0].cardPoster, contains('hq.36.webp'));
     expect(items[0].views, 1037347);
     expect(items[0].author, 'Love Her Feet');
     expect(items[0].resolution, '2160p');

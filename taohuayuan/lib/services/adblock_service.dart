@@ -344,6 +344,13 @@ class AdblockService {
         .map((s) => s.replaceAll("'", "\\'"))
         .map((s) => "$s{display:none!important}")
         .join('\n');
+    // 批 M-4：广告容器直接从 DOM 里删掉（不只是藏起来），顺带把指向广告
+    // 域名的图片/视频/脚本元素删掉——删掉能停掉还在下的广告子资源。
+    // 只删广告域名/广告选择器命中的元素，第一方正文图不动。
+    final sels = _cosmetic
+        .map((s) => s.replaceAll("'", "\\'"))
+        .map((s) => "'$s'")
+        .join(',');
     return '''
 (function(){
 try {
@@ -367,11 +374,16 @@ window.open = function(u){ try { if(u && isBlocked(u)) return null;} catch(e){} 
 var st = document.createElement('style');
 st.textContent = `$css`;
 (document.head || document.documentElement).appendChild(st);
+var sels = [$sels];
 if(window.MutationObserver){
 var hide = function(){
 try {
-document.querySelectorAll('iframe[src]').forEach(function(f){
-if(isBlocked(f.src)) f.remove();
+sels.forEach(function(s){
+try { document.querySelectorAll(s).forEach(function(n){ n.remove(); }); } catch(e){}
+});
+document.querySelectorAll('img[src],video[src],source[src],iframe[src],script[src],link[href]').forEach(function(n){
+var u = n.src || n.href || '';
+if(u && isBlocked(u)) n.remove();
 });
 } catch(e){}
 };
@@ -382,6 +394,30 @@ hide();
 })();
 ''';
   }
+
+  /// 隐藏嗅探页用的删图 JS（批 M-4）：隐藏页只要 HTML，不需要图——列表页
+  /// 几十张缩略图/广告图全下下来是纯浪费。删掉所有 img/picture 元素和
+  /// video 的 poster 属性（正在下的图会被停掉），后加载的图由
+  /// MutationObserver 继续删。video/audio/source 元素不动（嗅探要靠
+  /// 它们找直链），隐藏页的图不分第一方/广告，一律不要。
+  /// 注意：只在 HTML 已拿到手之后跑（WebSearchRunner._fetchHtml 里），
+  /// 解析用的是返回的字符串，不受 DOM 变动影响。
+  static const stripImagesJs = '''
+(function(){
+try {
+function strip(){
+try {
+document.querySelectorAll('img, picture, link[rel="preload"][as="image"]').forEach(function(n){ n.remove(); });
+document.querySelectorAll('video[poster]').forEach(function(v){ v.removeAttribute('poster'); });
+} catch(e){}
+}
+strip();
+if(window.MutationObserver){
+new MutationObserver(strip).observe(document.documentElement, {childList:true, subtree:true});
+}
+} catch(e){}
+})();
+''';
 
   /// 拉取全部启用的源并更新（手动点「更新规则」或启动时过期自动拉）。
   /// 逐源记状态（成功多少条 / 失败原因），失败的源不影响其他源；

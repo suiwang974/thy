@@ -629,6 +629,10 @@ class SearchService {
     int swagMaxPercent = swagSharePercent,
     int shortiesMaxPercent = shortiesSharePercent,
     void Function(String sourceId, String reason)? onSourceSkipped,
+    // 批 M-3：首页刷新默认仍全量（含 webViewOnly）；首页传 false 时跳过
+    // webViewOnly 源——每次刷新都在隐藏 WebView 里整页下一遍，流量大头。
+    // webViewOnly 源等用户点进分区列表页（HomeCategoryScreen）时再嗅。
+    bool includeWebViewSources = true,
   }) async {
     final bySource = <String, List<VideoItem>>{};
     final failed = <Source>[];
@@ -637,8 +641,11 @@ class SearchService {
       sources,
       proxyEnabled: proxyEnabled,
     );
+    final feedSources = includeWebViewSources
+        ? eligibleSources
+        : eligibleSources.where((s) => !s.webViewOnly).toList();
     await Future.wait(
-      eligibleSources.map((s) async {
+      feedSources.map((s) async {
         final sw = Stopwatch()..start();
         SourceResult r;
         try {

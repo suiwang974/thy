@@ -20,6 +20,7 @@ class Store {
   static const _feedCacheTimeKey = 'taohuayuan_feed_cache_time';
   static const _feedRotationKey = 'taohuayuan_feed_rotation';
   static const _proxyEnabledKey = 'taohuayuan_proxy_enabled';
+  static const _dataSaverKey = 'taohuayuan_data_saver';
   static const _domesticQuotaKey = 'taohuayuan_domestic_quota';
   static const _foreignQuotaKey = 'taohuayuan_foreign_quota';
   static const _rule34QuotaKey = 'taohuayuan_rule34_foreign_share';
@@ -32,9 +33,15 @@ class Store {
   Store(this._prefs)
     : proxyEnabledListenable = ValueNotifier<bool>(
         _prefs.getBool(_proxyEnabledKey) ?? false,
+      ),
+      dataSaverListenable = ValueNotifier<bool>(
+        _prefs.getBool(_dataSaverKey) ?? false,
       );
 
   final ValueNotifier<bool> proxyEnabledListenable;
+
+  /// 批 M-5 省流量开关（默认关，持久化；开时封面只下小图、短视频不预载）。
+  final ValueNotifier<bool> dataSaverListenable;
 
   static Future<Store> load() async =>
       Store(await SharedPreferences.getInstance());
@@ -432,6 +439,13 @@ class Store {
   Future<void> setProxyEnabled(bool enabled) async {
     await _prefs.setBool(_proxyEnabledKey, enabled);
     proxyEnabledListenable.value = enabled;
+  }
+
+  bool get dataSaver => _prefs.getBool(_dataSaverKey) ?? false;
+
+  Future<void> setDataSaver(bool enabled) async {
+    await _prefs.setBool(_dataSaverKey, enabled);
+    dataSaverListenable.value = enabled;
   }
 
   int get domesticQuotaPercent => _prefs.getInt(_domesticQuotaKey) ?? 70;

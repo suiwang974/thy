@@ -286,7 +286,11 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
                 ),
                 delegate: SliverChildBuilderDelegate(
                   (_, i) =>
-                      _ShortsSearchCard(item: _items[i], onTap: () => _open(i)),
+                      _ShortsSearchCard(
+                        item: _items[i],
+                        onTap: () => _open(i),
+                        dataSaver: widget.store.dataSaver,
+                      ),
                   childCount: _items.length,
                 ),
               ),
@@ -320,7 +324,12 @@ class _ShortsSearchScreenState extends State<ShortsSearchScreen> {
 class _ShortsSearchCard extends StatelessWidget {
   final VideoItem item;
   final VoidCallback onTap;
-  const _ShortsSearchCard({required this.item, required this.onTap});
+  final bool dataSaver;
+  const _ShortsSearchCard({
+    required this.item,
+    required this.onTap,
+    this.dataSaver = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -337,7 +346,12 @@ class _ShortsSearchCard extends StatelessWidget {
                 : 16 / 9,
             child: Stack(
               children: [
-                Positioned.fill(child: PosterThumb(item: item)),
+                Positioned.fill(
+                  child: PosterThumb(
+                    item: item,
+                    dataSaver: dataSaver,
+                  ),
+                ),
                 Positioned(
                   left: 6,
                   bottom: 6,

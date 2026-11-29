@@ -30,9 +30,10 @@ class ShortsPlaybackGate {
 /// 批次 C 任务 8：有界播放池（抄 Hentai-Park
 /// short_video_playback.dart 的思路，Dart 版）：
 /// - 当前视频优先：take() 永远能拿到一个（没有现成的就现建兜底，不饿死）；
-/// - 后台最多两个并发：一次只预建往后 2 条；
-/// - 预加载 2 + 保留最近 2：滑回来直接播，不用重建；
-/// - 池子硬上限 4 个播放器实例：在建 + 已备好 + 最近看过的，总共不超 4；
+/// - 后台最多两个并发：一次只预建往后 1 条（批 M-2：原来 2 条，每条都
+///   要先把头几秒缓冲好，划得越多下得越多）；
+/// - 预加载 1 + 保留最近 1：滑回来直接播，不用重建；
+/// - 池子硬上限 2 个播放器实例：在建 + 已备好 + 最近看过的，总共不超 2；
 ///   已取消但还没关掉的（在建的 future 还没跑完）也算进去——
 ///   快速滑动时不无限建播放器。
 
@@ -82,14 +83,22 @@ class _PreloadEntry {
 class ShortsPreloader {
   ShortsPreloader({this.builder});
 
-  /// 池子硬上限：播放器实例总数（在建 + 已备好 + 最近看过的）不超 4。
-  static const int maxPooledControllers = 4;
+  /// 池子硬上限：播放器实例总数（在建 + 已备好 + 最近看过的）不超 2。
+  /// 批 M-2：原来 4 个同时备着、每条都要先把头几秒缓冲好，划得越多
+  /// 下得越多；收成 2 个（正在播的 + 往后 1 条）。
+  static const int maxPooledControllers = 2;
 
   /// 一次预建往后几条（后台最多两个并发）。
-  static const int preloadAhead = 2;
+  /// 批 M-2：2→1，只备下一条；省流量开时为 0（见 ShortsPreloader）。
+  static const int preloadAhead = 1;
+
+  /// 批 M-5 省流量：开时不预载（precache 里 ahead 视为 0），滑过去现建。
+  /// 由 ShortsScreen 跟着 Store.dataSaver 同步；默认关。
+  bool dataSaver = false;
 
   /// 保留最近看过几条（滑回来直接播，不用重建）。
-  static const int keepRecent = 2;
+  /// 批 M-2：2→1。
+  static const int keepRecent = 1;
 
   final ShortControllerBuilder? builder;
   Future<PreloadedShort?> _build(VideoItem item, PlaybackLease lease) async {
@@ -132,11 +141,13 @@ class ShortsPreloader {
   /// 池子满了（4 个）就跳过新建——当前条目走 take() 现建兜底，不饿死。
   void precache(List<VideoItem> items, int current) {
     if (_suspended) return;
+    // 批 M-5：省流量开时 ahead=0，一条都不预建。
+    final ahead = dataSaver ? 0 : preloadAhead;
     _windowIds = {
       for (final i in preloadIndices(
         current,
         items.length,
-        ahead: preloadAhead,
+        ahead: ahead,
       ))
         items[i].id,
     };
@@ -158,7 +169,7 @@ class ShortsPreloader {
     for (final i in preloadIndices(
       current,
       items.length,
-      ahead: preloadAhead,
+      ahead: ahead,
     )) {
       final item = items[i];
       if (_ready.containsKey(item.id) ||
@@ -220,8 +231,8 @@ class ShortsPreloader {
   }
 
   /// 页面滑远/销毁时把播放器还回来（不要直接 dispose）：
-  /// 留在“最近看过”里，滑回来直接播。满 2 段就把最老的那段关掉；
-  /// 池子满了也先关最老的，池子总数永不超 4。
+  /// 留在“最近看过”里，滑回来直接播。满 1 段就把最老的那段关掉；
+  /// 池子满了也先关最老的，池子总数永不超 2。
   /// 页面重试直链（流已过期）时别调这个，调 drop()。
   void release(VideoItem item, PreloadedShort short) {
     if (_suspended) {
@@ -236,13 +247,13 @@ class ShortsPreloader {
     // 还回来之前先停播，别让它在后台继续出声。
     unawaited(short.controller.pause());
     _recent[item.id] = short;
-    // 最近看过最多留 2 段，多的关掉最老的。
+    // 最近看过最多留 1 段，多的关掉最老的。
     while (_recent.length > keepRecent) {
       final oldest = _recent.keys.first;
       final gone = _recent.remove(oldest);
       if (gone != null) unawaited(disposeVideoController(gone.controller));
     }
-    // 池子总数硬上限 4：还回来后超了，就关最老的“最近看过”。
+    // 池子总数硬上限 2：还回来后超了，就关最老的“最近看过”。
     while (pooledControllerCount > maxPooledControllers && _recent.isNotEmpty) {
       final oldest = _recent.keys.first;
       final gone = _recent.remove(oldest);

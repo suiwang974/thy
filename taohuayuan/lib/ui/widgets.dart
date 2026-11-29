@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 
 import '../models/gallery_item.dart';
 import '../models/video_item.dart';
+import '../services/cover_disk_cache.dart';
 import '../services/external_browser.dart';
 import '../services/store.dart';
 import 'content_categories.dart';
@@ -45,17 +46,22 @@ List<String> galleryCardBadges(GalleryItem item) {
 }
 
 /// 封面图：网络图；没有封面就显示文字卡（标题 + 来源 + 时长），绝不丢掉这条。
-class PosterThumb extends StatelessWidget {
+class PosterThumb extends StatefulWidget {
   final VideoItem item;
   final double? height;
   final double? width;
   final BoxFit fit;
+
+  /// 批 M-5 省流量：开时只下小图（thumbPoster），没小图显示占位、
+  /// 点一下才下原图（点过后本卡片内记住，不用反复点）。
+  final bool dataSaver;
   const PosterThumb({
     super.key,
     required this.item,
     this.height,
     this.width,
     this.fit = BoxFit.contain,
+    this.dataSaver = false,
   });
 
   /// 封面来源分支（纯函数，供单元测试直接验分支判定，不用真的解码图片）：
@@ -68,28 +74,49 @@ class PosterThumb extends StatelessWidget {
   }
 
   @override
+  State<PosterThumb> createState() => _PosterThumbState();
+}
+
+class _PosterThumbState extends State<PosterThumb> {
+  bool _showOriginal = false;
+
+  @override
+  void didUpdateWidget(covariant PosterThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 列表滚动复用时换了条目，点过原图的状态要清掉，别串到下一条。
+    if (oldWidget.item != widget.item) _showOriginal = false;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final poster = item.poster;
+    final item = widget.item;
+    // 批 M-1：卡片只下小图（有 thumbPoster 用小图，没有回落 poster）。
+    // 批 M-5：省流量开时只用小图——没小图就先不下图，显示占位，
+    // 点一下才下原图；点过后（_showOriginal）按正常走。
+    final thumbOnly = widget.dataSaver && !_showOriginal;
+    final poster = thumbOnly
+        ? (item.thumbPoster.isNotEmpty ? item.thumbPoster : '')
+        : item.cardPoster;
     final pixelWidth =
-        ((width ?? MediaQuery.sizeOf(context).width) *
+        ((widget.width ?? MediaQuery.sizeOf(context).width) *
                 MediaQuery.devicePixelRatioOf(context))
             .round()
             .clamp(1, 4096);
     Widget child;
-    final kind = posterKind(poster);
+    final kind = PosterThumb.posterKind(poster);
     if (kind == 'asset') {
       child = Image.asset(
         poster,
-        width: width,
-        height: height,
-        fit: fit,
+        width: widget.width,
+        height: widget.height,
+        fit: widget.fit,
         errorBuilder: (_, _, _) => _textCard(context),
       );
     } else if (kind == 'http') {
       child = QualityImage(
         url: poster,
         cacheWidth: pixelWidth,
-        fit: fit,
+        fit: widget.fit,
         headers: {
           if ((item.referer ?? item.pageUrl ?? '').isNotEmpty)
             'Referer': item.referer ?? item.pageUrl!,
@@ -98,10 +125,17 @@ class PosterThumb extends StatelessWidget {
     } else if (kind == 'file') {
       child = Image.file(
         File(poster),
-        width: width,
-        height: height,
-        fit: fit,
+        width: widget.width,
+        height: widget.height,
+        fit: widget.fit,
         errorBuilder: (_, _, _) => _textCard(context),
+      );
+    } else if (thumbOnly && item.poster.isNotEmpty) {
+      // 省流量、没小图、有原图地址：占位，点一下才下原图。
+      // 里层 GestureDetector 吃掉这次点击，不触发外层卡片的打开详情。
+      child = GestureDetector(
+        onTap: () => setState(() => _showOriginal = true),
+        child: _tapToLoadCard(context),
       );
     } else {
       child = _textCard(context);
@@ -109,17 +143,41 @@ class PosterThumb extends StatelessWidget {
     return ClipRRect(
       borderRadius: BorderRadius.circular(10),
       child: Container(
-        width: width,
-        height: height,
+        width: widget.width,
+        height: widget.height,
         color: const Color(0xFF2A2A35),
         child: child,
       ),
     );
   }
 
+  Widget _tapToLoadCard(BuildContext context) => Container(
+    width: widget.width,
+    height: widget.height,
+    color: const Color(0xFF2A2A35),
+    child: const Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.image_outlined,
+            color: Colors.white38,
+            size: 20,
+            semanticLabel: '暂无封面',
+          ),
+          SizedBox(height: 4),
+          Text(
+            '点一下加载原图',
+            style: TextStyle(color: Colors.white38, fontSize: 11),
+          ),
+        ],
+      ),
+    ),
+  );
+
   Widget _textCard(BuildContext context) => Container(
-    width: width,
-    height: height,
+    width: widget.width,
+    height: widget.height,
     color: const Color(0xFF2A2A35),
     child: const Center(
       child: Icon(
@@ -251,7 +309,12 @@ class VideoCard extends StatelessWidget {
             child: Stack(
               children: [
                 Positioned.fill(
-                  child: PosterThumb(item: item, fit: BoxFit.cover),
+                  child: PosterThumb(
+                    item: item,
+                    fit: BoxFit.cover,
+                    // 批 M-5：省流量开时只下小图。
+                    dataSaver: store.dataSaver,
+                  ),
                 ),
                 if (videoCardBadges(item).isNotEmpty)
                   Positioned(
@@ -812,6 +875,13 @@ class _QualityImageState extends State<QualityImage> {
   bool _autoRetryScheduled = false;
   ImageProvider? _provider;
 
+  /// 批 M-1：磁盘缓存命中的本地文件；_loading 时先显示占位，_useNetwork
+  /// 为真时缓存不可用、走老路 NetworkImage。
+  File? _file;
+  bool _loading = true;
+  bool _useNetwork = false;
+  int _loadToken = 0;
+
   /// 批 J-2：失败先自己重试（最多 3 次、1s/2s/4s 退避），实在不行才
   /// 露出手动重试按钮——卡片图不能一失败就一直占位/一直挂着重试。
   static const _maxAutoRetries = 3;
@@ -821,6 +891,7 @@ class _QualityImageState extends State<QualityImage> {
   void initState() {
     super.initState();
     _startDeadline();
+    _load();
   }
 
   @override
@@ -835,6 +906,42 @@ class _QualityImageState extends State<QualityImage> {
       _autoRetryScheduled = false;
       _retry++;
       _startDeadline();
+      _load();
+    }
+  }
+
+  /// 批 M-1：先问磁盘缓存。命中直接读本地文件；服务可用但没下到按失败
+  /// 走；缓存不可用（测试环境、权限问题）改走 NetworkImage 老路。
+  Future<void> _load() async {
+    final token = ++_loadToken;
+    _loading = true;
+    _file = null;
+    _useNetwork = false;
+    final fetch =
+        await CoverDiskCache.instance.getFile(widget.url, widget.headers);
+    if (!mounted || token != _loadToken) return;
+    setState(() {
+      _loading = false;
+      if (fetch.serviceUp) {
+        _file = fetch.file;
+        if (fetch.file == null) _handleFailure();
+      } else {
+        _useNetwork = true;
+      }
+    });
+  }
+
+  /// 网络失败和磁盘取图失败共用的失败处理：12 秒期限和 errorBuilder 都走
+  /// 这里——能重试就排退避重试，耗尽了就露手动重试按钮。
+  void _handleFailure() {
+    _deadline?.cancel();
+    if (_attempts < _maxAutoRetries && !_autoRetryScheduled) {
+      _autoRetryScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scheduleAutoRetry();
+      });
+    } else {
+      _timedOut = true;
     }
   }
 
@@ -869,6 +976,9 @@ class _QualityImageState extends State<QualityImage> {
     // Evict the exact resized provider, including headers, before re-fetching.
     // Evicting only NetworkImage leaves a failed ResizeImage cache entry alive.
     await _provider?.evict();
+    // 批 M-1：磁盘坏文件不在这里删——evict 要走平台通道拿目录，在重试的
+    // 关键路径上会多拖一拍；坏文件在 Image.file 报错时（_errorBuilder）
+    // 就删，走到这里时已经没了。
     _retrying = false;
     if (!mounted) return;
     setState(() {
@@ -877,6 +987,7 @@ class _QualityImageState extends State<QualityImage> {
       _retry++;
       _startDeadline();
     });
+    unawaited(_load());
   }
 
   Widget _retryButton() => Center(
@@ -901,46 +1012,67 @@ class _QualityImageState extends State<QualityImage> {
                 MediaQuery.devicePixelRatioOf(context))
             .round()
             .clamp(1, 4096);
+    if (_timedOut) return _retryButton();
+    if (_loading) return _spinner();
+    final file = _file;
+    if (file != null) {
+      // 批 M-1：磁盘缓存命中，读本地文件，不再下。
+      return Image.file(
+        file,
+        key: ValueKey('${widget.url}:$_retry'),
+        cacheWidth: width,
+        fit: widget.fit,
+        frameBuilder: _frameBuilder,
+        errorBuilder: _errorBuilder,
+      );
+    }
+    if (!_useNetwork) {
+      // 服务可用但这次没下到：不走 NetworkImage 再下一遍，等退避重试
+      // （耗尽时上面已返回重试按钮）。
+      return _spinner();
+    }
+    // 缓存不可用时走老路 NetworkImage。
     final provider = _provider = ResizeImage.resizeIfNeeded(
       width,
       null,
       NetworkImage(widget.url, headers: widget.headers),
     );
-    if (_timedOut) return _retryButton();
     return Image(
       image: provider,
       key: ValueKey('${widget.url}:$_retry'),
       fit: widget.fit,
-      frameBuilder: (context, child, frame, synchronous) {
-        if (frame != null || synchronous) _deadline?.cancel();
-        return frame == null && !synchronous
-            ? widget.placeholder ??
-                  const Center(
-                    child: SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  )
-            : child;
-      },
-      errorBuilder: (context, error, stack) {
-        _deadline?.cancel();
-        if (_attempts < _maxAutoRetries && !_autoRetryScheduled) {
-          _autoRetryScheduled = true;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) _scheduleAutoRetry();
-          });
-          return widget.placeholder ??
-              const Center(
-                child: SizedBox.square(
-                  dimension: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              );
-        }
-        return _retryButton();
-      },
+      frameBuilder: _frameBuilder,
+      errorBuilder: _errorBuilder,
     );
+  }
+
+  Widget _spinner() =>
+      widget.placeholder ??
+      const Center(
+        child: SizedBox.square(
+          dimension: 18,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
+
+  Widget _frameBuilder(
+    BuildContext context,
+    Widget child,
+    int? frame,
+    bool synchronous,
+  ) {
+    if (frame != null || synchronous) _deadline?.cancel();
+    return frame == null && !synchronous ? _spinner() : child;
+  }
+
+  Widget _errorBuilder(BuildContext context, Object error, StackTrace? stack) {
+    // 批 M-1：本地文件坏了（解码失败）先把它从磁盘删掉，下次 _load 才会
+    // 重新下；不删的话重试一直命中同一份坏文件。
+    if (_file != null) {
+      unawaited(CoverDiskCache.instance.evict(widget.url));
+    }
+    _handleFailure();
+    return _timedOut ? _retryButton() : _spinner();
   }
 
   @override

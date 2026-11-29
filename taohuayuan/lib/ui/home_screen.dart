@@ -163,6 +163,9 @@ class _HomeScreenState extends State<HomeScreen> {
     var gotAny = false;
     final feed = await svc.homeFeed(
       rotation: rotation,
+      // 批 M-3：首页刷新不再全量嗅探 webViewOnly 源（niacg/lianzu11/hanime），
+      // 用户点进分区列表页（查看更多）时 HomeCategoryScreen 再嗅。
+      includeWebViewSources: false,
       proxyEnabled: widget.store.proxyEnabled,
       domesticQuotaPercent: widget.store.domesticQuotaPercent,
       foreignQuotaPercent: widget.store.foreignQuotaPercent,

@@ -54,15 +54,15 @@ void main() {
     final calls = <String, int>{};
     final preloader = ShortsPreloader(builder: fakeBuilder(calls));
     final items = [item('a'), item('b'), item('c'), item('d')];
-    preloader.precache(items, 0); // 只建 b、c
-    expect(calls.keys.toSet(), {'b', 'c'});
+    preloader.precache(items, 0); // 批 M-2：preloadAhead 2→1，只建 b
+    expect(calls.keys.toSet(), {'b'});
     // 页面来拿 b：等的是预加载那个 Future，建造只算一次。
     final got = await preloader.take(item('b'));
     expect(got, isNotNull);
     expect(calls['b'], 1);
     await got!.controller.dispose();
-    // c 还在缓存里等接手。
-    expect(preloader.readyCount, 1);
+    // b 已被接手，缓存里没有现成的；c 没建过，拿它要现建。
+    expect(preloader.readyCount, 0);
     final gotC = await preloader.take(item('c'));
     expect(gotC, isNotNull);
     expect(calls['c'], 1);
@@ -87,13 +87,13 @@ void main() {
     final calls = <String, int>{};
     final preloader = ShortsPreloader(builder: fakeBuilder(calls));
     final items = [item('a'), item('b'), item('c'), item('d'), item('e'), item('f'), item('g')];
-    preloader.precache(items, 0); // 建 b、c
+    preloader.precache(items, 0); // 批 M-2：只建 b
     await Future<void>.delayed(Duration.zero);
     await Future<void>.delayed(Duration.zero);
-    expect(preloader.readyCount, 2);
-    preloader.precache(items, 4); // 窗口移到 f、g，b、c 释放
+    expect(preloader.readyCount, 1);
+    preloader.precache(items, 4); // 窗口移到 f，b 释放
     expect(preloader.readyCount, 0);
-    expect(calls.keys.toSet(), {'b', 'c', 'f', 'g'});
+    expect(calls.keys.toSet(), {'b', 'f'});
     final again = await preloader.take(item('b'));
     expect(calls['b'], 2); // b 被释放过，再拿重新建
     await again!.controller.dispose();
@@ -116,19 +116,19 @@ void main() {
     final calls = <String, int>{};
     final preloader = ShortsPreloader(builder: fakeBuilder(calls));
     final items = [item('a'), item('b'), item('c')];
-    preloader.precache(items, 0);
+    preloader.precache(items, 0); // 批 M-2：只建 b
     await Future<void>.delayed(Duration.zero);
     await Future<void>.delayed(Duration.zero);
-    expect(preloader.readyCount, 2);
-    preloader.drop('b');
     expect(preloader.readyCount, 1);
+    preloader.drop('b');
+    expect(preloader.readyCount, 0);
     final b = await preloader.take(item('b'));
     expect(calls['b'], 2);
     await b!.controller.dispose();
     preloader.reset();
     expect(preloader.readyCount, 0);
     final c = await preloader.take(item('c'));
-    expect(calls['c'], 2);
+    expect(calls['c'], 1);
     await c!.controller.dispose();
     preloader.dispose();
   });
@@ -145,11 +145,11 @@ void main() {
       expect(
         preloader.pooledControllerCount,
         lessThanOrEqualTo(ShortsPreloader.maxPooledControllers),
-        reason: '滑到第 $current 段时池子超了 4 个',
+        reason: '滑到第 $current 段时池子超了 2 个',
       );
     }
-    expect(ShortsPreloader.maxPooledControllers, 4);
-    // 建造全部落定后，池子还是不超 4。
+    expect(ShortsPreloader.maxPooledControllers, 2);
+    // 建造全部落定后，池子还是不超 2。
     await Future<void>.delayed(Duration.zero);
     await Future<void>.delayed(Duration.zero);
     await Future<void>.delayed(Duration.zero);
@@ -160,7 +160,7 @@ void main() {
     preloader.dispose();
   });
 
-  test('批次 C 任务 8：保留最近 2 段，滑回来直接拿同一台，不重建', () async {
+  test('批 M-2：保留最近 1 段，滑回来直接拿同一台，不重建', () async {
     final calls = <String, int>{};
     final preloader = ShortsPreloader(builder: fakeBuilder(calls));
     final a = await preloader.take(item('a'));
@@ -168,17 +168,22 @@ void main() {
     // 页面滑远，把播放器还回来（不要直接 dispose）。
     preloader.release(item('a'), a!);
     preloader.release(item('b'), b!);
-    expect(preloader.recentCount, 2);
-    // 滑回来：拿到的就是刚才那台，不重建。
-    final backA = await preloader.take(item('a'));
-    expect(identical(backA!.controller, a.controller), isTrue);
-    expect(calls['a'], 1);
-    await backA.controller.dispose();
-    await b.controller.dispose();
+    // 批 M-2：keepRecent 2→1，只留最后还回来的 b，a 已被关掉。
+    expect(preloader.recentCount, 1);
+    // 滑回 b：拿到的就是刚才那台，不重建。
+    final backB = await preloader.take(item('b'));
+    expect(identical(backB!.controller, b.controller), isTrue);
+    expect(calls['b'], 1);
+    // a 已被关掉：再拿要重新建。
+    final againA = await preloader.take(item('a'));
+    expect(calls['a'], 2);
+    expect(identical(againA!.controller, a.controller), isFalse);
+    await backB.controller.dispose();
+    await againA.controller.dispose();
     preloader.dispose();
   });
 
-  test('批次 C 任务 8：最近看过只留 2 段，第 3 段还回来时最老的那段被关掉', () async {
+  test('批 M-2：最近看过只留 1 段，第 2 段还回来时最老的那段被关掉', () async {
     final calls = <String, int>{};
     final preloader = ShortsPreloader(builder: fakeBuilder(calls));
     final a = await preloader.take(item('a'));
@@ -187,17 +192,20 @@ void main() {
     preloader.release(item('a'), a!);
     preloader.release(item('b'), b!);
     preloader.release(item('c'), c!);
-    expect(preloader.recentCount, 2);
-    // a 是最老的，已被关掉：再拿要重新建。
+    expect(preloader.recentCount, 1);
+    // a、b 都是最老的，已被关掉：再拿要重新建。
     final againA = await preloader.take(item('a'));
     expect(calls['a'], 2);
     expect(identical(againA!.controller, a.controller), isFalse);
-    // b、c 还在：拿回来的是同一台。
-    final backB = await preloader.take(item('b'));
-    expect(identical(backB!.controller, b.controller), isTrue);
+    final againB = await preloader.take(item('b'));
+    expect(calls['b'], 2);
+    expect(identical(againB!.controller, b.controller), isFalse);
+    // c 还在：拿回来的是同一台。
+    final backC = await preloader.take(item('c'));
+    expect(identical(backC!.controller, c.controller), isTrue);
     await againA.controller.dispose();
-    await backB.controller.dispose();
-    await c.controller.dispose();
+    await againB.controller.dispose();
+    await backC.controller.dispose();
     preloader.dispose();
   });
 
