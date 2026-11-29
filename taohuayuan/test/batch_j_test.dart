@@ -50,7 +50,7 @@ void main() {
     });
   });
 
-  testWidgets('J-1 video card cover is taller than square at three columns', (
+  testWidgets('J-1 video card cover is taller than square at two columns', (
     tester,
   ) async {
     _phone(tester);
@@ -78,13 +78,14 @@ void main() {
       find.byKey(const ValueKey('video-card-image')),
     );
     expect(ratio.aspectRatio, 0.8);
-    expect(ContentCardLayout.columns(390), 3);
-    expect(ContentCardLayout.width(390), closeTo((390 - 20 - 12) / 3, 0.01));
+    // 批 N-8：手机上视频卡片 3 列 → 2 列（他 17:08 主页截图亲口定）。
+    expect(ContentCardLayout.columns(390), 2);
+    expect(ContentCardLayout.width(390), closeTo((390 - 20 - 6) / 2, 0.01));
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('J-1 three-column shelf height fits the taller cover', (
+  testWidgets('J-1 two-column shelf height fits the taller cover', (
     tester,
   ) async {
     _phone(tester);

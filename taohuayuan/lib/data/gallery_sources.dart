@@ -1140,26 +1140,21 @@ class YandereGallerySource extends GallerySource {
     );
   }
 
+  /// 批 N-1：看图页用的图地址——detail 里已经有 file_url（原图），直接用它；
+  /// 没有原图时回落封面。绝不能再拿预览图文件名当帖子 id 去查（旧 resolvePage
+  /// 的做法：`id:<预览文件名>.jpg` 永远查不到，恒回落预览图，阅读器永远低清、
+  /// 还多发一次无用的 post.json 请求）。
+  static String chapterImageUrl(GalleryItem item) =>
+      item.originalUrl.isNotEmpty ? item.originalUrl : item.cover;
+
   @override
   Future<List<GalleryPage>> chapter(String id, String chapterId) async {
     final d = await detail(id);
-    return [GalleryPage(url: d.item.cover)];
+    return [GalleryPage(url: chapterImageUrl(d.item))];
   }
 
-  @override
-  Future<String> resolvePage(GalleryPage page) async {
-    // detail 返回的 cover 是预览图；原图要再查一次 file_url。
-    final data = await _getJson(
-      '$_base/post.json?tags=${Uri.encodeQueryComponent('id:${page.url.split('/').last}')}&limit=1',
-      referer: '$_base/',
-    );
-    if (data is List && data.isNotEmpty) {
-      final p = data[0] as Map<String, dynamic>;
-      final original = (p['file_url'] ?? p['jpeg_url'] ?? '') as String;
-      if (original.isNotEmpty) return original;
-    }
-    return page.url;
-  }
+  // 批 N-1：删掉旧 resolvePage 覆写——基类默认就是 return page.url，
+  // chapter() 给的已经是原图，不用再查一次。
 }
 
 /// ---------- Danbooru：JSON API ----------

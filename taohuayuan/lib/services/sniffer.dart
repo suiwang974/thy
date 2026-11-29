@@ -287,6 +287,27 @@ class SniffedMedia {
     return lines.isEmpty ? null : lines.first;
   }
 
+  /// 官方播放器里嗅到直链时能不能自动切回原生（批 N-6b）：
+  /// 只切 mp4/webm 这类原生直接能播的文件；m3u8/ts/blob 不自动切——原生常
+  /// 播不了（token/Referer/过期），切过去就闪回报错屏。同一页只自动切一次：
+  /// `_play` 每次都把 `_webSwitchedUrl` 置 null，单靠 URL 守卫防不住循环。
+  static bool shouldAutoSwitch(
+    SniffedMedia? best, {
+    String? currentStreamUrl,
+    String? switchedUrl,
+    String? switchedPage,
+    String? pageUrl,
+  }) {
+    if (best == null || best.url.isEmpty) return false;
+    if (best.kind != 'mp4' && best.kind != 'webm') return false;
+    if (best.url == currentStreamUrl) return false;
+    if (best.url == switchedUrl) return false;
+    if (switchedPage != null && pageUrl != null && switchedPage == pageUrl) {
+      return false;
+    }
+    return true;
+  }
+
 }
 
 /// 嗅探诊断（第 53 条）：嗅不到时写明到底查了什么、为什么没嗅到，

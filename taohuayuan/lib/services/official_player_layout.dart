@@ -7,7 +7,11 @@ const officialPlayerLayoutJs = r'''
     return;
   }
   var playerSelectors = '.video-js,.plyr,.dplayer,.jwplayer,.artplayer-app,' +
-    '.stui-player__video,.video-player,#video-player,#videoPlayer,#player';
+    '.stui-player__video,.video-player,#video-player,#videoPlayer,#player,' +
+    // 批 N-6a：91hub 这类自绘播放器（Shadow DOM/自定义元素）不在上面 9 个
+    // 选择器里，DOM 里也没有 video——按 class/id 里含 player 兜底找，
+    // 否则 hasPlayer() 恒 false、20 秒后误报“没找到播放器”。
+    '[class*="player" i],[id*="player" i]';
   var focused = false;
   var scheduled = false;
   function player() {
@@ -40,7 +44,14 @@ const officialPlayerLayoutJs = r'''
     if (document.fullscreenElement || document.webkitFullscreenElement) return;
     var media = player();
     if (!media) return;
-    var root = media.closest(playerSelectors) || media;
+    // 批 N-6a：root 永不取裸 video。kfan2 的自绘播放器不在 playerSelectors
+    // 里，closest() 为空时旧代码 root 就是 video 本身，随后 walk-up 循环把
+    // video 每一层祖先的全部兄弟元素打上 hidden——自绘播放键、控制条恰好是
+    // video 的兄弟元素，全被藏掉，黑屏上什么都点不到。改成取 video 的父容器：
+    // 播放键和控制条在父容器里面，藏父容器的兄弟是安全的。
+    var root = media.closest(playerSelectors) ||
+        (media.tagName === 'VIDEO' && media.parentElement &&
+            media.parentElement !== document.body ? media.parentElement : media);
     if (!document.getElementById('thy-official-player-style')) {
       var style = document.createElement('style');
       style.id = 'thy-official-player-style';
@@ -87,6 +98,10 @@ const officialPlayerLayoutJs = r'''
       video.setAttribute('controls', '');
       video.setAttribute('playsinline', '');
     });
+    // 批 N-6a 修正（2026-11-29）：这里不许替用户点播。K-5/I-6 的规矩是
+    // 布局脚本绝不替用户点播、不改静音/自动播放——kfan2 黑屏的根因是播放键
+    // 被藏掉，不是没人点播；root 修好后播放键露出来，用户自己点。之前加的
+    // 一次性点播已删（全量测试 K-5/I-6 因此挂了 2 条）。
     if (!focused) {
       focused = true;
       root.scrollIntoView({block: 'start', inline: 'nearest', behavior: 'instant'});

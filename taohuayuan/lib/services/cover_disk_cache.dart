@@ -111,21 +111,55 @@ class CoverDiskCache {
   }
 
   /// 真实下载（可被 fetchOverride 替换，见上）。
+  /// 批 N-2：跟随重定向——HttpClient 默认不跟，图床回 301/302 就算失败。
   Future<Uint8List?> _download(Uri url, Map<String, String> headers) async {
     final override = fetchOverride;
     if (override != null) return override(url, headers);
     final client = debugNetworkImageHttpClientProvider?.call() ?? HttpClient();
     try {
-      final req = await client.getUrl(url);
-      headers.forEach(req.headers.set);
-      final res = await req.close().timeout(const Duration(seconds: 30));
-      if (res.statusCode != 200) return null;
-      return await res
-          .fold<BytesBuilder>(BytesBuilder(), (b, d) => b..add(d))
-          .timeout(const Duration(seconds: 30))
-          .then((b) => b.takeBytes());
+      var current = url;
+      for (var hop = 0; hop <= _maxRedirects; hop++) {
+        final req = await client.getUrl(current);
+        headers.forEach(req.headers.set);
+        final res = await req.close().timeout(const Duration(seconds: 30));
+        // 批 N-2：只有重定向状态码才读 Location 头——测试用的假 HttpClient
+        // 没实现 headers，先读会抛 NoSuchMethodError。
+        if (const {301, 302, 303, 307, 308}.contains(res.statusCode)) {
+          final next = redirectTarget(
+            res.statusCode,
+            res.headers.value('location'),
+            current,
+          );
+          if (next != null) {
+            await res.drain<void>();
+            current = next;
+            continue;
+          }
+          return null;
+        }
+        if (res.statusCode != 200) return null;
+        return await res
+            .fold<BytesBuilder>(BytesBuilder(), (b, d) => b..add(d))
+            .timeout(const Duration(seconds: 30))
+            .then((b) => b.takeBytes());
+      }
+      return null; // 跳数超上限。
     } finally {
       client.close();
+    }
+  }
+
+  /// 批 N-2：最多跟 5 跳重定向。
+  static const int _maxRedirects = 5;
+
+  /// 批 N-2：重定向目标（纯函数，供单测）。非重定向状态码或无 Location 返回 null。
+  static Uri? redirectTarget(int statusCode, String? location, Uri current) {
+    if (!const {301, 302, 303, 307, 308}.contains(statusCode)) return null;
+    if (location == null || location.isEmpty) return null;
+    try {
+      return current.resolve(location);
+    } catch (_) {
+      return null;
     }
   }
 

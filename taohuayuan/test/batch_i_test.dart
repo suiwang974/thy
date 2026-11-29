@@ -164,8 +164,10 @@ void main() {
     expect(sections.values.every((v) => v.isNotEmpty), isTrue);
     final ids = sections.values.expand((v) => v).map((v) => v.id).toList();
     expect(ids.toSet(), hasLength(ids.length));
-    expect(sections['推荐'], hasLength(12));
-    expect(sections['3D区']!.first.id, '3d12');
+    // 批 N-7a：推荐每源上限 3。夹具只有 3 个源（niacg/lianzu11/eporner），
+    // 12 个位置只填满 9 条（3+3+3）；被截掉的 3d3 起仍能进 3D 区。
+    expect(sections['推荐'], hasLength(9));
+    expect(sections['3D区']!.first.id, '3d3');
   });
   testWidgets('I-1 tiny plain corner text, title favorites below pictures', (
     tester,
@@ -289,7 +291,7 @@ void main() {
   for (final width in [320.0, 390.0, 480.0]) {
     for (final scale in [1.0, 1.4]) {
       testWidgets(
-        'I-2 three full columns at $width, text scale $scale; scrolling',
+        'I-2 two full columns at $width, text scale $scale; scrolling',
         (tester) async {
           await phone(tester, width: width);
           final local = await store();
@@ -325,9 +327,10 @@ void main() {
           final a = tester.getRect(images.at(0)),
               b = tester.getRect(images.at(1)),
               c = tester.getRect(images.at(2));
+          // 批 N-8：两列。a/b 同行，c 是下一行首张；行尾卡贴右沿、间距 6。
           expect(a.top, b.top);
-          expect(b.top, c.top);
-          expect(c.right, lessThanOrEqualTo(width - 9));
+          expect(c.top, greaterThan(b.top));
+          expect(b.right, lessThanOrEqualTo(width - 9));
           expect(b.left - a.right, closeTo(6, .01));
           expect(a.height, closeTo(a.width / 0.8, .01));
           expect(tester.takeException(), isNull);
@@ -349,9 +352,14 @@ void main() {
   ) async {
     await phone(tester);
     final local = await store();
-    await local.saveFeedCache(
-      List.generate(48, (i) => video('home$i', source: 'kfan2', tags: ['COS'])),
-    );
+    // 批 N-7a：推荐每源上限 3，单源夹具只能填满 3 张卡、横栏滑不动。
+    // 改成 4 个源各 12 条，推荐 3×4=12 张卡，横滑和“无重复”都照旧验。
+    await local.saveFeedCache([
+      ...List.generate(12, (i) => video('kfan$i', source: 'kfan2', tags: ['COS'])),
+      ...List.generate(12, (i) => video('hub$i', source: '91hub', tags: ['COS'])),
+      ...List.generate(12, (i) => video('ep$i', source: 'eporner', tags: ['COS'])),
+      ...List.generate(12, (i) => video('r34$i', source: 'rule34videos', tags: ['COS'])),
+    ]);
     final key = GlobalKey();
     await tester.pumpWidget(
       RepaintBoundary(
@@ -365,7 +373,8 @@ void main() {
     final shelf = find.byKey(const ValueKey('home-shelf-推荐'));
     final cards = find.descendant(of: shelf, matching: find.byType(VideoCard));
     final rects = List.generate(3, (i) => tester.getRect(cards.at(i)));
-    expect(rects[2].right, lessThanOrEqualTo(380));
+    // 批 N-8：两列，390 宽一屏只露 2 张卡（第 3 张在右沿外）。
+    expect(rects[1].right, lessThanOrEqualTo(380));
     expect(rects[1].left - rects[0].right, closeTo(6, .01));
     final firstId = tester.widget<VideoCard>(cards.first).item.id;
     await capture(tester, key, 'home');

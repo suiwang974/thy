@@ -3,25 +3,21 @@ import 'shorts_feed.dart';
 
 const homeSectionSources = <String, Set<String>>{
   '推荐': {},
+  // 批 N-7b：名单里只留 App 里真实存在的源。iwara/hentaihaven/gamcore、
+  // porn91/drama91/cool18/cosplaytele/chub、jable/missav/supjav/av123/
+  // ixxx/thumbzilla/tubesafari 在 Hentai-Park 插件里有、App 没接，写进来
+  // 也匹配不到任何视频（等批 G 接）；tikporn 已注册、niacg 存在，都保留。
   '3D区': {
     'rule34videos',
     'redgifs',
     'kfan2',
     '91hub',
     'niacg',
-    'iwara',
-    'hentaihaven',
-    'gamcore',
   },
   '国产区': {
     'kfan2',
     '91hub',
     'lianzu11',
-    'porn91',
-    'drama91',
-    'cool18',
-    'cosplaytele',
-    'chub',
   },
   '外国区': {
     'eporner',
@@ -29,13 +25,6 @@ const homeSectionSources = <String, Set<String>>{
     'xvideos',
     'xhamster',
     'spankbang',
-    'jable',
-    'missav',
-    'supjav',
-    'av123',
-    'ixxx',
-    'thumbzilla',
-    'tubesafari',
     'tikporn',
   },
   '短视频区': shortStreamSourceIds,
@@ -44,18 +33,32 @@ const homeSectionSources = <String, Set<String>>{
 List<VideoItem> homeSectionItems(
   String section,
   Iterable<VideoItem> items,
-  Set<String> disabled,
-) {
+  Set<String> disabled, {
+  // 批 N-7a：推荐每源上限（默认不限）。国产配额 70% 但信息流里国产只有
+  // kfan2+91hub 能出片（niacg/lianzu11 为省流量被排除），不限源的话推荐
+  // 前 12 条全被他俩占。被截掉的条不进本区返回列表 → 外层跨区 seen 没记
+  // 它 → 仍能进 3D 区/国产区/外国区。
+  int? perSourceCap,
+}) {
   final seen = _DisplaySeen();
-  return items.where((item) {
-    if (disabled.contains(item.source)) return false;
+  final kept = <VideoItem>[];
+  final perSource = <String, int>{};
+  for (final item in items) {
+    if (disabled.contains(item.source)) continue;
     final eligible =
         section == '推荐' ||
         (section == '短视频区'
             ? isVerticalShort(item)
             : (homeSectionSources[section]?.contains(item.source) ?? false));
-    return eligible && seen.add(item);
-  }).toList();
+    if (!eligible || !seen.add(item)) continue;
+    if (perSourceCap != null) {
+      final count = (perSource[item.source] ?? 0) + 1;
+      if (count > perSourceCap) continue;
+      perSource[item.source] = count;
+    }
+    kept.add(item);
+  }
+  return kept;
 }
 
 /// Reserve only cards actually rendered on the home shelves. More/list pages
@@ -73,6 +76,8 @@ Map<String, List<VideoItem>> homeDisplaySections(
         section,
         section == '短视频区' ? shorts : ranked,
         disabled,
+        // 批 N-7a：推荐每源最多 3 条（12 个位置至少 4 个源才填满）。
+        perSourceCap: section == '推荐' ? 3 : null,
       ).where(seen.add).take(limit).toList(),
   };
 }

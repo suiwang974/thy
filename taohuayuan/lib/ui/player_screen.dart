@@ -110,6 +110,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // 批 K-5：官方播放器轮询里嗅到直链就切原生——已试过失败的地址不再切，
   // 避免切过去播不了又回来死循环。换一条视频时 _play 里清掉。
   String? _webSwitchedUrl;
+  // 批 N-6b：这一页已经自动切过一次原生（的 pageUrl）。`_play` 每次都把
+  // `_webSwitchedUrl` 置 null，单靠 URL 守卫防不住“官方→原生失败→回官方→
+  // 再切”的循环；按页记一次，同一页永不再自动切。新片才重置（见 _play）。
+  String? _webAutoSwitchedPage;
   // 批 K-5：20 秒后仍没找到播放器时的提示条（不要静默黑框）。
   bool _webNoPlayer = false;
   // 第 54 条：详情页附加信息（标签/点赞率/相关视频），打开后异步拉一次；
@@ -234,6 +238,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (isNewVideo) _lineCandidates = [];
       _webError = null;
       _webSwitchedUrl = null;
+      if (isNewVideo) _webAutoSwitchedPage = null;
       _webNoPlayer = false;
       _extras = null;
     });
@@ -713,15 +718,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
             setState(() => _lineCandidates = [..._lineCandidates, ...fresh]);
           }
         }
-        // 批 K-5：官方播放器里嗅到可播直链就切回原生播放器（Hentai-Park
-        // 的法子：候选线路挨个试，单条失败不直接报错）。bestOf 已排除
-        // 预览/下不了的、要求有分辨率/时长/大小/码率任一元数据。
+        // 批 N-6b：官方播放器里嗅到可播直链才切回原生（Hentai-Park
+        // 的法子：候选线路挨个试，单条失败不直接报错）。只切 mp4/webm；
+        // m3u8/ts/blob 不自动切（原生常播不了，切过去就闪回），留在
+        // `_lineCandidates` 里给用户手动点线路；同一页只自动切一次。
         final best = SniffedMedia.bestOf(result.items);
-        if (best != null &&
-            best.url.isNotEmpty &&
-            best.url != _currentStreamUrl &&
-            best.url != _webSwitchedUrl) {
-          _webSwitchedUrl = best.url;
+        if (SniffedMedia.shouldAutoSwitch(
+          best,
+          currentStreamUrl: _currentStreamUrl,
+          switchedUrl: _webSwitchedUrl,
+          switchedPage: _webAutoSwitchedPage,
+          pageUrl: _current.pageUrl,
+        )) {
+          _webSwitchedUrl = best!.url;
+          _webAutoSwitchedPage = _current.pageUrl;
           _embedPoll?.cancel();
           _webDeadline?.cancel();
           final wc2 = _webController;

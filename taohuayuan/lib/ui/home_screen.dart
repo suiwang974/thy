@@ -401,7 +401,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       section: title,
                     ),
             ],
-            const SizedBox(height: 24),
+            // 批 N-8：主页分区之间太松垮，底留白 24 → 12。
+            const SizedBox(height: 12),
           ],
         ),
       ),

@@ -217,6 +217,29 @@ class _ShortsScreenState extends State<ShortsScreen> {
   bool _refreshing = false;
   bool _proxyRefreshPending = false;
 
+  // 批 N-5：横屏刷态——整个短视频流横过来，上下滑继续换下一条，不用先缩回竖屏。
+  // 方向锁是全局的，PageView 照常垂直滑动；退出时恢复竖屏。
+  bool _feedLandscape = false;
+
+  /// 批 N-5：进横屏刷（转横屏 + 沉浸，藏顶部标签栏）。
+  Future<void> _enterFeedLandscape() async {
+    await SystemChrome.setPreferredOrientations([
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    if (!mounted) return;
+    setState(() => _feedLandscape = true);
+  }
+
+  /// 批 N-5：出横屏刷，回竖屏。
+  Future<void> _exitFeedLandscape() async {
+    await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (!mounted) return;
+    setState(() => _feedLandscape = false);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -701,6 +724,9 @@ class _ShortsScreenState extends State<ShortsScreen> {
             currentPage: _currentPage,
             muted: _muted,
             preloader: _preloader,
+            // 批 N-5：横屏刷态下放给条目（药丸进横屏刷、横屏态下药丸隐藏）。
+            feedLandscape: _feedLandscape,
+            onEnterFeedLandscape: _enterFeedLandscape,
             onNext: () {
               final next = _currentPage.value + 1;
               if (next >= items.length) {
@@ -733,12 +759,29 @@ class _ShortsScreenState extends State<ShortsScreen> {
                     ),
             ),
           ),
+        // 批 N-5：横屏刷的退出按钮（右上角，和 _webLandscape 的退出按钮同款）。
+        if (_feedLandscape)
+          Positioned(
+            top: 12,
+            right: 12,
+            child: Material(
+              color: Colors.transparent,
+              child: IconButton(
+                key: const ValueKey('feed-landscape-exit'),
+                icon: const Icon(Icons.close, color: Colors.white),
+                tooltip: '退出横屏',
+                onPressed: _exitFeedLandscape,
+              ),
+            ),
+          ),
         // 第 48 条：顶上三个标签（推荐 / 最新 / 最热门），各记各的位置。
-        Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
-          child: SafeArea(
+        // 批 N-5：横屏刷时藏掉（沉浸式刷，只留右上角退出）。
+        if (!_feedLandscape)
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: SafeArea(
             child: Container(
               padding: const EdgeInsets.only(top: 6, bottom: 10),
               decoration: const BoxDecoration(
@@ -857,6 +900,9 @@ class _ShortPage extends StatefulWidget {
   final bool tabVisible;
   final ValueNotifier<int> currentPage;
   final ValueNotifier<bool> muted;
+  // 批 N-5：feed 级横屏刷态——药丸点一下进横屏刷，横屏态下药丸不再出现。
+  final bool feedLandscape;
+  final VoidCallback? onEnterFeedLandscape;
   // 第 66 条：真预加载器——_init 先拿它建好的播放器，滑过去直接播。
   final ShortsPreloader preloader;
   final VoidCallback? onNext;
@@ -870,6 +916,8 @@ class _ShortPage extends StatefulWidget {
     required this.currentPage,
     required this.muted,
     required this.preloader,
+    this.feedLandscape = false,
+    this.onEnterFeedLandscape,
     this.onNext,
   });
 
@@ -1594,14 +1642,34 @@ class _ShortPageState extends State<_ShortPage>
         ),
       ),
     );
+    // 批 N-5：横屏刷态下关对话框回横屏，不回竖屏。
+    if (widget.feedLandscape) {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      return;
+    }
     await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
   /// 批 K-4：网页版短视频横屏的退出（和 _fullscreen 的网页分支配对）。
   Future<void> _exitWebLandscape() async {
-    await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    // 批 N-5：横屏刷态下退出单条网页横屏，回横屏不回竖屏。
+    if (widget.feedLandscape) {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } else {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     if (!mounted) return;
     setState(() => _webLandscape = false);
   }
@@ -2055,18 +2123,22 @@ class _ShortPageState extends State<_ShortPage>
           // 批 K-4：横片（16:9 这类）在竖屏里永远铺不满，出“横屏看”药丸
           // 直达横屏全屏；竖片不显示。Hentai-Park 的法子是流里只进竖片，
           // 咱们流里混了横片，只能靠横着播解决。
+          // 批 N-5：药丸现在进的是横屏刷（整个流横过来、上下滑继续换条），
+          // 不再是单条全屏对话框；横屏态下药丸不再出现。
           if (c != null &&
               c.value.isInitialized &&
               c.value.aspectRatio > 1.1 &&
               _webController == null &&
-              !_webLandscape)
+              !_webLandscape &&
+              !widget.feedLandscape)
             Positioned(
               left: 0,
               right: 0,
               bottom: 220,
               child: Center(
                 child: GestureDetector(
-                  onTap: _fullscreen,
+                  onTap:
+                      widget.onEnterFeedLandscape ?? _fullscreen,
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
@@ -2126,8 +2198,9 @@ class _ShortPageState extends State<_ShortPage>
                     color: Colors.white,
                     size: 30,
                   ),
-                  tooltip: '去黑边（2倍）',
-                  onPressed: () => setState(() => _zoom = 2.0),
+                  // 批 N-4：放大镜是切换，不是单向放大——点一下 2 倍，再点一下还原。
+                  tooltip: _zoom >= 1.5 ? '还原原尺寸' : '去黑边（2倍）',
+                  onPressed: () => setState(() => _zoom = toggleShortsZoom(_zoom)),
                 ),
                 const SizedBox(height: 8),
                 IconButton(
@@ -2380,8 +2453,9 @@ class _FullscreenShortsState extends State<_FullscreenShorts> {
                     ),
                     IconButton(
                       icon: const Icon(Icons.zoom_in, color: Colors.white),
-                      tooltip: '去黑边（2倍）',
-                      onPressed: () => setState(() => _zoom = 2.0),
+                      // 批 N-4：同主播——放大镜是切换，点一下 2 倍，再点一下还原。
+                      tooltip: _zoom >= 1.5 ? '还原原尺寸' : '去黑边（2倍）',
+                      onPressed: () => setState(() => _zoom = toggleShortsZoom(_zoom)),
                     ),
                     IconButton(
                       icon: const Icon(Icons.close, color: Colors.white),

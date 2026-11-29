@@ -192,8 +192,9 @@ class _PosterThumbState extends State<PosterThumb> {
 
 /// Shared video card: tall high-resolution cover, corner text only,
 /// then a two-line title with favorite, tags and compact metadata.
-/// 批 J-1：封面从正方形改成 0.8 竖版，和图集卡片一致——三列不变的前提下
+/// 批 J-1：封面从正方形改成 0.8 竖版，和图集卡片一致（当时三列）——
 /// 预览图再放大一圈（119x119 → 119x149），标题区不加高。
+/// 批 N-8：三列改两列（他 17:08 主页截图亲口定：预览图要大、布局紧凑）。
 class VideoCard extends StatelessWidget {
   final VideoItem item;
   final VoidCallback onTap;
@@ -427,7 +428,8 @@ class SectionTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 6, 10, 3),
+      // 批 N-8：分区标题上下留白收紧（6/3 → 4/2），主页别那么松垮。
+      padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -826,17 +828,20 @@ class _ImageLikes extends StatelessWidget {
       _CoverText('❤ ${count > 0 ? count : '—'}');
 }
 
-/// One geometry for shelves and category grids; three complete phone columns.
+/// One geometry for shelves and category grids; two complete phone columns.
 abstract final class ContentCardLayout {
   static const inset = 10.0;
   static const gap = 6.0;
-  static int columns(double width) => width >= 700 ? (width / 160).floor() : 3;
+  // 批 N-8（2026-11-29 他 K40 截图亲口定）：主页太松垮、预览图要大、布局紧凑。
+  // 视频卡片手机上 3 列 → 2 列（390 宽：卡宽 120 → 182，封面高 150 → 228）。
+  // 宽屏（>=700）不动，仍按 160 一列排。图库本来就是 2 列，不动。
+  static int columns(double width) => width >= 700 ? (width / 160).floor() : 2;
   static double width(double available) =>
       (available - inset * 2 - gap * (columns(available) - 1)) /
       columns(available);
 
   /// 批 K-1：图库改两列大图（他 13:14 发的参考截图：两列、图片占大头）。
-  /// 视频卡片仍用 3 列（I-2 他定的），图库单独走 2 列。
+  /// 批 N-8：视频卡片也改两列（他 17:08 发的主页截图：三列太松垮、预览图要大）。
   static int galleryColumns(double width) =>
       width >= 700 ? (width / 160).floor() : 2;
   static double galleryWidth(double available) =>
@@ -933,12 +938,25 @@ class _QualityImageState extends State<QualityImage> {
 
   /// 网络失败和磁盘取图失败共用的失败处理：12 秒期限和 errorBuilder 都走
   /// 这里——能重试就排退避重试，耗尽了就露手动重试按钮。
+  /// 批 N-3：缓存分支耗尽时不直接露按钮，先改走 NetworkImage 再试一轮
+  /// （NetworkImage 没 30 秒硬超时、且跟重定向，慢网下能慢慢下出来）；
+  /// 网络那轮也耗尽才露按钮。
   void _handleFailure() {
     _deadline?.cancel();
     if (_attempts < _maxAutoRetries && !_autoRetryScheduled) {
       _autoRetryScheduled = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _scheduleAutoRetry();
+      });
+    } else if (!_useNetwork && _file == null) {
+      _useNetwork = true;
+      _attempts = 0;
+      _autoRetryScheduled = false;
+      _timedOut = false;
+      _startDeadline();
+      // 从 _errorBuilder 触发时不在 setState 里，补一次重建才看得到切换。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
       });
     } else {
       _timedOut = true;
@@ -954,6 +972,15 @@ class _QualityImageState extends State<QualityImage> {
     if (!mounted) return;
     if (_attempts < _maxAutoRetries) {
       _scheduleAutoRetry();
+    } else if (!_useNetwork && _file == null) {
+      // 批 N-3：同 _handleFailure，期限到时缓存分支也先回落网络再试一轮。
+      setState(() {
+        _useNetwork = true;
+        _attempts = 0;
+        _autoRetryScheduled = false;
+        _timedOut = false;
+        _startDeadline();
+      });
     } else {
       setState(() => _timedOut = true);
     }
@@ -970,6 +997,9 @@ class _QualityImageState extends State<QualityImage> {
     });
   }
 
+  /// 批 N-3：自动重试要认当前在走哪条路——缓存分支重跑 _load() 再下；
+  /// 网络分支不回缓存，只重建 NetworkImage 再试（回缓存会跟网络轮
+  /// 来回 ping-pong、永远露不出重试按钮）。
   Future<void> _retryImage() async {
     if (_retrying) return;
     _retrying = true;
@@ -981,6 +1011,15 @@ class _QualityImageState extends State<QualityImage> {
     // 就删，走到这里时已经没了。
     _retrying = false;
     if (!mounted) return;
+    if (_useNetwork) {
+      setState(() {
+        _timedOut = false;
+        _autoRetryScheduled = false;
+        _retry++;
+        _startDeadline();
+      });
+      return;
+    }
     setState(() {
       _timedOut = false;
       _autoRetryScheduled = false;
@@ -990,10 +1029,29 @@ class _QualityImageState extends State<QualityImage> {
     unawaited(_load());
   }
 
+  /// 批 N-3：手动重试从头开始——回到缓存分支、计数清零（自动重试不这么做，
+  /// 它要认当前在走哪条路，见 _retryImage）。
+  Future<void> _manualRetry() async {
+    if (_retrying) return;
+    _retrying = true;
+    await _provider?.evict();
+    _retrying = false;
+    if (!mounted) return;
+    setState(() {
+      _timedOut = false;
+      _autoRetryScheduled = false;
+      _retry++;
+      _useNetwork = false;
+      _attempts = 0;
+      _startDeadline();
+    });
+    unawaited(_load());
+  }
+
   Widget _retryButton() => Center(
     child: TextButton.icon(
       key: const ValueKey('quality-image-retry'),
-      onPressed: _retryImage,
+      onPressed: _manualRetry,
       icon: const Icon(Icons.refresh, size: 16),
       label: const Text('重试', style: TextStyle(fontSize: 11)),
       style: TextButton.styleFrom(
