@@ -288,7 +288,7 @@ void main() {
           home: Scaffold(body: PosterThumb(item: item, height: 54)),
         ),
       );
-      expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
+      expect(find.byIcon(Icons.image_outlined), findsOneWidget);
       expect(find.text('无封面'), findsNothing);
       // H-9：大尺寸也只放占位图标，标题统一放在图片下方。
       await tester.pumpWidget(
@@ -302,7 +302,7 @@ void main() {
           ),
         ),
       );
-      expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
+      expect(find.byIcon(Icons.image_outlined), findsOneWidget);
       expect(find.text('无封面'), findsNothing);
       expect(find.text('视频标题'), findsNothing);
     });

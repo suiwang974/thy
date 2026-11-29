@@ -17,7 +17,6 @@ import '../transfer/hls_playlist.dart';
 import '../transfer/mp4_probe.dart';
 import '../services/store.dart';
 import '../services/shorts_preload.dart';
-import '../services/stream_resolver.dart';
 import '../services/translator.dart';
 import '../services/page_translator.dart';
 import '../services/browser_page_translator.dart';
@@ -84,7 +83,6 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   // 镜像已试过的域名：每个镜像只试一次，两个都试过了就不再切（不死循环）。
   final _triedHosts = <String>{};
   // 广告拦截计数（第 26 条）：导航层拦掉的广告跳转数，底部显示。
-  int _blockedCount = 0;
   // 第 53 条：嗅探诊断（上次嗅的结果：查了什么、为什么没嗅到）。
   SniffDiagnosis _lastDiagnosis = const SniffDiagnosis();
   // 第 53 条：每 3 秒轮询 performance 攒下来的候选地址——webview_flutter
@@ -194,7 +192,6 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
             url,
             firstPartyHost: firstParty,
           )) {
-            if (mounted) setState(() => _blockedCount++);
             return NavigationDecision.prevent;
           }
           return NavigationDecision.navigate;
@@ -293,7 +290,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     if (initialHost == 'hanime1.me') {
       final mirror = initialLoadUrl;
       _triedHosts.add(Uri.parse(mirror).host);
-      _mirrorNote = 'hanime1.me 常被验证拦住，已自动切到能打开的 hanimeone.me';
+      _mirrorNote = '已切换镜像：hanimeone.me';
       _controller.loadRequest(Uri.parse(mirror));
     } else {
       _controller.loadRequest(Uri.parse(widget.url));
@@ -414,7 +411,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     if (_triedHosts.contains(mirrorHost)) return;
     _triedHosts.add(mirrorHost);
     if (!mounted) return;
-    setState(() => _mirrorNote = '$host 打不开，已自动切到能打开的 $mirrorHost');
+    setState(() => _mirrorNote = '$host 加载失败，已切换镜像：$mirrorHost');
     _controller.loadRequest(Uri.parse(mirror));
   }
 
@@ -1074,7 +1071,6 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
 
   @override
   Widget build(BuildContext context) {
-    final hasAds = StreamResolver.sourcePageHasAds(_sourceId);
     return PopScope(
       // 平时拦住所有返回：系统返回键走 WebView 历史；退出按钮按下时才放行。
       canPop: _forceExit,
@@ -1489,16 +1485,6 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
                   ],
                 ),
               ),
-            Container(
-              width: double.infinity,
-              color: Colors.black,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              child: Text(
-                '${hasAds ? '站内页面有广告；嗅到的直链播就没有广告。' : '这个站本身没广告；嗅到的直链播也没有广告。'}'
-                '${_blockedCount > 0 ? '已拦截 $_blockedCount 个广告跳转。' : ''}',
-                style: const TextStyle(color: Colors.white54, fontSize: 12),
-              ),
-            ),
           ],
         ),
       ),

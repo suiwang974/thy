@@ -539,9 +539,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                       subtitle: Text(
                         isHanime
-                            ? '成人动漫 · 与另一镜像是同一站，hanimeone.me 能进，hanime1.me 常被验证拦住'
+                            ? '成人动漫 · hanimeone.me / hanime1.me'
                             : s.webViewOnly
-                            ? '要过验证，在内置浏览器里打开'
+                            ? '网页源'
                             : '网络源 · 实时搜索',
                         style: const TextStyle(color: Colors.white54),
                       ),

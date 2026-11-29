@@ -23,6 +23,7 @@ import '../services/stream_resolver.dart';
 import '../services/web_search.dart';
 import 'author_screen.dart';
 import 'download_button.dart';
+import 'short_title.dart';
 import 'web_source_browser.dart';
 
 /// 短视频顶上的三个标签（第 48 条）：推荐 / 最新 / 最热门。
@@ -108,6 +109,10 @@ class ShortsScreen extends StatefulWidget {
   final List<VideoItem>? searchItems;
   final int searchStartIndex;
   final WebSearchHandler? webSearch;
+
+  /// Optional source-specific page loader; the default uses enabled sources.
+  final Future<List<VideoItem>> Function(String query, int page)?
+  searchPageLoader;
   final VoidCallback? onSearchTap;
   const ShortsScreen({
     super.key,
@@ -118,6 +123,7 @@ class ShortsScreen extends StatefulWidget {
     this.searchItems,
     this.searchStartIndex = 0,
     this.webSearch,
+    this.searchPageLoader,
     this.onSearchTap,
   });
 
@@ -187,7 +193,6 @@ class _ShortsScreenState extends State<ShortsScreen> {
   /// “最新”标签额外的新片：eporner API order=latest 真拉的，只进最新，
   /// 不污染推荐。
   List<VideoItem> _latestExtra = [];
-  int _latestPage = 1;
   bool _latestLoaded = false;
 
   /// 批次 E：隐藏 WebView 管线失败的源 + 原因（“这个源没搜到，为什么”）。
@@ -198,11 +203,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
   bool _noMore = false;
   late final WebViewController _feedWebController;
   late final WebSearchRunner _feedWebRunner;
-  int _morePage = 1;
-  int _moreQueryIdx = 0;
   int _emptyBatches = 0;
-  // 续批用的词：按各源默认偏好轮着搜（3d / asian / footjob）。
-  static const _moreQueries = ['3d', 'asian', 'footjob'];
   // 第 66 条：真预加载器——提前给后面 1–2 条建播放器并 initialize，
   // 滑过去直接用现成的播（只解析地址不算预加载，v15 的教训）。
   final _preloader = ShortsPreloader();
@@ -241,6 +242,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
         _preloader.suspend();
       } else {
         _preloader.resume();
+        _continueNearEnd();
       }
     }
   }
@@ -250,6 +252,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
       _preloader.suspend();
     } else {
       _preloader.resume();
+      _continueNearEnd();
     }
     if (mounted) setState(() {});
   }
@@ -342,6 +345,9 @@ class _ShortsScreenState extends State<ShortsScreen> {
         // 第 66 条：真预加载——提前给后两条建播放器并 initialize，滑过去直接播。
         _preloader.precache(stream, start);
       }
+      if (widget.visible && stream.length - start <= 3) {
+        unawaited(_loadMore());
+      }
       return;
     }
     _sourceSkips.clear();
@@ -377,6 +383,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
       // 第 66 条：真预加载——提前给后两条建播放器并 initialize，滑过去直接播。
       _preloader.precache(base, start);
     }
+    if (base.length - start <= 3) unawaited(_loadMore());
   }
 
   /// 第 48 条：切标签——先把当前标签的位置存下来，再跳到新标签上次的位置；
@@ -452,12 +459,9 @@ class _ShortsScreenState extends State<ShortsScreen> {
       _newItems = sortShortsByNewest(base);
       _hotItems = sortShortsByHottest(base);
       _latestExtra = [];
-      _latestPage = 1;
       _latestLoaded = false;
       _noMore = false;
       _emptyBatches = 0;
-      _morePage = 1;
-      _moreQueryIdx = 0;
       _loadingMore = false;
       _currentPage.value = 0;
     });
@@ -482,6 +486,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     );
     // 第 66 条：新流从第 1 条开始，真预加载后两条。
     _preloader.precache(base, 0);
+    if (base.length <= 3) unawaited(_loadMore());
   }
 
   /// 第 48 条：“最新”标签的真新片：eporner API order=latest。
@@ -489,14 +494,10 @@ class _ShortsScreenState extends State<ShortsScreen> {
   Future<void> _loadLatestExtra() async {
     final gen = _feedGen;
     try {
-      final feed = await ShortsFeed.load(
-        widget.store,
-        rotation: widget.store.shortsRotation + _latestPage,
-      );
+      final feed = await ShortsFeed.next(widget.store);
       if (!mounted || gen != _feedGen) return;
       final fresh = sortShortsByNewest(feed.where(isShortForShorts).toList());
       if (fresh.isEmpty) return;
-      _latestPage++;
       final seen = <String>{
         ..._recItems.map((v) => v.id),
         ..._latestExtra.map((v) => v.id),
@@ -510,7 +511,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     } catch (_) {}
   }
 
-  /// 滑到底自动加载下一批：各源按默认词翻页搜（只查已启用源、只留 30 分钟内的）。
+  /// 沿每源自己的短视频分页续取，空源由其他源补给。
   /// 连续 3 批都没新短片才认到底；加载中不重复触发。
   /// 追加的批次内部各自排好序接在尾部，不整体重排正在播的列表。
   Future<void> _loadMore() async {
@@ -518,79 +519,40 @@ class _ShortsScreenState extends State<ShortsScreen> {
     // 第 55 条：搜索流滑到底——按同一个搜索词翻页（走已启用源、中文映射；
     // WebView 搜索入口从搜索页带过来，niacg/lianzu11/hanime 才能接着翻），
     // 追加的还是该搜索词的结果，不混推荐流。
-    if (_searchMode) {
-      setState(() => _loadingMore = true);
-      final gen = _feedGen;
-      final page = _searchPage++;
-      try {
-        final more =
-            await SearchService(
-              sources: shortVideoSources(),
-              disabledSources: widget.store.disabledSources,
-              webSearch: widget.webSearch,
-            ).searchPage(
-              widget.searchQuery!,
-              page,
-              proxyEnabled: widget.store.proxyEnabled,
-              domesticQuotaPercent: widget.store.domesticQuotaPercent,
-              foreignQuotaPercent: widget.store.foreignQuotaPercent,
-              rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
-              applyFeedQuotas: false,
-            );
-        if (!mounted || gen != _feedGen) {
-          if (mounted) setState(() => _loadingMore = false);
-          return;
-        }
-        final seen = _searchItems.map((v) => v.id).toSet();
-        final fresh = shortsSearchStream(more)
-            .where((v) => !seen.contains(v.id))
-            .toList();
-        setState(() {
-          _loadingMore = false;
-          if (fresh.isEmpty) {
-            _emptyBatches++;
-            if (_emptyBatches >= 3) _noMore = true;
-          } else {
-            _emptyBatches = 0;
-            _searchItems = [..._searchItems, ...fresh];
-          }
-        });
-      } catch (_) {
-        if (mounted) setState(() => _loadingMore = false);
-      }
-      return;
-    }
+    final query = widget.searchQuery?.trim() ?? '';
+    final searching = _searchMode && query.isNotEmpty;
     setState(() => _loadingMore = true);
     final gen = _feedGen;
-    final q = _moreQueries[_moreQueryIdx % _moreQueries.length];
-    _moreQueryIdx++;
-    final page = _morePage++;
     try {
-      final more =
-          await SearchService(
-            sources: shortVideoSources(),
-            disabledSources: widget.store.disabledSources,
-            webSearch: _feedWebRunner,
-          ).searchPage(
-            q,
-            page,
-            proxyEnabled: widget.store.proxyEnabled,
-            domesticQuotaPercent: widget.store.domesticQuotaPercent,
-            foreignQuotaPercent: widget.store.foreignQuotaPercent,
-            rule34ForeignSharePercent: widget.store.rule34ForeignSharePercent,
-            applyFeedQuotas: false,
-          );
+      final more = searching
+          ? await (widget.searchPageLoader?.call(query, _searchPage) ??
+                SearchService(
+                  sources: shortVideoSources(),
+                  disabledSources: widget.store.disabledSources,
+                  webSearch: widget.webSearch,
+                ).searchPage(
+                  query,
+                  _searchPage,
+                  proxyEnabled: widget.store.proxyEnabled,
+                  domesticQuotaPercent: widget.store.domesticQuotaPercent,
+                  foreignQuotaPercent: widget.store.foreignQuotaPercent,
+                  rule34ForeignSharePercent:
+                      widget.store.rule34ForeignSharePercent,
+                  applyFeedQuotas: false,
+                ))
+          : await ShortsFeed.next(widget.store);
       // 第 49 条：等回来的路上流被刷新换过一批了，旧批次直接丢，别追加进新流。
       if (!mounted || gen != _feedGen) {
-        if (mounted) setState(() => _loadingMore = false);
         return;
       }
+      if (searching) _searchPage++;
       final seen = <String>{
         ..._recItems.map((v) => v.id),
         ..._latestExtra.map((v) => v.id),
+        if (_searchMode) ..._searchItems.map((v) => v.id),
       };
       final fresh = more
-          .where((item) => isShortForShorts(item) && !seen.contains(item.id))
+          .where((item) => isShortForShorts(item) && seen.add(item.id))
           .toList();
       setState(() {
         _loadingMore = false;
@@ -599,20 +561,62 @@ class _ShortsScreenState extends State<ShortsScreen> {
           if (_emptyBatches >= 3) _noMore = true;
         } else {
           _emptyBatches = 0;
-          _recItems = [..._recItems, ...fresh];
-          _newItems = [..._newItems, ...sortShortsByNewest(fresh)];
-          _hotItems = [..._hotItems, ...sortShortsByHottest(fresh)];
+          if (_searchMode) {
+            _searchItems = [..._searchItems, ...fresh];
+          } else {
+            _recItems = [..._recItems, ...fresh];
+            _newItems = [..._newItems, ...sortShortsByNewest(fresh)];
+            _hotItems = [..._hotItems, ...sortShortsByHottest(fresh)];
+          }
         }
       });
     } catch (_) {
-      if (mounted) setState(() => _loadingMore = false);
+      if (!mounted || gen != _feedGen) return;
+      setState(() {
+        _loadingMore = false;
+        _emptyBatches++;
+        if (_emptyBatches >= 3) _noMore = true;
+      });
     }
-    // 第 48 条：最新标签滑到底，eporner 再拉下一页新片并进去。
-    if (_tab == ShortsTab.newest) unawaited(_loadLatestExtra());
+    if (mounted && gen == _feedGen) {
+      _preloader.precache(
+        _searchMode ? _searchItems : _itemsForTab(_tab),
+        _currentPage.value,
+      );
+    }
+    // An empty filtered page must not require a swipe event to try the next.
+    if (mounted && gen == _feedGen) _continueNearEnd();
+  }
+
+  void _continueNearEnd() {
+    if (mounted &&
+        widget.visible &&
+        !ShortsPlaybackGate.playerActive.value &&
+        !_loading &&
+        !_loadingMore &&
+        !_noMore &&
+        (_searchMode ? _searchItems : _itemsForTab(_tab)).length -
+                _currentPage.value <=
+            3) {
+      unawaited(_loadMore());
+    }
+  }
+
+  void _retryMore() {
+    setState(() {
+      _noMore = false;
+      _emptyBatches = 0;
+    });
+    unawaited(_loadMore());
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      Material(color: Colors.black, child: _buildContent(context));
+
+  // Home/search open this screen as a route, while the bottom tab provides its
+  // own Scaffold. Both entrances need Material for the player menus/buttons.
+  Widget _buildContent(BuildContext context) {
     if (_loading) {
       return Stack(
         children: [
@@ -634,14 +638,18 @@ class _ShortsScreenState extends State<ShortsScreen> {
     final items = _searchMode ? _searchItems : _itemsForTab(_tab);
     if (items.isEmpty) {
       return Center(
-        child: Text(
-          _searchMode
-              ? '这个搜索词没有能刷的短视频，换个词试试'
-              : [
-                  '短视频流是空的，检查网络后切到推荐页下拉刷新再试',
-                  ..._sourceSkips.entries.map((e) => '${e.key}：${e.value}'),
-                ].join('\n'),
-          style: const TextStyle(color: Colors.white70),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('暂未加载到短视频', style: TextStyle(color: Colors.white70)),
+            if (_loadingMore)
+              const CircularProgressIndicator(strokeWidth: 2)
+            else
+              TextButton(
+                onPressed: _searchMode ? _retryMore : _refresh,
+                child: const Text('重试加载'),
+              ),
+          ],
         ),
       );
     }
@@ -701,6 +709,22 @@ class _ShortsScreenState extends State<ShortsScreen> {
             },
           ),
         ),
+        if (_loadingMore || _noMore)
+          Positioned(
+            bottom: 8,
+            left: 12,
+            child: SafeArea(
+              child: _loadingMore
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : TextButton(
+                      onPressed: _retryMore,
+                      child: const Text('重试加载'),
+                    ),
+            ),
+          ),
         // 第 48 条：顶上三个标签（推荐 / 最新 / 最热门），各记各的位置。
         Positioned(
           top: 0,
@@ -1951,15 +1975,12 @@ class _ShortPageState extends State<_ShortPage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  _displayItem.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                  ),
+                ShortTitle(
+                  title: _displayItem.title,
+                  autoTranslate:
+                      widget.store.translateEnabled &&
+                      _isCurrent &&
+                      widget.tabVisible,
                 ),
                 const SizedBox(height: 6),
                 // 第 42 条：作者名可点（进作者页）；没作者时显示来源名。

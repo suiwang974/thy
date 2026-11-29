@@ -21,14 +21,16 @@ class BrowserSourcesScreen extends StatelessWidget {
   const BrowserSourcesScreen({super.key, required this.store});
 
   void _open(BuildContext context, String title, String url, String sourceId) {
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => WebSourceBrowser(
-        title: title,
-        url: url,
-        sourceId: sourceId,
-        store: store,
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => WebSourceBrowser(
+          title: title,
+          url: url,
+          sourceId: sourceId,
+          store: store,
+        ),
       ),
-    ));
+    );
   }
 
   /// 实现 5：全局搜索入口——不挑源也能搜。输词走搜索引擎、输网址直接打开，
@@ -59,8 +61,12 @@ class BrowserSourcesScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final sources = allSources();
-    final hanime = sources.where((s) => s.id == 'hanime1' || s.id == 'hanimeone').toList();
-    final others = sources.where((s) => s.id != 'hanime1' && s.id != 'hanimeone').toList();
+    final hanime = sources
+        .where((s) => s.id == 'hanime1' || s.id == 'hanimeone')
+        .toList();
+    final others = sources
+        .where((s) => s.id != 'hanime1' && s.id != 'hanimeone')
+        .toList();
     return Scaffold(
       // 第 61 条：透明，让 main.dart 的 AppBackground 透出来；卡片自带深色底。
       backgroundColor: Colors.transparent,
@@ -81,12 +87,13 @@ class BrowserSourcesScreen extends StatelessWidget {
               decoration: InputDecoration(
                 hintText: '搜索或输入网址',
                 hintStyle: const TextStyle(color: Colors.white38),
-                prefixIcon:
-                    const Icon(Icons.search, color: Colors.white54),
+                prefixIcon: const Icon(Icons.search, color: Colors.white54),
                 filled: true,
                 fillColor: const Color(0xFF2A2A35),
-                contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(8),
                   borderSide: BorderSide.none,
@@ -96,15 +103,18 @@ class BrowserSourcesScreen extends StatelessWidget {
               onSubmitted: (value) => _search(context, value),
             ),
           ),
-          const SectionTitle('全部源站', subtitle: '点哪个就用内置浏览器打开哪个源站'),
+          const SectionTitle('全部源站'),
           // Hanime：两个镜像域名是同一站，内容一样，只显示一行；
           // 先走能进的 hanimeone.me，打不开自动切 hanime1.me。
           if (hanime.isNotEmpty)
             ListTile(
               leading: const Icon(Icons.public, color: Colors.pinkAccent),
-              title: const Text('Hanime（成人动漫）', style: TextStyle(color: Colors.white)),
+              title: const Text(
+                'Hanime（成人动漫）',
+                style: TextStyle(color: Colors.white),
+              ),
               subtitle: const Text(
-                '同一站的两个镜像：hanimeone.me（能进）· hanime1.me（常被验证拦住，打不开自动切）',
+                'hanimeone.me · hanime1.me',
                 style: TextStyle(color: Colors.white54, fontSize: 12),
               ),
               trailing: const Icon(Icons.chevron_right, color: Colors.white54),
@@ -115,25 +125,19 @@ class BrowserSourcesScreen extends StatelessWidget {
                 'hanimeone',
               ),
             ),
-          ...others.map((s) => ListTile(
-                leading: Icon(
-                  s.webViewOnly ? Icons.verified_user : Icons.public,
-                  color: s.webViewOnly ? Colors.amber : Colors.pinkAccent,
-                ),
-                title: Text(s.name, style: const TextStyle(color: Colors.white)),
-                subtitle: Text(
-                  s.webViewOnly ? '要过验证，在内置浏览器里打开' : '网络源 · 在内置浏览器里打开',
-                  style: const TextStyle(color: Colors.white54, fontSize: 12),
-                ),
-                trailing: const Icon(Icons.chevron_right, color: Colors.white54),
-                onTap: () => _open(context, s.name, s.webHomeUrl, s.id),
-              )),
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 16, 16, 24),
-            child: Text(
-              '内置浏览器跟真浏览器一样：上面那个退出按钮才退出，系统返回键先回上一页，'
-              '到第一页再按才退出。站内页面有广告的站会写清楚。',
-              style: TextStyle(color: Colors.white54, fontSize: 12),
+          ...others.map(
+            (s) => ListTile(
+              leading: Icon(
+                s.webViewOnly ? Icons.verified_user : Icons.public,
+                color: s.webViewOnly ? Colors.amber : Colors.pinkAccent,
+              ),
+              title: Text(s.name, style: const TextStyle(color: Colors.white)),
+              subtitle: Text(
+                Uri.tryParse(s.webHomeUrl)?.host ?? '',
+                style: const TextStyle(color: Colors.white54, fontSize: 12),
+              ),
+              trailing: const Icon(Icons.chevron_right, color: Colors.white54),
+              onTap: () => _open(context, s.name, s.webHomeUrl, s.id),
             ),
           ),
         ],

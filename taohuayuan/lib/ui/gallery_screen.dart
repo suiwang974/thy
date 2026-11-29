@@ -1,12 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
 import '../data/gallery_sources.dart';
 import '../models/gallery_item.dart';
 import '../services/store.dart';
 import '../services/gallery_preview.dart';
 import 'widgets.dart';
+import 'content_categories.dart';
 import 'content_translation.dart';
 
 const gallerySections = <(String, GalleryCategory, String)>[
@@ -102,13 +104,15 @@ class _GalleryHomeScreenState extends State<GalleryHomeScreen> {
       body: RefreshIndicator(
         onRefresh: () => Future.wait(gallerySections.map(_loadSection)),
         child: ListView(
+          scrollCacheExtent: ScrollCacheExtent.pixels(
+            MediaQuery.sizeOf(context).height,
+          ),
           key: const PageStorageKey('gallery-home-scroll'),
           physics: const AlwaysScrollableScrollPhysics(),
           children: [
             for (final section in gallerySections) ...[
               SectionTitle(
                 section.$1,
-                subtitle: '→ 右侧幻灯片查看更多 →',
                 trailing: TextButton(
                   key: ValueKey('gallery-more-${section.$1}'),
                   onPressed: () => Navigator.of(context).push(
@@ -124,20 +128,31 @@ class _GalleryHomeScreenState extends State<GalleryHomeScreen> {
                       ),
                     ),
                   ),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 30),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
                   child: const Text('查看更多…'),
                 ),
               ),
               if ((_items[section.$1] ?? []).isEmpty)
                 SizedBox(
-                  height: 250,
+                  height: 72,
                   child: Center(
                     child: Padding(
-                      padding: const EdgeInsets.all(16),
+                      padding: const EdgeInsets.all(8),
                       child: _loading.contains(section.$1)
                           ? const LinearProgressIndicator()
-                          : Column(
+                          : Row(
                               children: [
-                                Text(_errors[section.$1] ?? '暂无图集'),
+                                Expanded(
+                                  child: Text(
+                                    _errors[section.$1] ?? '暂无图集',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
                                 TextButton(
                                   onPressed: () => _loadSection(section),
                                   child: const Text('重试'),
@@ -149,23 +164,35 @@ class _GalleryHomeScreenState extends State<GalleryHomeScreen> {
                 )
               else
                 SizedBox(
-                  height: 250,
+                  height: ContentCardLayout.galleryHeight(
+                    context,
+                    ContentCardLayout.width(MediaQuery.sizeOf(context).width),
+                  ),
                   child: ListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    scrollCacheExtent: ScrollCacheExtent.pixels(
+                      MediaQuery.sizeOf(context).width,
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: ContentCardLayout.inset,
+                    ),
                     scrollDirection: Axis.horizontal,
                     itemCount: _items[section.$1]!.length,
                     itemBuilder: (context, index) {
                       final (source, item) = _items[section.$1]![index];
                       return SizedBox(
-                        width: (MediaQuery.sizeOf(context).width / 3).clamp(
-                          125,
-                          220,
-                        ),
+                        width:
+                            ContentCardLayout.width(
+                              MediaQuery.sizeOf(context).width,
+                            ) +
+                            ContentCardLayout.gap,
                         child: Padding(
-                          padding: const EdgeInsets.only(right: 10),
+                          padding: const EdgeInsets.only(
+                            right: ContentCardLayout.gap,
+                          ),
                           child: GalleryCard(
                             item: item,
                             source: source,
+                            store: _store,
                             onTap: () => _openOriginal(context, source, item),
                             onLongPress: () =>
                                 _openGalleryAuthor(context, source, item),
@@ -236,7 +263,7 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
       _error = null;
     });
     final category = switch (_category) {
-      '本子' => GalleryCategory.doujin,
+      '本子' || '韩漫' || '日漫' => GalleryCategory.doujin,
       'CG' => GalleryCategory.cg,
       'COS' || '套图' => GalleryCategory.photo,
       _ => widget.category,
@@ -245,6 +272,8 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
         ? 'cosplay'
         : _category == '全部'
         ? widget.query
+        : const ['韩漫', '日漫'].contains(_category)
+        ? _category
         : '';
     final sources = (widget.sources ?? allGallerySources()).where(
       (source) => source.category == category,
@@ -299,6 +328,9 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
           actions: const [TranslationControls()],
         ),
         body: CustomScrollView(
+          scrollCacheExtent: ScrollCacheExtent.pixels(
+            MediaQuery.sizeOf(context).height,
+          ),
           key: const PageStorageKey('gallery-section-scroll'),
           slivers: [
             SliverToBoxAdapter(
@@ -307,17 +339,14 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
                 child: Row(
                   children: [
                     Expanded(
-                      child: DropdownButtonFormField<String>(
+                      child: CompactDropdown(
                         key: const ValueKey('gallery-category-filter'),
-                        initialValue: _category,
-                        decoration: const InputDecoration(labelText: '类别'),
-                        items: [
-                          for (final label in ['全部', 'COS', '套图', '本子', 'CG'])
-                            DropdownMenuItem(value: label, child: Text(label)),
-                        ],
+                        label: '类别',
+                        value: _category,
+                        options: contentCategories,
                         onChanged: (value) {
                           setState(() {
-                            _category = value ?? '全部';
+                            _category = value;
                             _page = 1;
                             _lastPage = null;
                           });
@@ -325,18 +354,14 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
                         },
                       ),
                     ),
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 8),
                     Expanded(
-                      child: DropdownButtonFormField<String>(
+                      child: CompactDropdown(
                         key: const ValueKey('gallery-sort-filter'),
-                        initialValue: _sort,
-                        decoration: const InputDecoration(labelText: '排序'),
-                        items: [
-                          for (final label in ['最新', '标题', '页数'])
-                            DropdownMenuItem(value: label, child: Text(label)),
-                        ],
-                        onChanged: (value) =>
-                            setState(() => _sort = value ?? '最新'),
+                        label: '排序',
+                        value: _sort,
+                        options: const ['最新', '标题', '页数'],
+                        onChanged: (value) => setState(() => _sort = value),
                       ),
                     ),
                   ],
@@ -355,15 +380,18 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
                 ),
               ),
             SliverPadding(
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.all(ContentCardLayout.inset),
               sliver: SliverGrid.builder(
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: MediaQuery.sizeOf(context).shortestSide >= 600
-                      ? 3
-                      : 2,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 12,
-                  childAspectRatio: 0.65,
+                  crossAxisCount: ContentCardLayout.columns(
+                    MediaQuery.sizeOf(context).width,
+                  ),
+                  crossAxisSpacing: ContentCardLayout.gap,
+                  mainAxisSpacing: 8,
+                  mainAxisExtent: ContentCardLayout.galleryHeight(
+                    context,
+                    ContentCardLayout.width(MediaQuery.sizeOf(context).width),
+                  ),
                 ),
                 itemCount: rows.length,
                 itemBuilder: (context, index) {
@@ -371,6 +399,7 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
                   return GalleryCard(
                     item: item,
                     source: source,
+                    store: widget.store,
                     onTap: () => _openOriginal(context, source, item),
                     onLongPress: () =>
                         _openGalleryAuthor(context, source, item),
@@ -477,6 +506,9 @@ class _GalleryAuthorScreenState extends State<GalleryAuthorScreen> {
         actions: const [TranslationControls()],
       ),
       body: CustomScrollView(
+        scrollCacheExtent: ScrollCacheExtent.pixels(
+          MediaQuery.sizeOf(context).height,
+        ),
         slivers: [
           SliverToBoxAdapter(
             child: Padding(

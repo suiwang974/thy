@@ -167,6 +167,7 @@ class RedGifsApi {
       durationSec: row['duration'] is num ? (row['duration'] as num).ceil() : 0,
       keywords: tags,
       views: row['views'] is num ? (row['views'] as num).toInt() : 0,
+      likes: row['likes'] is num ? (row['likes'] as num).toInt() : 0,
       publishedAtMs: row['createDate'] is num
           ? ((row['createDate'] as num) * 1000).toInt()
           : 0,

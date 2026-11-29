@@ -1,0 +1,102 @@
+{
+  "validation_kind": "supplemental_direct_flutter_tester",
+  "assertions_enabled": true,
+  "standard_full_suite_passed": false,
+  "standard_block": "127.0.0.1 socket creation denied with EPERM",
+  "base_head_before_review_commit": "c64a3dadfe31a24adeb2a473cdb2fe0425a8d455",
+  "dart_source_tree_sha256": "091c016e2aa9e26ae3f5138996f4fa3c064b3f9c79326ff57b081e20c7dd93d8",
+  "business_tests_passed": 102,
+  "batch_i_business_tests_passed": 36,
+  "files": [
+    {
+      "file": "batch_i_short_gallery_test.dart",
+      "passed_including_hooks": 18,
+      "lifecycle_hooks": 0,
+      "business_tests_passed": 18,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-batch_i_short_gallery_test.dart.log",
+      "log_sha256": "f1f5f64cb312e4e350070c7d1e3feaa786276dfccf683699c28507bd26f61a06"
+    },
+    {
+      "file": "batch_i_test.dart",
+      "passed_including_hooks": 15,
+      "lifecycle_hooks": 2,
+      "business_tests_passed": 13,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-batch_i_test.dart.log",
+      "log_sha256": "95aede1b6ff1bc22a9f3c7f2d3479e3d22a34ceeca3e0162f23bc572fb1d39fc"
+    },
+    {
+      "file": "batch_i_player_test.dart",
+      "passed_including_hooks": 5,
+      "lifecycle_hooks": 0,
+      "business_tests_passed": 5,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-batch_i_player_test.dart.log",
+      "log_sha256": "010ed09d745a2af69912b775d4b97d25fe263df992d74a24c15672231e0f35e6"
+    },
+    {
+      "file": "batch_h_test.dart",
+      "passed_including_hooks": 33,
+      "lifecycle_hooks": 0,
+      "business_tests_passed": 33,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-batch_h_test.dart.log",
+      "log_sha256": "58d7e3ea3df91fc4559d691a4d36e18f8f729c70212f8e641a9209e685aee020"
+    },
+    {
+      "file": "shorts_test.dart",
+      "passed_including_hooks": 10,
+      "lifecycle_hooks": 0,
+      "business_tests_passed": 10,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-shorts_test.dart.log",
+      "log_sha256": "fc5313cbf9be6917fb19be7b6498606fe30fb3e5c079e253a740456d52016cff"
+    },
+    {
+      "file": "shorts_search_test.dart",
+      "passed_including_hooks": 4,
+      "lifecycle_hooks": 0,
+      "business_tests_passed": 4,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-shorts_search_test.dart.log",
+      "log_sha256": "f27319f39eb0f40ea9356599d450524208097c5f3eeea71cd78ea46650a263f3"
+    },
+    {
+      "file": "shorts_preload_test.dart",
+      "passed_including_hooks": 13,
+      "lifecycle_hooks": 0,
+      "business_tests_passed": 13,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-shorts_preload_test.dart.log",
+      "log_sha256": "6f41a622efa65b772d7009e8513ebb8076855de9ab44aa6e44267f4a36f4dc1e"
+    },
+    {
+      "file": "batch_d_widget_test.dart",
+      "passed_including_hooks": 3,
+      "lifecycle_hooks": 0,
+      "business_tests_passed": 3,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-batch_d_widget_test.dart.log",
+      "log_sha256": "5b392702d19d4ca6b12f070152d08147e213ef4dbd22186e2efff7a34e526750"
+    },
+    {
+      "file": "profile_refresh_test.dart",
+      "passed_including_hooks": 3,
+      "lifecycle_hooks": 0,
+      "business_tests_passed": 3,
+      "failed": 0,
+      "skipped": 0,
+      "log": "/home/hatch/.flutter-tmp/batch-I-audit-profile_refresh_test.dart.log",
+      "log_sha256": "406404a9b314143f851f5ea05d02e82b38793ff4d0f0080b7c0ea68ef17a148f"
+    }
+  ]
+}

@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../models/video_item.dart';
 import 'redgifs_api.dart';
 import 'short_video_sources.dart';
+import 'additional_short_sources.dart';
 
 /// 全部 10 个在线源：直接照 JS 插件（~/workspace/super-library/plugins/）逐条搬成 Dart，
 /// 规则（用户 2026-11-07 定下的，一直沿用）：
@@ -29,6 +30,7 @@ class SourceResult {
   /// “各源返回 X 条，去重后显示 Y 条”，差额写明，别让总数比单源还小）。
   /// 不填时等于 items.length。
   final int? rawItemCount;
+  final bool? hasNext;
   const SourceResult({
     required this.sourceId,
     required this.sourceName,
@@ -36,6 +38,7 @@ class SourceResult {
     this.error,
     this.elapsedMs = 0,
     this.rawItemCount,
+    this.hasNext,
   });
 
   int get returnedCount => rawItemCount ?? items.length;
@@ -510,7 +513,7 @@ class Rule34VideosSource extends Source {
   Future<SourceResult> home({int page = 1}) async {
     try {
       final res = await http
-          .get(Uri.parse('$_base/'), headers: {'User-Agent': _ua})
+          .get(Uri.parse('$_base/?page=$page'), headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 25));
       if (res.statusCode != 200) {
         throw HttpException('被拦了（HTTP ${res.statusCode}），去内置浏览器看');
@@ -1584,4 +1587,7 @@ List<Source> allSources() => [
   // 批次 E：两个国外短视频源，只在短视频流里小比例出现。
   SwagSource.shared,
   ShortiesSource.shared,
+  PopkonSource.shared,
+  SoopShortSource.shared,
+  TikPornSource.shared,
 ];

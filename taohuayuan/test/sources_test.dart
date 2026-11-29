@@ -4,8 +4,22 @@ import 'package:taohuayuan/data/sources.dart';
 void main() {
   test('Eporner JSON 解析：有标题就收，没封面也不丢', () {
     final items = EpornerSource.parseVideos([
-      {'id': 'abc', 'title': 'Test Video', 'length_sec': 125, 'url': 'https://www.eporner.com/video-abc/', 'default_thumb': {'src': 'https://example.com/t.jpg'}, 'views': 1234, 'keywords': 'footjob, asian', 'added': '2026-11-01 10:00:00'},
-      {'id': 'def', 'title': 'No Thumb Video', 'length_sec': 60, 'url': 'https://www.eporner.com/video-def/'},
+      {
+        'id': 'abc',
+        'title': 'Test Video',
+        'length_sec': 125,
+        'url': 'https://www.eporner.com/video-abc/',
+        'default_thumb': {'src': 'https://example.com/t.jpg'},
+        'views': 1234,
+        'keywords': 'footjob, asian',
+        'added': '2026-11-01 10:00:00',
+      },
+      {
+        'id': 'def',
+        'title': 'No Thumb Video',
+        'length_sec': 60,
+        'url': 'https://www.eporner.com/video-def/',
+      },
     ]);
     expect(items.length, 2);
     expect(items[0].durationSec, 125);
@@ -40,7 +54,10 @@ void main() {
 ''';
     final items = NiacgSource.parseSearchHtml(html);
     expect(items.length, 2); // 重复去重
-    expect(items[0].pageUrl, 'https://www.xpicvid.org/showinfo-21-12345-0.html');
+    expect(
+      items[0].pageUrl,
+      'https://www.xpicvid.org/showinfo-21-12345-0.html',
+    );
   });
 
   test('第 45 条：Niacg 解析容错——title 在 href 前面、只有 img alt 也收', () {
@@ -74,11 +91,27 @@ void main() {
     expect(items[0].title, '恋足视频九');
   });
 
-  test('15 个在线源，没有本地目录源', () {
+  test('18 个在线源，没有本地目录源', () {
     final ids = allSources().map((s) => s.id).toList();
-    expect(ids, ['eporner', 'rule34videos', 'niacg', 'lianzu11', 'hanime1', 'hanimeone', 'xvideos', 'xhamster', 'pornhub', 'spankbang', 'redgifs', 'kfan2', '91hub',
+    expect(ids, [
+      'eporner',
+      'rule34videos',
+      'niacg',
+      'lianzu11',
+      'hanime1',
+      'hanimeone',
+      'xvideos',
+      'xhamster',
+      'pornhub',
+      'spankbang',
+      'redgifs',
+      'kfan2',
+      '91hub',
       'swag',
       'shorties',
+      'popkontv',
+      'soop',
+      'tikporn',
     ]);
     expect(ids, isNot(contains('catalog')));
   });
@@ -88,10 +121,18 @@ void main() {
 <div class="thumb"><a href="/videos-i-like">Liked videos</a></div>
 <div class="thumb-block"><div class="thumb"><a href="/video.opltcuib319/chill_cherry_pov_footjob"><img src="https://assets-cdn77.xvideos-cdn.com/img/lightbox/lightbox-blank.gif" data-src="https://thumb-cdn77.xvideos-cdn.com/abc/5/xv_14_t.jpg"></a><span class="duration">12:34</span></div></div>
 ''';
-    final items = HtmlSearchSource.parseHtml(html, 'https://www.xvideos.com', 'xvideos', r'\/video\.[^"]+');
+    final items = HtmlSearchSource.parseHtml(
+      html,
+      'https://www.xvideos.com',
+      'xvideos',
+      r'\/video\.[^"]+',
+    );
     expect(items.length, 1); // /videos-i-like 导航链接被 pattern 挡掉
     expect(items[0].title, 'chill cherry pov footjob'); // slug 当标题
-    expect(items[0].poster, 'https://thumb-cdn77.xvideos-cdn.com/abc/5/xv_14_t.jpg'); // data-src 的真图，不是 blank.gif
+    expect(
+      items[0].poster,
+      'https://thumb-cdn77.xvideos-cdn.com/abc/5/xv_14_t.jpg',
+    ); // data-src 的真图，不是 blank.gif
     expect(items[0].durationSec, 754); // 锚点外面的兄弟节点里的时长也抓到
   });
 
@@ -99,7 +140,12 @@ void main() {
     const html = '''
 <a href="/view_video.php?viewkey=abc123" title="Public Agent - Thai beauty says &quot;It&#039;s so hard&quot;" class="linkVideoThumb"><img src="https://pix-cdn77.phncdn.com/x.jpg"><var class="duration">17:12</var></a>
 ''';
-    final items = HtmlSearchSource.parseHtml(html, 'https://www.pornhub.com', 'pornhub', r'\/view_video\.php\?viewkey=[^"]+');
+    final items = HtmlSearchSource.parseHtml(
+      html,
+      'https://www.pornhub.com',
+      'pornhub',
+      r'\/view_video\.php\?viewkey=[^"]+',
+    );
     expect(items.length, 1);
     expect(items[0].title, 'Public Agent - Thai beauty says "It\'s so hard"');
     expect(items[0].durationSec, 1032);
@@ -112,7 +158,12 @@ void main() {
 <a href="https://xhamster.com/videos/bbb222"><span>***************</span></a>
 <a href="https://xhamster.com/videos/ccc333"><span>20:08</span></a>
 ''';
-    final items = HtmlSearchSource.parseHtml(html, 'https://xhamster.com', 'xhamster', r'https:\/\/xhamster\.com\/videos\/[^"]+');
+    final items = HtmlSearchSource.parseHtml(
+      html,
+      'https://xhamster.com',
+      'xhamster',
+      r'https:\/\/xhamster\.com\/videos\/[^"]+',
+    );
     expect(items.length, 1);
     expect(items[0].title, 'Surprise Guest');
   });
@@ -138,7 +189,12 @@ void main() {
 <a href="/video.abc123/test_video"><img data-src="https://example.com/t.jpg"></a><span class="duration">30 sec</span>
 <a href="/video.def456/test_video2"><img data-src="https://example.com/t2.jpg"></a><span class="duration">5 min</span>
 ''';
-    final items = HtmlSearchSource.parseHtml(html, 'https://www.xvideos.com', 'xvideos', r'\/video\.[^"]+');
+    final items = HtmlSearchSource.parseHtml(
+      html,
+      'https://www.xvideos.com',
+      'xvideos',
+      r'\/video\.[^"]+',
+    );
     expect(items.length, 2);
     expect(items[0].durationSec, 30);
     expect(items[1].durationSec, 300);
@@ -157,8 +213,10 @@ void main() {
       },
     ]);
     expect(items.length, 1);
-    expect(items[0].title,
-        "(RM) I’m Getting In Shape For You, My Beloved… But My Trainer’s Intense Back Piston Is So Amazing");
+    expect(
+      items[0].title,
+      "(RM) I’m Getting In Shape For You, My Beloved… But My Trainer’s Intense Back Piston Is So Amazing",
+    );
     // 乱码特征不许再出现。
     expect(items[0].title.contains('â'), isFalse);
   });
@@ -183,8 +241,10 @@ void main() {
         'url': 'https://www.eporner.com/video-x1/',
       },
     ]);
-    expect(items[0].title,
-        'milf footjob and long cumshot tasty blowjob 4k ultra hd alena lamlam');
+    expect(
+      items[0].title,
+      'milf footjob and long cumshot tasty blowjob 4k ultra hd alena lamlam',
+    );
   });
 
   test('Hanime1 解析：按 Kazumi 规则结构（href 带 watch 的链接 + div.title）', () {
@@ -226,17 +286,23 @@ void main() {
     expect(hone.id, 'hanimeone');
     expect(h1.webViewOnly, isTrue);
     expect(hone.webViewOnly, isTrue);
-    expect(h1.webSearchUrl('foot'),
-        'https://hanime1.me/search?query=foot&page=1&genre=%E8%A3%8F%E7%95%AA');
+    expect(
+      h1.webSearchUrl('foot'),
+      'https://hanime1.me/search?query=foot&page=1&genre=%E8%A3%8F%E7%95%AA',
+    );
     expect(hone.webHomeUrl, 'https://hanimeone.me/');
-    // 15 个源里有它俩。
+    // 新增三个短视频适配器后，共十八个源。
     final ids = allSources().map((s) => s.id).toList();
-    expect(ids.length, 15);
+    expect(ids.length, 18);
     expect(ids, containsAll(['hanime1', 'hanimeone']));
     // webViewOnly 的是 niacg、lianzu11、hanime1、hanimeone 四个
     // （niacg/lianzu11 2026-11-09 也标了 webViewOnly：WAF/Cloudflare 拦 Dart 请求）。
-    expect(allSources().where((s) => s.webViewOnly).map((s) => s.id),
-        ['niacg', 'lianzu11', 'hanime1', 'hanimeone']);
+    expect(allSources().where((s) => s.webViewOnly).map((s) => s.id), [
+      'niacg',
+      'lianzu11',
+      'hanime1',
+      'hanimeone',
+    ]);
   });
 
   test('Hanime 镜像：两个域名是同一站（第 20 条），一个打不开切另一个', () {
@@ -247,7 +313,9 @@ void main() {
     expect(HanimeSource.isHanimeHost('www.niacg.com'), isFalse);
     // 换镜像：路径/query 不变，只换域名。
     expect(
-      HanimeSource.mirrorUrl('https://hanime1.me/search?query=foot&page=1&genre=%E8%A3%8F%E7%95%AA'),
+      HanimeSource.mirrorUrl(
+        'https://hanime1.me/search?query=foot&page=1&genre=%E8%A3%8F%E7%95%AA',
+      ),
       'https://hanimeone.me/search?query=foot&page=1&genre=%E8%A3%8F%E7%95%AA',
     );
     expect(
@@ -255,27 +323,40 @@ void main() {
       'https://hanime1.me/watch?v=123',
     );
     // 不是 hanime 地址，原样返回。
-    expect(HanimeSource.mirrorUrl('https://www.niacg.com/'), 'https://www.niacg.com/');
+    expect(
+      HanimeSource.mirrorUrl('https://www.niacg.com/'),
+      'https://www.niacg.com/',
+    );
   });
 
   test('第 36 条：videoKey——同一视频换参数/换 slug 还是同一条', () {
     // pornhub：viewkey 是唯一标识，参数不同也一样。
     expect(
       HtmlSearchSource.videoKey(
-          'https://www.pornhub.com/view_video.php?viewkey=6acf472d64e8e'),
+        'https://www.pornhub.com/view_video.php?viewkey=6acf472d64e8e',
+      ),
       HtmlSearchSource.videoKey(
-          'https://www.pornhub.com/view_video.php?viewkey=6acf472d64e8e&foo=bar'),
+        'https://www.pornhub.com/view_video.php?viewkey=6acf472d64e8e&foo=bar',
+      ),
     );
     expect(
       HtmlSearchSource.videoKey(
-          'https://www.pornhub.com/view_video.php?viewkey=6acf472d64e8e'),
-      isNot(HtmlSearchSource.videoKey(
-          'https://www.pornhub.com/view_video.php?viewkey=aaaaaaaaaaaa')),
+        'https://www.pornhub.com/view_video.php?viewkey=6acf472d64e8e',
+      ),
+      isNot(
+        HtmlSearchSource.videoKey(
+          'https://www.pornhub.com/view_video.php?viewkey=aaaaaaaaaaaa',
+        ),
+      ),
     );
     // xvideos：/video.<id> 是标识，slug 换了也一样。
     expect(
-      HtmlSearchSource.videoKey('https://www.xvideos.com/video.omicikt9ece/slug-a'),
-      HtmlSearchSource.videoKey('https://www.xvideos.com/video.omicikt9ece/slug-b'),
+      HtmlSearchSource.videoKey(
+        'https://www.xvideos.com/video.omicikt9ece/slug-a',
+      ),
+      HtmlSearchSource.videoKey(
+        'https://www.xvideos.com/video.omicikt9ece/slug-b',
+      ),
     );
     // xhamster：/videos/<id> 是标识。
     expect(
@@ -390,24 +471,40 @@ void main() {
     const html = """
 <a href="https://hanimeone.me/watch?v=abc"><img src="https://example.com/t.jpg"><div class="title">Test Title</div><span>25:10</span></a>
 """;
-    final items = HanimeSource.parseSearchHtml(html, 'hanimeone.me', 'hanimeone');
+    final items = HanimeSource.parseSearchHtml(
+      html,
+      'hanimeone.me',
+      'hanimeone',
+    );
     expect(items.length, 1);
     expect(items[0].durationSec, 1510);
   });
 
   test('第 41 条：WebView 搜索分页地址 + 解析入口', () {
     expect(NiacgSource().webSearchUrlPage('foot', 2), contains('page=2'));
-    expect(Lianzu11Source().webSearchUrlPage('foot', 2),
-        'https://lianzu11.com/page/2/?s=foot');
-    expect(HanimeSource('hanimeone.me').webSearchUrlPage('foot', 2),
-        contains('page=2'));
     expect(
-        HanimeSource('hanimeone.me').parseWebSearchHtml(
-            '<a href="https://hanimeone.me/watch?v=x"><div class="title">T</div></a>').length,
-        1);
+      Lianzu11Source().webSearchUrlPage('foot', 2),
+      'https://lianzu11.com/page/2/?s=foot',
+    );
     expect(
-        NiacgSource().parseWebSearchHtml(
-            '<a href="/showinfo-21-1-0.html" title="[A] T">x</a>').length,
-        1);
+      HanimeSource('hanimeone.me').webSearchUrlPage('foot', 2),
+      contains('page=2'),
+    );
+    expect(
+      HanimeSource('hanimeone.me')
+          .parseWebSearchHtml(
+            '<a href="https://hanimeone.me/watch?v=x"><div class="title">T</div></a>',
+          )
+          .length,
+      1,
+    );
+    expect(
+      NiacgSource()
+          .parseWebSearchHtml(
+            '<a href="/showinfo-21-1-0.html" title="[A] T">x</a>',
+          )
+          .length,
+      1,
+    );
   });
 }

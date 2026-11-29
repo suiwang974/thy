@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import '../data/gallery_sources.dart';
@@ -10,6 +11,7 @@ import '../models/gallery_item.dart';
 import '../models/video_item.dart';
 import '../services/external_browser.dart';
 import '../services/store.dart';
+import 'content_categories.dart';
 import 'download_button.dart';
 import 'content_translation.dart';
 import 'web_source_browser.dart';
@@ -47,7 +49,14 @@ class PosterThumb extends StatelessWidget {
   final VideoItem item;
   final double? height;
   final double? width;
-  const PosterThumb({super.key, required this.item, this.height, this.width});
+  final BoxFit fit;
+  const PosterThumb({
+    super.key,
+    required this.item,
+    this.height,
+    this.width,
+    this.fit = BoxFit.contain,
+  });
 
   /// 封面来源分支（纯函数，供单元测试直接验分支判定，不用真的解码图片）：
   /// 'asset' 本地资源 / 'http' 远程地址 / 'file' 本地文件路径 / 'none' 无封面。
@@ -73,17 +82,25 @@ class PosterThumb extends StatelessWidget {
         poster,
         width: width,
         height: height,
-        fit: BoxFit.contain,
+        fit: fit,
         errorBuilder: (_, _, _) => _textCard(context),
       );
     } else if (kind == 'http') {
-      child = QualityImage(url: poster, cacheWidth: pixelWidth);
+      child = QualityImage(
+        url: poster,
+        cacheWidth: pixelWidth,
+        fit: fit,
+        headers: {
+          if ((item.referer ?? item.pageUrl ?? '').isNotEmpty)
+            'Referer': item.referer ?? item.pageUrl!,
+        },
+      );
     } else if (kind == 'file') {
       child = Image.file(
         File(poster),
         width: width,
         height: height,
-        fit: BoxFit.contain,
+        fit: fit,
         errorBuilder: (_, _, _) => _textCard(context),
       );
     } else {
@@ -106,7 +123,7 @@ class PosterThumb extends StatelessWidget {
     color: const Color(0xFF2A2A35),
     child: const Center(
       child: Icon(
-        Icons.play_circle_outline,
+        Icons.image_outlined,
         color: Colors.white38,
         size: 20,
         semanticLabel: '暂无封面',
@@ -115,9 +132,8 @@ class PosterThumb extends StatelessWidget {
   );
 }
 
-/// 一张视频卡片：图片占大头，标题只一行放下面，
-/// 再一行小字（推荐理由，没有理由时是作者/来源/时长），不要大段文字抢位置。
-/// 推荐流里图片面积要大于文字面积：图片 16:9，文字最多两行小字。
+/// Shared video card: square high-resolution cover, corner text only,
+/// then a two-line title with favorite, tags and compact metadata.
 class VideoCard extends StatelessWidget {
   final VideoItem item;
   final VoidCallback onTap;
@@ -127,8 +143,7 @@ class VideoCard extends StatelessWidget {
   /// 长按都能在内置浏览器打开）。
   final Store store;
 
-  /// 任务 9：作者页把来源标得更显眼——封面左上角一个粉色实心角标，
-  /// 不再只靠第二行小字（其他页面默认 false，保持原来的样子）。
+  /// Author pages emphasize the source below the picture.
   final bool prominentSource;
 
   /// 任务 12：列表卡片标题显示译文（原文仍在 item.title，搜索/收藏全用原文）。
@@ -145,10 +160,9 @@ class VideoCard extends StatelessWidget {
   });
 
   /// 长按菜单（用户 2026-11-28 定）：每个视频都能在内置浏览器打开，
-  /// 也能用默认浏览器打开、复制链接。没有源站链接（pageUrl 为空）就不弹菜单。
+  /// 也能用默认浏览器打开、复制链接；无网页地址时仍保留下载入口。
   void _showLongPressMenu(BuildContext context) {
     final pageUrl = item.pageUrl;
-    if (pageUrl == null || pageUrl.isEmpty) return;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: const Color(0xFF1C1C22),
@@ -159,57 +173,63 @@ class VideoCard extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
-              leading: const Icon(Icons.open_in_browser, color: Colors.white),
-              title: const Text(
-                '在内置浏览器打开',
-                style: TextStyle(color: Colors.white),
-              ),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => WebSourceBrowser(
-                      title: item.title,
-                      url: pageUrl,
-                      sourceId: item.source,
-                      store: store,
+            DownloadButton(item: item, asMenuItem: true),
+            if (pageUrl != null && pageUrl.isNotEmpty) ...[
+              ListTile(
+                leading: const Icon(Icons.open_in_browser, color: Colors.white),
+                title: const Text(
+                  '在内置浏览器打开',
+                  style: TextStyle(color: Colors.white),
+                ),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => WebSourceBrowser(
+                        title: item.title,
+                        url: pageUrl,
+                        sourceId: item.source,
+                        store: store,
+                      ),
                     ),
-                  ),
-                );
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.open_in_new, color: Colors.white),
-              title: const Text(
-                '用默认浏览器打开',
-                style: TextStyle(color: Colors.white),
+                  );
+                },
               ),
-              onTap: () async {
-                Navigator.of(sheetContext).pop();
-                try {
-                  await openInDefaultBrowser(pageUrl);
-                } on ExternalBrowserFailure catch (e) {
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('打不开默认浏览器：${e.message}')),
-                    );
+              ListTile(
+                leading: const Icon(Icons.open_in_new, color: Colors.white),
+                title: const Text(
+                  '用默认浏览器打开',
+                  style: TextStyle(color: Colors.white),
+                ),
+                onTap: () async {
+                  Navigator.of(sheetContext).pop();
+                  try {
+                    await openInDefaultBrowser(pageUrl);
+                  } on ExternalBrowserFailure catch (e) {
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('打不开默认浏览器：${e.message}')),
+                      );
+                    }
                   }
-                }
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.link, color: Colors.white),
-              title: const Text('复制链接', style: TextStyle(color: Colors.white)),
-              onTap: () async {
-                Navigator.of(sheetContext).pop();
-                await Clipboard.setData(ClipboardData(text: pageUrl));
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context)
-                      .showSnackBar(const SnackBar(content: Text('已复制链接')));
-                }
-              },
-            ),
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.link, color: Colors.white),
+                title: const Text(
+                  '复制链接',
+                  style: TextStyle(color: Colors.white),
+                ),
+                onTap: () async {
+                  Navigator.of(sheetContext).pop();
+                  await Clipboard.setData(ClipboardData(text: pageUrl));
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(const SnackBar(content: Text('已复制链接')));
+                  }
+                },
+              ),
+            ],
           ],
         ),
       ),
@@ -225,182 +245,73 @@ class VideoCard extends StatelessWidget {
         children: [
           AspectRatio(
             key: const ValueKey('video-card-image'),
-            aspectRatio: item.coverAspect.isFinite && item.coverAspect > 0
-                ? item.coverAspect
-                : 16 / 9,
+            aspectRatio: 1,
             child: Stack(
               children: [
-                Positioned.fill(child: PosterThumb(item: item)),
-                // 任务 7 + 任务 9 合并：左上角纵向排布——上面是作者页的粉色来源角标
-                // （prominentSource 才出），下面是方括号元数据角标（有数据才出）。
-                if ((prominentSource && item.source.isNotEmpty) ||
-                    videoCardBadges(item).isNotEmpty)
+                Positioned.fill(
+                  child: PosterThumb(item: item, fit: BoxFit.cover),
+                ),
+                if (videoCardBadges(item).isNotEmpty)
                   Positioned(
                     key: const ValueKey('video-card-badges'),
-                    right: 6,
-                    top: 6,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (prominentSource && item.source.isNotEmpty)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.pinkAccent,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              item.source,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        if (videoCardBadges(item).isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Wrap(
-                              spacing: 4,
-                              children: [
-                                for (final badge in videoCardBadges(item))
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: Colors.black87,
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Text(
-                                      badge,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 11,
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                      ],
+                    top: 4,
+                    right: 4,
+                    left: 4,
+                    child: _CoverText(
+                      videoCardBadges(item).join(' '),
+                      textAlign: TextAlign.right,
                     ),
                   ),
-                // 第 45 条：时长 chip 一直显示——有就显示时长，没有就标“时长未知”，
-                // 别让用户以为这条没时长就是坏的；时长未知的不过滤，照常能播。
                 Positioned(
-                  left: 6,
-                  bottom: 6,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black87,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      item.durationText.isEmpty ? '时长未知' : item.durationText,
-                      style: const TextStyle(color: Colors.white, fontSize: 11),
-                    ),
-                  ),
+                  key: const ValueKey('video-card-likes'),
+                  left: 4,
+                  bottom: 4,
+                  child: IgnorePointer(child: _ImageLikes(count: item.likes)),
                 ),
-                const Positioned(
-                  left: 6,
-                  bottom: 28,
-                  child: IgnorePointer(child: _ImageLikes()),
-                ),
-                // 下载入口（第 27 条：每个视频都要有，点一下就开始下；
-                // 点它不进播放页——IconButton 的手势赢了外层卡片的 onTap）。
-                // 第 30 条：放封面右下角的小图标（16px + shrinkWrap），
-                // 不要中间一个大圆圈挡画面；时长 chip 让位到左下角。
                 Positioned(
-                  right: 6,
-                  bottom: 6,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      StatefulBuilder(
-                        builder: (context, setIconState) => Container(
-                          decoration: const BoxDecoration(
-                            color: Colors.black87,
-                            shape: BoxShape.circle,
-                          ),
-                          padding: const EdgeInsets.all(2),
-                          child: IconButton(
-                            key: const ValueKey('video-card-favorite'),
-                            constraints: const BoxConstraints.tightFor(
-                              width: 22,
-                              height: 22,
-                            ),
-                            padding: EdgeInsets.zero,
-                            iconSize: 16,
-                            icon: Icon(
-                              store.likedIds.contains(item.id)
-                                  ? Icons.favorite
-                                  : Icons.favorite_border,
-                              color: store.likedIds.contains(item.id)
-                                  ? Colors.redAccent
-                                  : Colors.white,
-                            ),
-                            tooltip: '加入收藏夹',
-                            onPressed: () async {
-                              await store.toggleLike(item);
-                              setIconState(() {});
-                            },
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Container(
-                        decoration: const BoxDecoration(
-                          color: Colors.black87,
-                          shape: BoxShape.circle,
-                        ),
-                        padding: const EdgeInsets.all(2),
-                        child: DownloadButton(item: item, size: 16),
-                      ),
-                    ],
+                  key: const ValueKey('video-card-duration'),
+                  right: 4,
+                  bottom: 4,
+                  child: _CoverText(
+                    item.durationText.isEmpty ? '时长未知' : item.durationText,
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 6),
-          // 标题最多两行：一条标题中途截断看着像源站标题被砍了（2026-11-09
-          // 用户反馈“Foot...j”中间被截掉——其实那是 eporner 源标题本身就
-          // 叫这个名字，但 App 自己也不许再截标题）；两行还放不下的才截。
-          if (translateTitle)
-            TranslatedText(
-              item.title,
-              key: const ValueKey('video-card-title'),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
+          const SizedBox(height: 3),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: translateTitle
+                    ? TranslatedText(
+                        item.title,
+                        key: const ValueKey('video-card-title'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: _cardTitleStyle,
+                      )
+                    : Text(
+                        item.title,
+                        key: const ValueKey('video-card-title'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: _cardTitleStyle,
+                      ),
               ),
-            )
-          else
-            Text(
-              item.title,
-              key: const ValueKey('video-card-title'),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
+              StatefulBuilder(
+                builder: (context, setIconState) => _CardFavorite(
+                  key: const ValueKey('video-card-favorite'),
+                  selected: store.likedIds.contains(item.id),
+                  onPressed: () async {
+                    await store.toggleLike(item);
+                    if (context.mounted) setIconState(() {});
+                  },
+                ),
               ),
-            ),
+            ],
+          ),
           if (item.keywords.isNotEmpty) CardTags(tags: item.keywords),
           const SizedBox(height: 3),
           Row(
@@ -420,15 +331,16 @@ class VideoCard extends StatelessWidget {
               if (item.author.isNotEmpty) const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  reason ??
-                      '${item.source}${item.durationText.isEmpty ? ' · 时长未知' : ' · ${item.durationText}'}',
+                  reason ?? item.source,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    color: reason != null
+                    color: prominentSource
+                        ? Colors.pinkAccent
+                        : reason != null
                         ? Colors.pink.shade200
                         : Colors.white54,
-                    fontSize: 12,
+                    fontSize: 11,
                   ),
                 ),
               ),
@@ -450,7 +362,7 @@ class SectionTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 18, 16, 8),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 3),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -461,7 +373,7 @@ class SectionTitle extends StatelessWidget {
                   title,
                   style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 18,
+                    fontSize: 16,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
@@ -483,7 +395,7 @@ class SectionTitle extends StatelessWidget {
 }
 
 /// 一张图集卡片：封面占大头，标题一行，下面一行小字（作者/来源/页数）。
-/// 角标和 VideoCard 同款方括号样式，贴封面左上角；页数/语言有才显示。
+/// 右上角小字显示真实页数/语言；收藏与标题同一行。
 class GalleryCard extends StatefulWidget {
   final GalleryItem item;
   final GallerySource? source;
@@ -504,6 +416,7 @@ class GalleryCard extends StatefulWidget {
 
 class _GalleryCardState extends State<GalleryCard> {
   Future<GalleryItem>? _preview;
+  int _previewGeneration = 0;
   Store? _store;
   @override
   void initState() {
@@ -526,12 +439,24 @@ class _GalleryCardState extends State<GalleryCard> {
   }
 
   void _resolve() {
+    final generation = ++_previewGeneration;
     final source = widget.source;
     _preview = widget.item.originalUrl.isNotEmpty
         ? Future.value(widget.item)
         : source == null
         ? null
-        : GalleryPreview.load(source, widget.item);
+        : GalleryPreview.load(
+            source,
+            widget.item,
+            isActive: () => mounted && generation == _previewGeneration,
+          );
+  }
+
+  @override
+  void dispose() {
+    _previewGeneration++;
+    GalleryPreview.releaseInactive();
+    super.dispose();
   }
 
   @override
@@ -559,18 +484,39 @@ class _GalleryCardState extends State<GalleryCard> {
                       future: _preview,
                       builder: (context, result) {
                         final url = result.data?.originalUrl ?? '';
-                        if (url.isNotEmpty) return QualityImage(url: url);
-                        if (result.connectionState == ConnectionState.waiting) {
-                          return const Center(
-                            child: CircularProgressIndicator(),
+                        final placeholder = item.cover.isEmpty
+                            ? const ColoredBox(color: Color(0xFF24242D))
+                            : Image.network(
+                                item.cover,
+                                key: const ValueKey(
+                                  'gallery-preview-thumbnail',
+                                ),
+                                cacheWidth: 320,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, _, _) =>
+                                    const ColoredBox(color: Color(0xFF24242D)),
+                              );
+                        if (url.isNotEmpty) {
+                          return QualityImage(
+                            key: const ValueKey('gallery-preview-original'),
+                            url: url,
+                            placeholder: placeholder,
                           );
                         }
-                        return Center(
-                          child: TextButton.icon(
-                            icon: const Icon(Icons.refresh),
-                            label: const Text('加载高清预览'),
-                            onPressed: () => setState(_resolve),
-                          ),
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            placeholder,
+                            if (result.connectionState !=
+                                ConnectionState.waiting)
+                              Center(
+                                child: TextButton.icon(
+                                  icon: const Icon(Icons.refresh, size: 16),
+                                  label: const Text('重试'),
+                                  onPressed: () => setState(_resolve),
+                                ),
+                              ),
+                          ],
                         );
                       },
                     ),
@@ -578,75 +524,49 @@ class _GalleryCardState extends State<GalleryCard> {
                 ),
                 if (badges.isNotEmpty)
                   Positioned(
-                    right: 6,
-                    top: 6,
-                    child: Wrap(
-                      spacing: 4,
-                      children: [
-                        for (final badge in badges)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black87,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              badge,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 11,
-                              ),
-                            ),
-                          ),
-                      ],
+                    top: 4,
+                    right: 4,
+                    left: 4,
+                    child: _CoverText(
+                      badges.join(' '),
+                      textAlign: TextAlign.right,
                     ),
                   ),
                 Positioned(
-                  left: 6,
-                  bottom: 6,
+                  left: 4,
+                  bottom: 4,
                   child: _ImageLikes(count: item.likes),
-                ),
-                Positioned(
-                  right: 6,
-                  bottom: 6,
-                  child: IconButton(
-                    key: const ValueKey('gallery-card-favorite'),
-                    tooltip: '加入收藏夹',
-                    style: IconButton.styleFrom(
-                      backgroundColor: Colors.black87,
-                    ),
-                    icon: Icon(
-                      favorite ? Icons.bookmark : Icons.bookmark_border,
-                      color: favorite ? Colors.pinkAccent : Colors.white,
-                    ),
-                    onPressed: _store == null
-                        ? null
-                        : () async {
-                            await _store!.toggleGalleryFavorite(
-                              item.source,
-                              item.id,
-                            );
-                            if (mounted) setState(() {});
-                          },
-                  ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 6),
-          TranslatedText(
-            item.title,
-            key: const ValueKey('gallery-card-title'),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 13.5,
-              fontWeight: FontWeight.w600,
-            ),
+          const SizedBox(height: 3),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TranslatedText(
+                  item.title,
+                  key: const ValueKey('gallery-card-title'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: _cardTitleStyle,
+                ),
+              ),
+              _CardFavorite(
+                key: const ValueKey('gallery-card-favorite'),
+                selected: favorite,
+                onPressed: _store == null
+                    ? null
+                    : () async {
+                        await _store!.toggleGalleryFavorite(
+                          item.source,
+                          item.id,
+                        );
+                        if (mounted) setState(() {});
+                      },
+              ),
+            ],
           ),
           if (item.tags.isNotEmpty) CardTags(tags: item.tags),
           const SizedBox(height: 3),
@@ -692,16 +612,16 @@ class CardTags extends StatelessWidget {
   final List<String> tags;
   @override
   Widget build(BuildContext context) => SizedBox(
-    height: 42,
+    height: 23 * MediaQuery.textScalerOf(context).scale(1),
     child: ListView(
       scrollDirection: Axis.horizontal,
       children: [
-        for (final tag in tags.take(4))
+        for (final tag in tags.where((tag) => !isDurationLabel(tag)).take(4))
           Padding(
-            padding: const EdgeInsets.only(right: 4, top: 3),
+            padding: const EdgeInsets.only(right: 3, top: 2),
             child: Container(
               constraints: const BoxConstraints(maxWidth: 100),
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
               decoration: BoxDecoration(
                 color: const Color(0xFF2A2A35),
                 borderRadius: BorderRadius.circular(12),
@@ -719,56 +639,193 @@ class CardTags extends StatelessWidget {
   );
 }
 
-class _ImageLikes extends StatelessWidget {
-  const _ImageLikes({this.count = 0});
-  final int count;
+const _cardTitleStyle = TextStyle(
+  color: Colors.white,
+  fontSize: 12,
+  height: 1.2,
+  fontWeight: FontWeight.w600,
+);
+
+class _CardFavorite extends StatelessWidget {
+  const _CardFavorite({super.key, required this.selected, this.onPressed});
+  final bool selected;
+  final VoidCallback? onPressed;
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-    decoration: BoxDecoration(
-      color: Colors.black87,
-      borderRadius: BorderRadius.circular(5),
+  Widget build(BuildContext context) => IconButton(
+    tooltip: selected ? '取消收藏' : '加入收藏夹',
+    padding: EdgeInsets.zero,
+    constraints: const BoxConstraints.tightFor(width: 24, height: 24),
+    style: IconButton.styleFrom(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
     ),
-    child: Text(
-      '❤ ${count > 0 ? count : '—'}',
-      style: const TextStyle(color: Colors.white, fontSize: 10),
+    iconSize: 16,
+    icon: Icon(
+      selected ? Icons.favorite : Icons.favorite_border,
+      color: selected ? Colors.pinkAccent : Colors.white70,
+    ),
+    onPressed: onPressed,
+  );
+}
+
+class _CoverText extends StatelessWidget {
+  const _CoverText(this.text, {this.textAlign});
+  final String text;
+  final TextAlign? textAlign;
+  @override
+  Widget build(BuildContext context) => Text(
+    text,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    textAlign: textAlign,
+    style: const TextStyle(
+      color: Colors.white,
+      fontSize: 9,
+      shadows: [Shadow(color: Colors.black, blurRadius: 3)],
     ),
   );
 }
 
+class _ImageLikes extends StatelessWidget {
+  const _ImageLikes({this.count = 0});
+  final int count;
+  @override
+  Widget build(BuildContext context) =>
+      _CoverText('❤ ${count > 0 ? count : '—'}');
+}
+
+/// One geometry for shelves and category grids; three complete phone columns.
+abstract final class ContentCardLayout {
+  static const inset = 10.0;
+  static const gap = 6.0;
+  static int columns(double width) => width >= 700 ? (width / 160).floor() : 3;
+  static double width(double available) =>
+      (available - inset * 2 - gap * (columns(available) - 1)) /
+      columns(available);
+  static double videoHeight(BuildContext context, double width) =>
+      width + 86 * MediaQuery.textScalerOf(context).scale(1);
+  static double galleryHeight(BuildContext context, double width) =>
+      width / 0.8 + 86 * MediaQuery.textScalerOf(context).scale(1);
+}
+
 class QualityImage extends StatefulWidget {
-  const QualityImage({super.key, required this.url, this.cacheWidth});
+  const QualityImage({
+    super.key,
+    required this.url,
+    this.cacheWidth,
+    this.fit = BoxFit.contain,
+    this.headers = const {},
+    this.placeholder,
+  });
   final String url;
   final int? cacheWidth;
+  final BoxFit fit;
+  final Map<String, String> headers;
+  final Widget? placeholder;
   @override
   State<QualityImage> createState() => _QualityImageState();
 }
 
 class _QualityImageState extends State<QualityImage> {
   int _retry = 0;
+  Timer? _deadline;
+  bool _timedOut = false;
+  bool _retrying = false;
+  ImageProvider? _provider;
+
   @override
-  Widget build(BuildContext context) => Image.network(
-    widget.url,
-    key: ValueKey('${widget.url}:$_retry'),
-    cacheWidth:
+  void initState() {
+    super.initState();
+    _startDeadline();
+  }
+
+  @override
+  void didUpdateWidget(QualityImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url ||
+        oldWidget.cacheWidth != widget.cacheWidth ||
+        oldWidget.headers.toString() != widget.headers.toString()) {
+      _timedOut = false;
+      _retry++;
+      _startDeadline();
+    }
+  }
+
+  void _startDeadline() {
+    _deadline?.cancel();
+    _deadline = Timer(const Duration(seconds: 12), () {
+      if (mounted) setState(() => _timedOut = true);
+    });
+  }
+
+  Future<void> _retryImage() async {
+    if (_retrying) return;
+    _retrying = true;
+    // Evict the exact resized provider, including headers, before re-fetching.
+    // Evicting only NetworkImage leaves a failed ResizeImage cache entry alive.
+    await _provider?.evict();
+    _retrying = false;
+    if (!mounted) return;
+    setState(() {
+      _timedOut = false;
+      _retry++;
+      _startDeadline();
+    });
+  }
+
+  Widget _retryButton() => Center(
+    child: TextButton.icon(
+      key: const ValueKey('quality-image-retry'),
+      onPressed: _retryImage,
+      icon: const Icon(Icons.refresh, size: 16),
+      label: const Text('重试', style: TextStyle(fontSize: 11)),
+      style: TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+        minimumSize: const Size(48, 32),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final width =
         widget.cacheWidth ??
         (MediaQuery.sizeOf(context).width *
                 MediaQuery.devicePixelRatioOf(context))
             .round()
-            .clamp(1, 4096),
-    fit: BoxFit.contain,
-    loadingBuilder: (context, child, progress) => progress == null
-        ? child
-        : const Center(child: CircularProgressIndicator()),
-    errorBuilder: (context, error, stack) => Center(
-      child: TextButton.icon(
-        icon: const Icon(Icons.refresh),
-        label: const Text('图片加载失败，重试'),
-        onPressed: () async {
-          await NetworkImage(widget.url).evict();
-          if (mounted) setState(() => _retry++);
-        },
-      ),
-    ),
-  );
+            .clamp(1, 4096);
+    final provider = _provider = ResizeImage.resizeIfNeeded(
+      width,
+      null,
+      NetworkImage(widget.url, headers: widget.headers),
+    );
+    if (_timedOut) return _retryButton();
+    return Image(
+      image: provider,
+      key: ValueKey('${widget.url}:$_retry'),
+      fit: widget.fit,
+      frameBuilder: (context, child, frame, synchronous) {
+        if (frame != null || synchronous) _deadline?.cancel();
+        return frame == null && !synchronous
+            ? widget.placeholder ??
+                  const Center(
+                    child: SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  )
+            : child;
+      },
+      errorBuilder: (context, error, stack) {
+        _deadline?.cancel();
+        return _retryButton();
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _deadline?.cancel();
+    super.dispose();
+  }
 }

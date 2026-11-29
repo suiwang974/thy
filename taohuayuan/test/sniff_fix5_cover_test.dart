@@ -135,7 +135,7 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 500));
       });
       await tester.pump();
-      expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
+      expect(find.byIcon(Icons.image_outlined), findsOneWidget);
     });
   });
 

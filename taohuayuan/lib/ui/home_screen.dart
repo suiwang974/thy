@@ -17,6 +17,7 @@ import 'shorts_screen.dart';
 import 'gallery_screen.dart';
 import 'search_screen.dart';
 import 'widgets.dart';
+import 'content_categories.dart';
 import 'content_translation.dart';
 
 /// 推荐页：首页。
@@ -215,10 +216,20 @@ class _HomeScreenState extends State<HomeScreen> {
         .map((entry) => entry.item)
         .where((item) => !widget.store.disabledSources.contains(item.source))
         .toList();
-    List<ScoredItem> shelf(String title) {
-      final raw = title == '短视频区' ? _shortItems : playlist;
-      final items = homeSectionItems(title, raw, widget.store.disabledSources);
-      final scored = {for (final entry in _ranked) entry.item.id: entry};
+    final displayed = homeDisplaySections(
+      playlist,
+      _shortItems,
+      widget.store.disabledSources,
+    );
+    final scored = {for (final entry in _ranked) entry.item.id: entry};
+    List<ScoredItem> shelf(String title, {bool full = false}) {
+      final items = full
+          ? homeSectionItems(
+              title,
+              title == '短视频区' ? _shortItems : playlist,
+              widget.store.disabledSources,
+            )
+          : displayed[title]!;
       return [
         for (final item in items)
           scored[item.id] ?? ScoredItem(item, 0, '竖屏短视频'),
@@ -348,14 +359,13 @@ class _HomeScreenState extends State<HomeScreen> {
             for (final title in homeSectionSources.keys) ...[
               SectionTitle(
                 title,
-                subtitle: '→ 右侧幻灯片查看更多 →',
                 trailing: TextButton(
                   key: ValueKey('home-more-$title'),
                   onPressed: () => Navigator.of(context).push(
                     MaterialPageRoute(
                       builder: (_) => HomeCategoryScreen(
                         title: title,
-                        items: shelf(title),
+                        items: shelf(title, full: true),
                         fetchPages: widget.autoLoad,
                         webSearch: _webRunner,
                         store: widget.store,
@@ -364,23 +374,26 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                   ),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 30),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
                   child: const Text('查看更多…'),
                 ),
               ),
               shelf(title).isEmpty
                   ? SizedBox(
-                      height: 225,
+                      height: 72,
                       child: Center(
                         child: Padding(
                           padding: const EdgeInsets.all(16),
-                          child: Text(
-                            _loading ? '正在加载…' : '该分区暂无内容，请开启对应源或下拉重试',
-                          ),
+                          child: Text(_loading ? '正在加载…' : '该分区暂无内容'),
                         ),
                       ),
                     )
                   : _horizontalList(
-                      shelf(title).take(12).toList(),
+                      shelf(title),
                       shelf(title).map((entry) => entry.item).toList(),
                       section: title,
                     ),
@@ -418,15 +431,20 @@ class _HomeScreenState extends State<HomeScreen> {
     List<VideoItem> playlist, {
     String section = '推荐',
   }) {
+    final cardWidth = ContentCardLayout.width(MediaQuery.sizeOf(context).width);
     return SizedBox(
-      height: 225,
-      child: ListView.builder(
+      key: ValueKey('home-shelf-$section'),
+      height: ContentCardLayout.videoHeight(context, cardWidth),
+      child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
+        padding: const EdgeInsets.symmetric(
+          horizontal: ContentCardLayout.inset,
+        ),
         itemCount: items.length,
-        itemBuilder: (_, i) => Container(
-          width: (MediaQuery.sizeOf(context).width / 3).clamp(118, 210),
-          margin: const EdgeInsets.only(right: 12),
+        separatorBuilder: (_, _) =>
+            const SizedBox(width: ContentCardLayout.gap),
+        itemBuilder: (_, i) => SizedBox(
+          width: cardWidth,
           child: VideoCard(
             item: items[i].item,
             reason: items[i].reason,
@@ -589,17 +607,6 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
     if (_page < newKnown) setState(() => _page++);
   }
 
-  List<String> get _categories => [
-    '全部',
-    if (_category != '全部') _category,
-    ..._items
-        .expand((entry) => entry.item.keywords)
-        .map((tag) => tag.trim())
-        .where((tag) => tag.isNotEmpty && tag != '全部' && tag != _category)
-        .toSet()
-        .take(20),
-  ];
-
   List<ScoredItem> get _filtered {
     final values = _items
         .where(
@@ -609,7 +616,7 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
           (entry) =>
               _category == '全部' ||
               _queryLoadedFor == _category ||
-              entry.item.keywords.contains(_category),
+              matchesContentCategory(_category, entry.item.keywords),
         )
         .toList();
     switch (_sort) {
@@ -646,20 +653,14 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
               child: Row(
                 children: [
                   Expanded(
-                    child: DropdownButtonFormField<String>(
+                    child: CompactDropdown(
                       key: const ValueKey('category-filter'),
-                      initialValue: _category,
-                      decoration: const InputDecoration(labelText: '类别'),
-                      items: [
-                        for (final category in _categories)
-                          DropdownMenuItem(
-                            value: category,
-                            child: Text(category),
-                          ),
-                      ],
+                      label: '类别',
+                      value: _category,
+                      options: contentCategories,
                       onChanged: (value) {
                         setState(() {
-                          _category = value ?? '全部';
+                          _category = value;
                           _page = 1;
                           _queryLoadedFor = null;
                         });
@@ -669,19 +670,14 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
                       },
                     ),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 8),
                   Expanded(
-                    child: DropdownButtonFormField<String>(
+                    child: CompactDropdown(
                       key: const ValueKey('sort-filter'),
-                      initialValue: _sort,
-                      decoration: const InputDecoration(labelText: '排序'),
-                      items: const [
-                        DropdownMenuItem(value: '推荐', child: Text('推荐')),
-                        DropdownMenuItem(value: '最新', child: Text('最新')),
-                        DropdownMenuItem(value: '最多观看', child: Text('最多观看')),
-                      ],
-                      onChanged: (value) =>
-                          setState(() => _sort = value ?? '推荐'),
+                      label: '排序',
+                      value: _sort,
+                      options: const ['推荐', '最新', '最多观看'],
+                      onChanged: (value) => setState(() => _sort = value),
                     ),
                   ),
                 ],
@@ -700,14 +696,17 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
               ),
             Expanded(
               child: GridView.builder(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.all(ContentCardLayout.inset),
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: MediaQuery.sizeOf(context).shortestSide >= 600
-                      ? 3
-                      : 2,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 14,
-                  childAspectRatio: 0.78,
+                  crossAxisCount: ContentCardLayout.columns(
+                    MediaQuery.sizeOf(context).width,
+                  ),
+                  crossAxisSpacing: ContentCardLayout.gap,
+                  mainAxisSpacing: 8,
+                  mainAxisExtent: ContentCardLayout.videoHeight(
+                    context,
+                    ContentCardLayout.width(MediaQuery.sizeOf(context).width),
+                  ),
                 ),
                 itemCount: visible.length,
                 itemBuilder: (context, i) => VideoCard(

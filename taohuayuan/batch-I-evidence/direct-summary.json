@@ -1,0 +1,288 @@
+{
+  "mode": "supplemental direct flutter_tester, assertions enabled; not standard flutter test",
+  "results": [
+    {
+      "file": "adblock_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=adblock_test.dart passed=6 failed=0 skipped=0"
+    },
+    {
+      "file": "apk_verify_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=apk_verify_test.dart passed=7 failed=0 skipped=0"
+    },
+    {
+      "file": "app_background_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=app_background_test.dart passed=2 failed=0 skipped=0"
+    },
+    {
+      "file": "app_update_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=app_update_test.dart passed=10 failed=0 skipped=0"
+    },
+    {
+      "file": "baseline_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=baseline_test.dart passed=8 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_d_author_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_d_author_test.dart passed=8 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_d_external_browser_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_d_external_browser_test.dart passed=4 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_d_translation_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_d_translation_test.dart passed=13 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_d_widget_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_d_widget_test.dart passed=3 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_e_short_sources_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_e_short_sources_test.dart passed=14 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_e_webview_feed_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_e_webview_feed_test.dart passed=11 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_h_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_h_test.dart passed=33 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_i_player_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_i_player_test.dart passed=5 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_i_short_gallery_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_i_short_gallery_test.dart passed=15 failed=0 skipped=0"
+    },
+    {
+      "file": "batch_i_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=batch_i_test.dart passed=15 failed=0 skipped=0"
+    },
+    {
+      "file": "candidate_store_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=candidate_store_test.dart passed=9 failed=0 skipped=0"
+    },
+    {
+      "file": "download_button_layout_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=download_button_layout_test.dart passed=1 failed=0 skipped=0"
+    },
+    {
+      "file": "filters_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=filters_test.dart passed=5 failed=0 skipped=0"
+    },
+    {
+      "file": "fullscreen_controls_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=fullscreen_controls_test.dart passed=4 failed=0 skipped=0"
+    },
+    {
+      "file": "gallery_metadata_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=gallery_metadata_test.dart passed=9 failed=0 skipped=0"
+    },
+    {
+      "file": "gallery_sources_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=gallery_sources_test.dart passed=25 failed=0 skipped=0"
+    },
+    {
+      "file": "global_search_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=global_search_test.dart passed=26 failed=0 skipped=0"
+    },
+    {
+      "file": "kfan2_hub91_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=kfan2_hub91_test.dart passed=6 failed=0 skipped=0"
+    },
+    {
+      "file": "live_verify_test.dart",
+      "exit": 1,
+      "summary": "DIRECT_RESULT file=live_verify_test.dart passed=3 failed=7 skipped=0"
+    },
+    {
+      "file": "meta_fix_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=meta_fix_test.dart passed=12 failed=0 skipped=0"
+    },
+    {
+      "file": "native_sniffer_bridge_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=native_sniffer_bridge_test.dart passed=17 failed=0 skipped=0"
+    },
+    {
+      "file": "page_translator_providers_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=page_translator_providers_test.dart passed=22 failed=0 skipped=0"
+    },
+    {
+      "file": "page_translator_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=page_translator_test.dart passed=9 failed=0 skipped=0"
+    },
+    {
+      "file": "profile_refresh_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=profile_refresh_test.dart passed=3 failed=0 skipped=0"
+    },
+    {
+      "file": "recommend_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=recommend_test.dart passed=12 failed=0 skipped=0"
+    },
+    {
+      "file": "redgifs_protocol_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=redgifs_protocol_test.dart passed=11 failed=0 skipped=0"
+    },
+    {
+      "file": "rule_json_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=rule_json_test.dart passed=2 failed=0 skipped=0"
+    },
+    {
+      "file": "search_map_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=search_map_test.dart passed=5 failed=0 skipped=0"
+    },
+    {
+      "file": "search_service_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=search_service_test.dart passed=21 failed=0 skipped=0"
+    },
+    {
+      "file": "search_status_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=search_status_test.dart passed=2 failed=0 skipped=0"
+    },
+    {
+      "file": "shorts_preload_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=shorts_preload_test.dart passed=13 failed=0 skipped=0"
+    },
+    {
+      "file": "shorts_search_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=shorts_search_test.dart passed=4 failed=0 skipped=0"
+    },
+    {
+      "file": "shorts_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=shorts_test.dart passed=10 failed=0 skipped=0"
+    },
+    {
+      "file": "sniff_fix4_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=sniff_fix4_test.dart passed=14 failed=0 skipped=0"
+    },
+    {
+      "file": "sniff_fix5_cover_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=sniff_fix5_cover_test.dart passed=8 failed=0 skipped=0"
+    },
+    {
+      "file": "sniff_fix5_mp4_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=sniff_fix5_mp4_test.dart passed=22 failed=0 skipped=0"
+    },
+    {
+      "file": "sniff_fix5_preview_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=sniff_fix5_preview_test.dart passed=11 failed=0 skipped=0"
+    },
+    {
+      "file": "sniffer_channel_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=sniffer_channel_test.dart passed=6 failed=0 skipped=0"
+    },
+    {
+      "file": "sniffer_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=sniffer_test.dart passed=11 failed=0 skipped=0"
+    },
+    {
+      "file": "source_registry_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=source_registry_test.dart passed=8 failed=0 skipped=0"
+    },
+    {
+      "file": "source_session_policy_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=source_session_policy_test.dart passed=8 failed=0 skipped=0"
+    },
+    {
+      "file": "sources_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=sources_test.dart passed=29 failed=0 skipped=0"
+    },
+    {
+      "file": "store_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=store_test.dart passed=10 failed=0 skipped=0"
+    },
+    {
+      "file": "stream_resolver_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=stream_resolver_test.dart passed=38 failed=0 skipped=0"
+    },
+    {
+      "file": "transfer_hls_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=transfer_hls_test.dart passed=8 failed=0 skipped=0"
+    },
+    {
+      "file": "translator_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=translator_test.dart passed=3 failed=0 skipped=0"
+    },
+    {
+      "file": "ts_remuxer_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=ts_remuxer_test.dart passed=2 failed=0 skipped=0"
+    },
+    {
+      "file": "video_item_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=video_item_test.dart passed=5 failed=0 skipped=0"
+    },
+    {
+      "file": "web_search_test.dart",
+      "exit": 0,
+      "summary": "DIRECT_RESULT file=web_search_test.dart passed=1 failed=0 skipped=0"
+    }
+  ],
+  "socket_or_network_files_not_run": [
+    "batch_e_hls_session_test.dart",
+    "downloader_test.dart",
+    "page_translator_network_test.dart",
+    "transfer_engine_test.dart",
+    "transfer_segment_test.dart",
+    "transfer_speed_test.dart",
+    "update_download_test.dart"
+  ],
+  "notes": [
+    "live_verify_test.dart network calls blocked by sandbox; seven errors are not application regression evidence.",
+    "All direct-engine runs enable assertions; these results do not satisfy standard flutter test acceptance."
+  ]
+}

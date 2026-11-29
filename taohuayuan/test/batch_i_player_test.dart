@@ -1,0 +1,304 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:taohuayuan/models/video_item.dart';
+import 'package:taohuayuan/services/official_player_layout.dart';
+import 'package:taohuayuan/services/store.dart';
+import 'package:taohuayuan/ui/official_player_page.dart';
+import 'package:taohuayuan/ui/player_screen.dart';
+import 'package:taohuayuan/ui/widgets.dart';
+
+import 'support/fake_webview.dart';
+
+void phone(WidgetTester tester) {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = const Size(390, 844);
+  addTearDown(() {
+    tester.view.resetDevicePixelRatio();
+    tester.view.resetPhysicalSize();
+  });
+}
+
+Future<Store> store() async {
+  SharedPreferences.setMockInitialValues({});
+  final store = await Store.load();
+  await store.setTranslateEnabled(false);
+  return store;
+}
+
+Future<void> openOfficial(WidgetTester tester, Store store) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: PlayerScreen(
+        item: const VideoItem(
+          id: 'official-layout',
+          title: '详情标题',
+          source: 'fixture',
+          pageUrl: 'https://example.test/watch/1',
+        ),
+        store: store,
+        autoplay: false,
+      ),
+    ),
+  );
+  final button = find.text('没画面？用官方播放器');
+  await tester.ensureVisible(button);
+  await tester.tap(button);
+  await tester.pump();
+}
+
+void main() {
+  late FakeWebViewPlatform web;
+  setUp(() {
+    web = FakeWebViewPlatform();
+    WebViewPlatform.instance = web;
+  });
+
+  testWidgets(
+    'I-6 official page fills phone and has only three toolbar actions',
+    (tester) async {
+      phone(tester);
+      await openOfficial(tester, await store());
+      expect(find.byType(OfficialPlayerPage), findsOneWidget);
+      expect(find.byKey(const ValueKey('player-video')), findsNothing);
+      expect(find.text('相关影片'), findsNothing);
+      final rect = tester.getRect(find.byKey(const ValueKey('fake-web-view')));
+      expect(rect.width, 390);
+      expect(rect.height, greaterThan(750));
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byType(IconButton),
+        ),
+        findsNWidgets(2),
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byType(TextButton),
+        ),
+        findsOneWidget,
+      );
+      expect(web.controllers.single.url, 'https://example.test/watch/1');
+      await tester.tap(find.byKey(const ValueKey('official-player-back')));
+      await tester.pump();
+      expect(find.byType(OfficialPlayerPage), findsNothing);
+      expect(find.text('详情标题'), findsWidgets);
+      expect(web.controllers.single.url, 'about:blank');
+      expect(
+        web.controllers.single.scripts.any((s) => s.contains('v.pause()')),
+        isTrue,
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 25));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'I-6 official completion injects player focus without forcing mute or autoplay',
+    (tester) async {
+      phone(tester);
+      await openOfficial(tester, await store());
+      final controller = web.controllers.single;
+      controller.delegate!.finished!(controller.url!);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 4));
+      expect(controller.scripts, contains(officialPlayerLayoutJs));
+      expect(officialPlayerLayoutJs, isNot(contains('.muted =')));
+      expect(officialPlayerLayoutJs, isNot(contains('.play()')));
+      expect(officialPlayerLayoutJs, contains('allowfullscreen'));
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(find.byType(OfficialPlayerPage), findsNothing);
+      expect(find.byKey(const ValueKey('player-video')), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 25));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'I-6 official timeout exposes refresh and retry; refresh has a fresh deadline',
+    (tester) async {
+      phone(tester);
+      await openOfficial(tester, await store());
+      await tester.pump(const Duration(seconds: 15));
+      expect(find.text('官方播放器网络加载超时'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('official-player-retry-direct')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('official-player-reload')));
+      await tester.pump();
+      expect(web.controllers.length, 2);
+      expect(web.controllers.first.url, 'about:blank');
+      expect(find.text('官方播放器网络加载超时'), findsNothing);
+      await tester.pump(const Duration(seconds: 14));
+      expect(find.text('官方播放器网络加载超时'), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('官方播放器网络加载超时'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 25));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'I-6 related-size image retry performs another HTTP fetch with Referer',
+    (tester) async {
+      phone(tester);
+      final client = ImageClient();
+      debugNetworkImageHttpClientProvider = () => client;
+      addTearDown(() {
+        debugNetworkImageHttpClientProvider = null;
+        PaintingBinding.instance.imageCache.clear();
+      });
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 112,
+              height: 63,
+              child: PosterThumb(
+                item: VideoItem(
+                  id: 'related-image',
+                  title: '相关影片',
+                  source: 'fixture',
+                  poster: 'https://example.test/related.jpg',
+                  pageUrl: 'https://example.test/watch/1',
+                ),
+                width: 112,
+                height: 63,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      expect(find.byKey(const ValueKey('quality-image-retry')), findsOneWidget);
+      expect(client.requests, hasLength(1));
+      expect(
+        client.requests.single.headers.values['Referer'],
+        'https://example.test/watch/1',
+      );
+      client.status = 200;
+      await tester.tap(find.byKey(const ValueKey('quality-image-retry')));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(client.requests, hasLength(2));
+      expect(find.byKey(const ValueKey('quality-image-retry')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      debugNetworkImageHttpClientProvider = null;
+    },
+  );
+
+  testWidgets('I-6 hung image reaches retry instead of spinning forever', (
+    tester,
+  ) async {
+    phone(tester);
+    final client = ImageClient()..hang = true;
+    debugNetworkImageHttpClientProvider = () => client;
+    addTearDown(() {
+      debugNetworkImageHttpClientProvider = null;
+      PaintingBinding.instance.imageCache.clear();
+    });
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 112,
+            height: 63,
+            child: QualityImage(url: 'https://example.test/stall.jpg'),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 12));
+    expect(find.byKey(const ValueKey('quality-image-retry')), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    client.pending.complete(ImageResponse(503));
+    await tester.pump();
+    debugNetworkImageHttpClientProvider = null;
+  });
+}
+
+class ImageClient implements HttpClient {
+  final requests = <ImageRequest>[];
+  final pending = Completer<HttpClientResponse>();
+  int status = 503;
+  bool hang = false;
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    final request = ImageRequest(this);
+    requests.add(request);
+    return request;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class ImageRequest implements HttpClientRequest {
+  ImageRequest(this.client);
+  final ImageClient client;
+  @override
+  final ImageHeaders headers = ImageHeaders();
+  @override
+  Future<HttpClientResponse> close() async =>
+      client.hang ? client.pending.future : ImageResponse(client.status);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class ImageHeaders implements HttpHeaders {
+  final values = <String, Object>{};
+  @override
+  void add(String name, Object value, {bool preserveHeaderCase = false}) {
+    values[name] = value;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class ImageResponse extends Stream<List<int>> implements HttpClientResponse {
+  ImageResponse(this.statusCode);
+  static final bytes = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==',
+  );
+  @override
+  final int statusCode;
+  @override
+  int get contentLength => bytes.length;
+  @override
+  HttpClientResponseCompressionState get compressionState =>
+      HttpClientResponseCompressionState.notCompressed;
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int>)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => Stream<List<int>>.value(bytes).listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}

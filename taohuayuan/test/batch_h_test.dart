@@ -332,7 +332,10 @@ void main() {
       expect(find.text('官方播放器网络加载超时'), findsNothing);
       await tester.pump(const Duration(seconds: 8));
       expect(find.text('官方播放器网络加载超时'), findsOneWidget);
-      expect(find.text('在浏览器打开'), findsWidgets);
+      expect(
+        find.byKey(const ValueKey('official-player-reload')),
+        findsOneWidget,
+      );
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 20));
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -444,7 +447,6 @@ void main() {
       'niacg',
       'lianzu11',
       'hanimeone',
-      'rule34videos',
       'eporner',
     ]) {
       expect(
@@ -461,6 +463,18 @@ void main() {
         (source) => shortStreamSourceIds.contains(source.id),
       ),
       isTrue,
+    );
+    expect(
+      isShortForShorts(
+        _video('r34-short', source: 'rule34videos', seconds: 20),
+      ),
+      isTrue,
+    );
+    expect(
+      isShortForShorts(
+        _video('r34-unknown', source: 'rule34videos', seconds: 0),
+      ),
+      isFalse,
     );
     expect(isShortForShorts(_video('boundary', seconds: 180)), isTrue);
     expect(isShortForShorts(_video('long', seconds: 181)), isFalse);
@@ -699,7 +713,7 @@ void main() {
       final grid = tester.widget<SliverGrid>(find.byType(SliverGrid));
       final delegate =
           grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
-      expect(delegate.crossAxisCount, 2);
+      expect(delegate.crossAxisCount, 3);
       await tester.pumpWidget(const SizedBox());
     },
   );

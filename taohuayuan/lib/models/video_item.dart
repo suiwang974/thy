@@ -28,6 +28,8 @@ class VideoItem {
   /// 点赞率 0–100（第 54 条：详情页相关视频/主视频的点赞率；0 = 源站没给，
   /// 显示时写“未知”，不要编一个）。
   final int likeRate;
+  final int
+  likes; // Source count, 0 means unavailable; never derive from views/rate.
 
   /// 作者的视频总数（第 54 条：Hanime 详情页作者卡片写“90 个视频”；
   /// 0 = 视频页/作者页没给这个数，显示时写“视频数未知”，不要编。
@@ -55,6 +57,7 @@ class VideoItem {
     this.views = 0,
     this.publishedAtMs = 0,
     this.likeRate = 0,
+    this.likes = 0,
     this.authorVideoCount = 0,
   });
 
@@ -140,6 +143,7 @@ class VideoItem {
     int? views,
     int? publishedAtMs,
     int? likeRate,
+    int? likes,
     int? authorVideoCount,
   }) => VideoItem(
     id: id,
@@ -161,6 +165,7 @@ class VideoItem {
     views: views ?? this.views,
     publishedAtMs: publishedAtMs ?? this.publishedAtMs,
     likeRate: likeRate ?? this.likeRate,
+    likes: likes ?? this.likes,
     authorVideoCount: authorVideoCount ?? this.authorVideoCount,
   );
 
@@ -260,6 +265,7 @@ class VideoItem {
     'views': views,
     'publishedAtMs': publishedAtMs,
     'likeRate': likeRate,
+    'likes': likes,
     'authorVideoCount': authorVideoCount,
   };
 
@@ -291,6 +297,7 @@ class VideoItem {
     views: ((j['views'] ?? 0) as num).toInt(),
     publishedAtMs: ((j['publishedAtMs'] ?? 0) as num).toInt(),
     likeRate: ((j['likeRate'] ?? 0) as num).toInt(),
+    likes: ((j['likes'] ?? 0) as num).toInt(),
     authorVideoCount: ((j['authorVideoCount'] ?? 0) as num).toInt(),
   );
 }

@@ -7,6 +7,7 @@ import '../models/video_item.dart';
 import '../data/sources.dart';
 import '../data/redgifs_api.dart';
 import '../data/short_video_sources.dart';
+import '../data/additional_short_sources.dart';
 import 'short_video_hls.dart';
 import 'playback_fallback.dart';
 import 'web_search.dart';
@@ -167,6 +168,9 @@ class StreamResolver {
     'redgifs',
     'swag',
     'shorties',
+    'popkontv',
+    'soop',
+    'tikporn',
   };
 
   /// 预探时补全的条目（封面/时长）：key 是条目 id。
@@ -1710,6 +1714,20 @@ class StreamResolver {
     VideoItem item, {
     bool forceRefresh = false,
   }) async {
+    final additional = switch (item.source) {
+      'popkontv' => PopkonSource.shared,
+      'soop' => SoopShortSource.shared,
+      'tikporn' => TikPornSource.shared,
+      _ => null,
+    };
+    if (additional != null) {
+      try {
+        final result = await additional.resolvePlayback(item.id);
+        if (result != null) return ResolvedStream(result.url, result.headers);
+      } catch (_) {}
+      lastFailureReason = '${additional.name} 暂无可用直链，请使用官方播放器';
+      return null;
+    }
     if (item.source == 'redgifs') {
       try {
         final page = Uri.tryParse(item.pageUrl ?? '');

@@ -137,7 +137,14 @@ void main() {
           .where(
             (s) =>
                 s.requiresProxy &&
-                !const {'redgifs', 'swag', 'shorties'}.contains(s.id),
+                !const {
+                  'redgifs',
+                  'swag',
+                  'shorties',
+                  'popkontv',
+                  'soop',
+                  'tikporn',
+                }.contains(s.id),
           )
           .every((s) => s.isDomestic),
       isTrue,
