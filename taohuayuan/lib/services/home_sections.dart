@@ -3,16 +3,21 @@ import 'shorts_feed.dart';
 
 const homeSectionSources = <String, Set<String>>{
   '推荐': {},
-  // 批 N-7b：名单里只留 App 里真实存在的源。iwara/hentaihaven/gamcore、
+  // 批 N-7b：名单里只留 App 里真实存在的源。gamcore、
   // porn91/drama91/cool18/cosplaytele/chub、jable/missav/supjav/av123/
   // ixxx/thumbzilla/tubesafari 在 Hentai-Park 插件里有、App 没接，写进来
   // 也匹配不到任何视频（等批 G 接）；tikporn 已注册、niacg 存在，都保留。
+  // 批 G-1：iwara 已接，进 3D 区。批 G-2：hentaihaven 已接，进 3D 区。
   '3D区': {
     'rule34videos',
     'redgifs',
     'kfan2',
     '91hub',
     'niacg',
+    // 批 G-1：iwara 进 3D 区。
+    'iwara',
+    // 批 G-2：hentaihaven 进 3D 区。
+    'hentaihaven',
   },
   '国产区': {
     'kfan2',

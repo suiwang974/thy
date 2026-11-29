@@ -5,6 +5,8 @@ import 'package:http/http.dart' as http;
 
 import '../models/video_item.dart';
 import '../data/sources.dart';
+import '../data/hentaihaven_api.dart';
+import '../data/iwara_api.dart';
 import '../data/redgifs_api.dart';
 import '../data/short_video_sources.dart';
 import '../data/additional_short_sources.dart';
@@ -24,7 +26,11 @@ import 'web_search.dart';
 /// - pornhub 详情页里有 mediaDefinitions JSON：4 档 HLS master.m3u8
 ///   （1080/720/480/240）+ 一个 get_media 接口地址，调它拿签名 mp4
 ///   （2026-11-09 VM 验通：视频页 200、mediaDefinitions 5 条、get_media
-///   返回 480p mp4 直链；签名约 2 小时过期还绑 IP，不进缓存）；
+///   返回 480p mp4 直链；签名约 2 小时过期还绑 IP，不进缓存）。
+///   2026-11-29 补充（代理 curl 实测）：get_media 不带会话 Cookie 回 []，
+///   带详情页 Cookie + Referer 才回 quality 数组；token 每次拉详情页都换，
+///   详情页和 get_media 必须同一次会话（见 _fetchPornhubGetMediaWithSession）。
+///   默认播的 mp4 取 ≤1080 的最高档（插件 preferred 规则）。
 /// - xhamster 详情页里有直链：<noscript><video src> 是 720p 签名 mp4，
 ///   另有 video-nss.xhcdn.com 的 HLS master（_TPL_.h264.mp4.m3u8，
 ///   拉下来是含 720p 变体的主列表，媒体列表 302 个 .ts 分片；
@@ -32,7 +38,10 @@ import 'web_search.dart';
 ///   注意签名有使用次数限制（limit=3），同一地址反复探会 403——
 ///   所以解析现算、不缓存，播/下失败就重新解析拿新地址）；
 /// - spankbang 在 VM 下被 Cloudflare 403，没见过真页：HTTP 解析不到就
-///   返回失败原因，走 WebView 嗅探（不要假装解析到了）；
+///   返回失败原因，走 WebView 嗅探（不要假装解析到了）。批 G-5：
+///   parseSpankbangVideos 已按插件 parseVideos() 实现（var stream_data
+///   每档 mp4，preferred ≤720p），但本机代理仍 403、没见过真页；
+///   HTTP 通不过时走 WebView 嗅探，手机实测为准。
 /// - 通用兜底：上面都没抓到时，对整页做一次通用 mp4/m3u8 扫描
 ///   （排除缩略图预览 .t.mp4 和 thumb 域名），抓到可用的就用；
 /// - 解析不到就返回 null，但要把具体原因写进 lastFailureReason，
@@ -177,12 +186,23 @@ class StreamResolver {
     'eporner',
     'pornhub',
     'xhamster',
+    // 批 G-3：xvideos 的直链带 secure= 时间戳签名（2026-11-29 实录详情页
+    // setVideoUrlHigh 是 ?secure=...,1795957174；插件 media.scope 'session'），
+    // 不进缓存，每次现算。
+    'xvideos',
     'redgifs',
     'swag',
     'shorties',
     'popkontv',
     'soop',
     'tikporn',
+    // 批 G-1：iwara 的播放地址带 X-Version 签名、短时效，同样不进缓存。
+    'iwara',
+    // 批 G-2：hentaihaven 的 HLS 清单 CDN 会换主机、按会话授权，不进缓存。
+    'hentaihaven',
+    // 批 G-5：spankbang 的 mp4 地址按会话授权（插件 media.scope 'session'），
+    // 不进缓存，每次现算。
+    'spankbang',
   };
 
   /// 预探时补全的条目（封面/时长）：key 是条目 id。
@@ -1134,31 +1154,31 @@ class StreamResolver {
       return null;
     }
     final variants = <StreamVariant>[];
-    String? bestMp4;
-    var bestMp4Q = -1;
+    // 批 G-4：默认播的 mp4 取 ≤1080 的最高档（插件 videos() 的 preferred 规则），
+    // 全都高于 1080 才取最高档；先收齐再挑，不再边扫边定。
+    final mp4s = <({int quality, String url})>[];
     String? bestHls;
     var bestHlsQ = -1;
     for (final e in entries) {
       final q = int.tryParse(e.quality) ?? 0;
       if (e.format == 'mp4') {
         if (e.url.contains('/video/get_media')) {
-          // get_media 是接口地址：调一次拿真 mp4。
-          for (final m in await _fetchPornhubGetMedia(e.url)) {
+          // get_media 是接口地址：调一次拿真 mp4。先走无 Cookie 的旧路子，
+          // 空了再走同会话重拉（见 _fetchPornhubGetMediaWithSession）。
+          var media = await _fetchPornhubGetMedia(e.url);
+          if (media.isEmpty) {
+            media = await _fetchPornhubGetMediaWithSession(page);
+          }
+          for (final m in media) {
             final mq = int.tryParse(m.quality) ?? 0;
             variants.add(StreamVariant('${m.quality}p', m.url));
-            if (mq > bestMp4Q) {
-              bestMp4Q = mq;
-              bestMp4 = m.url;
-            }
+            mp4s.add((quality: mq, url: m.url));
           }
         } else {
           variants.add(
             StreamVariant(e.quality.isEmpty ? 'mp4' : '${e.quality}p', e.url),
           );
-          if (q > bestMp4Q) {
-            bestMp4Q = q;
-            bestMp4 = e.url;
-          }
+          mp4s.add((quality: q, url: e.url));
         }
       } else if (e.format == 'hls') {
         variants.add(
@@ -1176,6 +1196,11 @@ class StreamResolver {
       );
       _variantsCache[item.id] = variants;
     }
+    mp4s.sort((a, b) => b.quality.compareTo(a.quality));
+    final bestMp4 =
+        (mp4s.where((m) => m.quality <= 1080).firstOrNull ??
+                mp4s.firstOrNull)
+            ?.url;
     final url = bestMp4 ?? bestHls;
     if (url == null) {
       lastFailureReason = 'Pornhub 只给了接口地址，没拿到真视频，去内置浏览器里嗅探下载';
@@ -1185,16 +1210,67 @@ class StreamResolver {
   }
 
   static Future<List<({String quality, String url})>> _fetchPornhubGetMedia(
-    String apiUrl,
-  ) async {
+    String apiUrl, {
+    String? cookie,
+    String? referer,
+  }) async {
     try {
+      final headers = <String, String>{'User-Agent': _ua};
+      if (cookie != null && cookie.isNotEmpty) headers['Cookie'] = cookie;
+      if (referer != null && referer.isNotEmpty) {
+        headers['Referer'] = referer;
+      }
       final res = await http
-          .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
+          .get(Uri.parse(apiUrl), headers: headers)
           .timeout(const Duration(seconds: 15));
       if (res.statusCode != 200) return [];
       return parsePornhubGetMedia(utf8.decode(res.bodyBytes));
     } catch (_) {
       return [];
+    }
+  }
+
+  /// 单次会话拿 Pornhub mp4：重拉详情页（拿 Set-Cookie + 新 token），
+  /// 再带 Cookie + Referer 调 get_media。
+  /// 2026-11-29 代理 curl 实测：不带会话 Cookie 的 get_media 回 []，
+  /// 带详情页 Cookie + Referer 才回 quality 数组（240p/480p/…，带
+  /// validfrom/validto/ip/hash 签名）；token 每次拉详情页都换，所以
+  /// 详情页和 get_media 必须同一次会话，不能拿旧 token 配新 Cookie。
+  /// Set-Cookie 是多个头拼成一个（Dart 的 http 合并时用逗号连），按逗号
+  /// 切、每段只取分号前的 name=value、没 '=' 的丢掉——Expires 里的逗号
+  /// 会切出碎段，靠“没 '=' 就丢”过滤掉；会话 Cookie 的值里没有逗号。
+  static Future<List<({String quality, String url})>>
+  _fetchPornhubGetMediaWithSession(String detailUrl) async {
+    final client = http.Client();
+    try {
+      final detail = await client
+          .get(Uri.parse(detailUrl), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 20));
+      if (detail.statusCode != 200) return [];
+      final cookies = <String>[];
+      final setCookie = detail.headers['set-cookie'];
+      if (setCookie != null) {
+        for (final part in setCookie.split(',')) {
+          final nv = part.split(';').first.trim();
+          if (nv.contains('=')) cookies.add(nv);
+        }
+      }
+      final fresh = parsePornhubMediaDefinitions(
+        utf8.decode(detail.bodyBytes),
+      );
+      final entry = fresh
+          .where((e) => e.format == 'mp4' && e.url.contains('/video/get_media'))
+          .firstOrNull;
+      if (entry == null) return [];
+      return await _fetchPornhubGetMedia(
+        entry.url,
+        cookie: cookies.join('; '),
+        referer: detailUrl,
+      );
+    } catch (_) {
+      return [];
+    } finally {
+      client.close();
     }
   }
 
@@ -1556,6 +1632,61 @@ class StreamResolver {
     }
   }
 
+  /// SpankBang 详情页 `var stream_data` -> 每档 mp4。
+  /// 供单元测试直接验（fixture 是按插件 parseVideos() 的正则拼的“插件形状”
+  /// 样本：本机代理 403 没见过真页，见 G-5 报告）。
+  /// 插件原文：从 `var stream_data` 起到 `};` 止（超过 256KB 丢弃）；
+  /// 每档取数组里的第一个地址（`\/` 还原成 `/`，须 https）；降序；
+  /// preferred = 第一个 ≤720p 的档，没有就取最低档。
+  /// Referer 由调用方（_resolveSpankbang）在 ResolvedStream 上带，不在这里拼。
+  static List<({int quality, String label, String url, bool preferred})>
+  parseSpankbangVideos(String html) {
+    final start = html.indexOf('var stream_data');
+    if (start < 0) return [];
+    final end = html.indexOf('};', start);
+    if (end < start || end - start > 256 * 1024) return [];
+    final data = html.substring(start, end + 2);
+    final out = <({int quality, String label, String url, bool preferred})>[];
+    for (final m in RegExp(
+      r'''['"](\d+p|4k)['"]\s*:\s*\[([^\]]*)\]''',
+    ).allMatches(data)) {
+      final rawQ = m.group(1)!;
+      final quality = rawQ == '4k'
+          ? 2160
+          : int.tryParse(rawQ.replaceAll('p', '')) ?? 0;
+      if (quality <= 0) continue;
+      String? url;
+      for (final x in RegExp(
+        r'''['"]([^'"]+)['"]''',
+      ).allMatches(m.group(2)!)) {
+        final cand = x.group(1)!.replaceAll(r'\/', '/');
+        if (cand.startsWith('https://')) {
+          url = cand;
+          break;
+        }
+      }
+      if (url == null) continue;
+      out.add((
+        quality: quality,
+        label: '${quality}P',
+        url: url,
+        preferred: false,
+      ));
+    }
+    out.sort((a, b) => b.quality.compareTo(a.quality));
+    if (out.isNotEmpty) {
+      final pick = out.indexWhere((v) => v.quality <= 720);
+      final idx = pick >= 0 ? pick : out.length - 1;
+      out[idx] = (
+        quality: out[idx].quality,
+        label: out[idx].label,
+        url: out[idx].url,
+        preferred: true,
+      );
+    }
+    return out;
+  }
+
   /// xhamster 详情页 HTML -> 直链（mp4 + HLS master）。
   /// mp4 在 <noscript><video src> 里（720p 签名 mp4）；HLS 在
   /// video-nss.xhcdn.com 的 _TPL_.h264.mp4.m3u8。
@@ -1717,7 +1848,9 @@ class StreamResolver {
         }
       } else if (item.source == 'eporner' ||
           item.source == 'pornhub' ||
-          item.source == 'xhamster') {
+          item.source == 'xhamster' ||
+          // 批 G-5：spankbang 同理，解析直链时已把各档缓存进 _variantsCache。
+          item.source == 'spankbang') {
         // 解析直链时已把各档缓存进 _variantsCache；没缓存说明还没解析过，
         // 先 resolve 一次（里面会缓存档位），再读缓存。
         await resolve(item);
@@ -1764,6 +1897,27 @@ class StreamResolver {
         return ResolvedStream(video.url, video.headers);
       } catch (_) {
         lastFailureReason = 'RedGifs 授权或视频请求失败，请检查代理或在手机端重试';
+        return null;
+      }
+    }
+    // 批 G-1：iwara——详情 fileUrl 拼 X-Version 签名再 GET，取最高清晰度 mp4。
+    if (item.source == 'iwara') {
+      try {
+        final id = item.id.replaceFirst(RegExp(r'^iwara-'), '');
+        final video = await IwaraApi.shared.video(id);
+        return ResolvedStream(video.url, video.headers);
+      } catch (_) {
+        lastFailureReason = 'Iwara 播放地址拿不到（可能被 Cloudflare 拦截），请检查代理或在官方页看';
+        return null;
+      }
+    }
+    // 批 G-2：hentaihaven——详情页抠分集，默认播第 1 集的 HLS（带 Referer）。
+    if (item.source == 'hentaihaven') {
+      try {
+        final video = await HentaihavenApi.shared.video(item.id);
+        return ResolvedStream(video.url, video.headers);
+      } catch (_) {
+        lastFailureReason = 'HentaiHaven 分集拿不到（可能被 Cloudflare 拦截），请检查代理或在官方页看';
         return null;
       }
     }
@@ -1866,6 +2020,22 @@ class StreamResolver {
         // 拿不到就继续往下走通用兜底扫描。
         final r = await _resolveXhamster(item, html);
         if (r != null) return r;
+      }
+      if (item.source == 'spankbang') {
+        // 批 G-5：var stream_data 里的每档 mp4（带 Referer），插件
+        // parseVideos() 的路子；本机代理 403 没见过真页，HTTP 通不过时
+        // 上面已经返回 null（403 走 _httpFailureReason），这里只处理能
+        // 拿到页的情况。拿不到就继续往下走通用兜底扫描。
+        final videos = parseSpankbangVideos(html);
+        if (videos.isNotEmpty) {
+          _variantsCache[item.id] =
+              videos.map((v) => StreamVariant(v.label, v.url)).toList();
+          final best = videos.firstWhere(
+            (v) => v.preferred,
+            orElse: () => videos.first,
+          );
+          return ResolvedStream(best.url, {'Referer': page});
+        }
       }
       // 5. 通用兜底：专属分支都没抓到时，对整页扫一次 mp4/m3u8
       //    （spankbang 这类没专属分支的源靠它捡漏；缩略图预览不算）。

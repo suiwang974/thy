@@ -481,9 +481,9 @@ void main() {
     });
 
     test('名单里不再有 App 没接的源', () {
+      // 批 G-1：iwara 已接（IwaraSource + 3D 区），不再是幻影，从名单里拿掉。
+      // 批 G-2：hentaihaven 已接，同理拿掉。
       for (final phantom in [
-        'iwara',
-        'hentaihaven',
         'gamcore',
         'porn91',
         'drama91',

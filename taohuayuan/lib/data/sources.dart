@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 
 import '../models/video_item.dart';
+import 'hentaihaven_api.dart';
+import 'iwara_api.dart';
 import 'redgifs_api.dart';
 import 'short_video_sources.dart';
 import 'additional_short_sources.dart';
@@ -1009,6 +1011,651 @@ class HtmlSearchSource extends Source {
       SourceResult(sourceId: id, sourceName: name);
 }
 
+/// ---------- 5b. XVideos：排行榜 /best + 搜索 /?k=，thumb-block 解析 ----------
+///
+/// 批 G-3：原来是 HtmlSearchSource 的通用锚点解析，home() 是空的（排行榜没接）、
+/// 搜索页的时长/作者/播放量靠锚点后面的兄弟节点硬抠。按 Hentai-Park 的
+/// xvideos.js 0.0.13 改成独立源：卡片按 `div.thumb-block` 切块，标题取
+/// `.title a`、封面取 img data-src、时长 `.duration`、播放量 `.views-count`、
+/// 作者 `.name`；home() = GET /best（排行榜，本月最佳）；搜索沿用
+/// `/?k={词}&p={页}`。
+/// 本机代理实测（2026-11-29）：/best 200、119,841 字节、27 个 thumb-block；
+/// 详情页 200、setVideoUrlHigh/Low 各 1 条（同地址 mp4_sd.mp4，带 secure= 签名，
+/// 无 \/ 转义）；video_related=[...] 在页里。
+/// 直链解析早已在 StreamResolver（parseXvideosDirectLink：High → HLS → Low，
+/// 2026-11-09 VM 验通），本批只核对不改；直链带 secure= 时间戳签名（插件
+/// media.scope 'session'），本批把 xvideos 加进 _signedSources，不进缓存。
+class XvideosSource extends Source {
+  XvideosSource({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
+  static const _base = 'https://www.xvideos.com';
+
+  @override
+  String get id => 'xvideos';
+  @override
+  String get name => 'XVideos';
+
+  @override
+  bool get webViewOnly => false;
+
+  // 批 G-3 纠正：旧代码里 xvideos 的 requiresProxy 是 false（基类只认
+  // hanime1/hanimeone）；但 xvideos 在国内直连打不开，必须走代理——按规格改成 true。
+  @override
+  bool get requiresProxy => true;
+
+  @override
+  String webSearchUrl(String query) =>
+      '$_base/?k=${Uri.encodeComponent(query)}';
+
+  @override
+  String get webHomeUrl => '$_base/';
+
+  /// 供单元测试直接验：排行榜/搜索页 HTML -> 条目（照插件 cards()）。
+  /// 按 `div.thumb-block` 切块；标题取 `.title` 的 title 属性 > 标题锚点文字
+  /// > img alt > slug 分词；封面取 img data-src（src 是 blank.gif 占位）；
+  /// 时长 `.duration`、播放量 `.views-count`、作者 `.name`；按 video.<code>
+  /// 去重；没封面也不丢（只显示文字卡），没真标题的才丢。
+  /// id 沿用旧格式 'xvideos-xvideos:<code>'（收藏/去重都认它，不改）。
+  static List<VideoItem> parseCards(String html, String base) {
+    final out = <VideoItem>[];
+    final seen = <String>{};
+    // 每个块从 `<div id="video-thumb-` 开始，到下一个同类标记为止。
+    final chunks = html.split('<div id="video-thumb-');
+    for (var i = 1; i < chunks.length; i++) {
+      final block = chunks[i];
+      final href = _first(RegExp(r'''href="(/video\.[^"]+)"'''), block);
+      if (href == null) continue;
+      final code = RegExp(
+        r'/video\.([A-Za-z0-9]+)',
+      ).firstMatch(href)?.group(1);
+      if (code == null || code.length < 5 || code.length > 32) continue;
+      if (!seen.add(code)) continue;
+      var title = _decodeEntities(
+        _first(RegExp(r'''<div class="title"[^>]*title="([^"]+)"'''), block) ??
+            '',
+      );
+      if (title.isEmpty) {
+        final anchor = RegExp(
+          r'''<div class="title"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)</a>''',
+        ).firstMatch(block)?.group(1);
+        title = _decodeEntities(_stripTags(anchor ?? '').trim());
+      }
+      if (title.isEmpty) {
+        title = _decodeEntities(
+          _first(RegExp(r'''<img[^>]+alt="([^"]+)"'''), block) ?? '',
+        );
+      }
+      if (title.isEmpty) {
+        // URL slug 当标题：/video.xxx/chill_cherry_pov_footjob -> 分词。
+        final slug = href.split('/').last.split('?').first;
+        if (slug.contains('_') || slug.contains('-')) {
+          title = Uri.decodeComponent(
+            slug,
+          ).replaceAll(RegExp(r'[_\-]+'), ' ').trim();
+        }
+      }
+      title = _cleanTitle(title);
+      if (_isJunkTitle(title)) continue;
+      final durText = _durationFromElement(block) ?? '';
+      final viewsText =
+          _first(
+            RegExp(r'''<span class="views-count">([^<]+)</span>'''),
+            block,
+          ) ??
+          '';
+      final author = _cleanTitle(
+        _first(RegExp(r'''<a class="name"[^>]*>([^<]+)</a>'''), block) ?? '',
+      );
+      final resolution =
+          _first(
+            RegExp(r'''<span class="video-hd-mark">([^<]+)</span>'''),
+            block,
+          ) ??
+          '';
+      out.add(
+        VideoItem(
+          id: 'xvideos-xvideos:$code',
+          title: title,
+          author: author,
+          durationSec: _parseDuration(durText),
+          resolution: resolution,
+          poster: _pickPoster(block, base),
+          source: 'xvideos',
+          pageUrl: href.startsWith('http') ? href : base + href,
+          views: parseViews(viewsText),
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// 供单元测试直接验：/best 页的分页链接 -> 第 page 页的地址。
+  /// /best 的分页是按月分的：页 1 是 /best 本身，页 2 起是 /best/{年月}/{页-1}
+  ///（2026-11-29 实录：data-page="1" -> /best/2026-10/1）。月份从页面的
+  /// 分页链接里现取，不按今天日期猜（/best 是上一个完整月的榜）。
+  static String? parseBestCursor(String html, int page) {
+    if (page <= 1) return '$_base/best';
+    // 属性顺序不固定（实录是 href 在前、data-page 在后），先按 <a ...> 切，
+    // 再在标签里分别找 data-page 和 href。
+    for (final m in RegExp(r'<a[^>]*>').allMatches(html)) {
+      final tag = m.group(0)!;
+      if (!tag.contains('data-page="${page - 1}"')) continue;
+      final href = RegExp(r'''href="([^"]+)"''').firstMatch(tag)?.group(1);
+      if (href == null || href.isEmpty) return null;
+      if (href.startsWith('http')) return href;
+      if (href.startsWith('/')) return _base + href;
+      return null;
+    }
+    return null;
+  }
+
+  /// 播放量文本 -> 数字："4.9M" -> 4900000，"123K" -> 123000，"1,234" -> 1234。
+  static int parseViews(String raw) {
+    final t = raw.trim().replaceAll(',', '').replaceAll(' ', '');
+    if (t.isEmpty) return 0;
+    final m = RegExp(r'^([\d.]+)([KM]?)$', caseSensitive: false).firstMatch(t);
+    if (m == null) return 0;
+    final value = double.tryParse(m.group(1)!) ?? 0;
+    final unit = m.group(2)!.toUpperCase();
+    final factor = unit == 'M' ? 1000000 : unit == 'K' ? 1000 : 1;
+    return (value * factor).round();
+  }
+
+  Future<SourceResult> _fetch(String url) async {
+    final res = await _client
+        .get(Uri.parse(url), headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 25));
+    if (res.statusCode != 200) {
+      throw HttpException('HTTP ${res.statusCode}');
+    }
+    return SourceResult(
+      sourceId: id,
+      sourceName: name,
+      items: parseCards(_decodeBody(res), _base),
+    );
+  }
+
+  @override
+  Future<SourceResult> home({int page = 1}) async {
+    try {
+      if (page <= 1) return await _fetch('$_base/best');
+      // 页 2 起要先拉 /best 拿当月分页链接（/best/{年月}/{页-1}），再跟过去。
+      final first = await _client
+          .get(Uri.parse('$_base/best'), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
+      if (first.statusCode != 200) {
+        throw HttpException('HTTP ${first.statusCode}');
+      }
+      final cursor = parseBestCursor(_decodeBody(first), page);
+      if (cursor == null) {
+        return SourceResult(sourceId: id, sourceName: name);
+      }
+      return await _fetch(cursor);
+    } catch (_) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'XVideos 暂不可用，请检查代理或在内置浏览器里打开',
+      );
+    }
+  }
+
+  @override
+  Future<SourceResult> search(String query) async {
+    // 沿用旧 HtmlSearchSource 的行为：前 3 页串行取，空页就停。
+    try {
+      final out = <VideoItem>[];
+      for (var p = 1; p <= 3; p++) {
+        final got = await searchPage(query, p);
+        out.addAll(got.items);
+        if (got.items.isEmpty) break;
+      }
+      return SourceResult(sourceId: id, sourceName: name, items: out);
+    } catch (_) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'XVideos 暂不可用，请检查代理或在内置浏览器里打开',
+      );
+    }
+  }
+
+  @override
+  Future<SourceResult> searchPage(String query, int page) async {
+    try {
+      return await _fetch(
+        '$_base/?k=${Uri.encodeComponent(query)}&p=$page',
+      );
+    } catch (_) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'XVideos 暂不可用，请检查代理或在内置浏览器里打开',
+      );
+    }
+  }
+}
+
+/// ---------- 5c. Pornhub：推荐 /recommended + 搜索 /video/search，li[data-video-vkey] 解析 ----------
+///
+/// 批 G-4：原来是 HtmlSearchSource 的通用锚点解析，home() 是空的（推荐没接）。
+/// 按 Hentai-Park 的 pornhub.js 0.0.13 改成独立源：卡片按 `li[data-video-vkey]`
+/// 切块，标题取 `.title a` 的文字（没有就取锚点 title 属性 / img alt）、封面取
+/// img data-image（没有就取 src）、时长 `_durationFromElement`（两种 var 写法
+/// 都认）、播放量 `.views var`（两种布局都认：videoDetailsBlock 与
+/// videoDetailBlock）、作者 `.usernameWrap a`；home() = GET /recommended
+///（页 2 起 ?page=N）；搜索沿用 `/video/search?search={词}&page={页}`。
+/// 本机代理实测（2026-11-29）：/recommended 200、1,009,853 字节、25 个 vkey；
+/// 详情页 200、1,580,253 字节，flashvars 里 mediaDefinitions 5 条（4 档 HLS
+/// master + 1 条 get_media 接口地址）；get_media 不带会话 Cookie 回 []，
+/// 带详情页 Cookie + Referer 才回 quality 数组（见 StreamResolver 的
+/// _fetchPornhubGetMediaWithSession）。
+class PornhubSource extends Source {
+  PornhubSource({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
+  static const _base = 'https://www.pornhub.com';
+
+  @override
+  String get id => 'pornhub';
+  @override
+  String get name => 'Pornhub';
+
+  @override
+  bool get webViewOnly => false;
+
+  // 批 G-4：和 xvideos 一样，旧代码里 pornhub 的 requiresProxy 是 false
+  //（基类只认 hanime1/hanimeone）；但 pornhub 在国内直连打不开，必须走代理。
+  @override
+  bool get requiresProxy => true;
+
+  @override
+  String webSearchUrl(String query) =>
+      '$_base/video/search?search=${Uri.encodeComponent(query)}';
+
+  @override
+  String get webHomeUrl => '$_base/';
+
+  /// 供单元测试直接验：推荐/搜索页 HTML -> 条目（照插件 cards()，按实录修正）。
+  /// 按 `li[data-video-vkey]` 切块；标题取 `.title a` 文字 > 锚点 title 属性
+  /// > img alt（.phimage 里的锚点只有图、没文字）；封面取 img data-image
+  ///（没有就取 src，须 https）；时长取 var.duration 元素
+  ///（`class="duration"` 与 `class="bgShadeEffect duration ..."` 两种写法
+  /// 都认）；播放量取 span.views 里的 var
+  ///（videoDetailsBlock 与 videoDetailBlock 两种布局都认）；作者取
+  /// `.usernameWrap a`（没有就取 `.uploaderLink`）；按 viewkey 去重。
+  /// id 用 'pornhub-' + viewkey（和相关视频解析的格式一致，同一条能对上）。
+  /// 没封面也不丢，没真标题的才丢。
+  static List<VideoItem> parseCards(String html, String base) {
+    final out = <VideoItem>[];
+    final seen = <String>{};
+    final starts = RegExp(
+      r'<li[^>]*data-video-vkey="([a-z0-9]{5,64})"[^>]*>',
+    ).allMatches(html).toList();
+    for (var i = 0; i < starts.length; i++) {
+      final viewkey = starts[i].group(1)!;
+      if (!seen.add(viewkey)) continue;
+      final block = html.substring(
+        starts[i].start,
+        i + 1 < starts.length ? starts[i + 1].start : html.length,
+      );
+      var title = '';
+      final titleAnchor = RegExp(
+        r'''<span class="title">[\s\S]{0,500}?<a[^>]*>([\s\S]*?)</a>''',
+      ).firstMatch(block)?.group(1);
+      if (titleAnchor != null) {
+        title = _decodeEntities(_stripTags(titleAnchor).trim());
+      }
+      if (title.isEmpty) {
+        title = _decodeEntities(
+          _first(RegExp(r'''<a[^>]*title="([^"]+)"'''), block) ?? '',
+        );
+      }
+      if (title.isEmpty) {
+        title = _decodeEntities(
+          _first(RegExp(r'''<img[^>]+alt="([^"]+)"'''), block) ?? '',
+        );
+      }
+      title = _cleanTitle(title);
+      if (_isJunkTitle(title)) continue;
+      var poster = _first(RegExp(r'''data-image="([^"]+)"'''), block) ?? '';
+      if (poster.isEmpty) {
+        poster = _first(RegExp(r'''<img[^>]+src="([^"]+)"'''), block) ?? '';
+      }
+      if (!_isRealPoster(poster) || !poster.startsWith('https://')) {
+        poster = '';
+      }
+      final durText = _durationFromElement(block) ?? '';
+      final viewsText =
+          RegExp(
+            r'''<span class="views">[\s\S]{0,300}?<var>([^<]+)</var>''',
+          ).firstMatch(block)?.group(1) ??
+          '';
+      final author = _cleanTitle(
+        RegExp(
+              r'''<div class="usernameWrap">[\s\S]{0,300}?<a[^>]*>([^<]+)</a>''',
+            ).firstMatch(block)?.group(1) ??
+            _first(
+              RegExp(
+                r'''<a[^>]*class="[^"]*uploaderLink[^"]*"[^>]*>([^<]+)</a>''',
+              ),
+              block,
+            ) ??
+            '',
+      );
+      out.add(
+        VideoItem(
+          id: 'pornhub-$viewkey',
+          title: title,
+          author: author,
+          durationSec: _parseDuration(durText),
+          poster: poster,
+          source: 'pornhub',
+          pageUrl: '$_base/view_video.php?viewkey=$viewkey',
+          views: XvideosSource.parseViews(viewsText),
+        ),
+      );
+    }
+    return out;
+  }
+
+  Future<SourceResult> _fetch(String url) async {
+    final res = await _client
+        .get(Uri.parse(url), headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 25));
+    if (res.statusCode != 200) {
+      throw HttpException('HTTP ${res.statusCode}');
+    }
+    return SourceResult(
+      sourceId: id,
+      sourceName: name,
+      items: parseCards(_decodeBody(res), _base),
+    );
+  }
+
+  @override
+  Future<SourceResult> home({int page = 1}) async {
+    try {
+      // 插件 listing()：页 1 就是 /recommended，页 2 起加 ?page=N。
+      final url = page <= 1 ? '$_base/recommended' : '$_base/recommended?page=$page';
+      return await _fetch(url);
+    } catch (_) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'Pornhub 暂不可用，请检查代理或在内置浏览器里打开',
+      );
+    }
+  }
+
+  @override
+  Future<SourceResult> search(String query) async {
+    // 沿用旧 HtmlSearchSource 的行为：前 3 页串行取，空页就停。
+    try {
+      final out = <VideoItem>[];
+      for (var p = 1; p <= 3; p++) {
+        final got = await searchPage(query, p);
+        out.addAll(got.items);
+        if (got.items.isEmpty) break;
+      }
+      return SourceResult(sourceId: id, sourceName: name, items: out);
+    } catch (_) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'Pornhub 暂不可用，请检查代理或在内置浏览器里打开',
+      );
+    }
+  }
+
+  @override
+  Future<SourceResult> searchPage(String query, int page) async {
+    try {
+      return await _fetch(
+        '$_base/video/search?search=${Uri.encodeComponent(query)}&page=$page',
+      );
+    } catch (_) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'Pornhub 暂不可用，请检查代理或在内置浏览器里打开',
+      );
+    }
+  }
+}
+
+/// ---------- 5d. SpankBang：首页 / + 搜索 /s/{词}/，[data-testid="video-item"] 解析 ----------
+///
+/// 批 G-5：原来是 HtmlSearchSource 的通用锚点解析，home() 是空的（首页没接）。
+/// 按 Hentai-Park 的 spankbang.js 0.0.12 改成独立源：卡片按
+/// `[data-testid="video-item"]` 切块，锚点 `a[href*="/video/"]`，标题取
+/// img alt（没有就取锚点 title 属性）、封面取 img data-src（没有就取 src）；
+/// home() = GET `/`（页 2 起跟分页锚点走 /trending_videos/…）；搜索
+/// `GET /s/{词}/`（页 2 起跟分页锚点走 /s/{词}/…）；播放是详情页
+/// `var stream_data` 里的每档 mp4（见 StreamResolver.parseSpankbangVideos）。
+/// 本机代理实测（2026-11-29）：首页与搜索页都是 **403 Cloudflare**
+///（3,214 / 5,631 字节的验证页，0 个 video-item），真页拿不到——
+/// fixture 是按插件字段用法拼的“插件形状”样本，不是实录。
+/// 年龄确认墙：插件 page() 遇 `#av-wrapper` 要 Cookie（av: simple +
+/// age_pass=1，或 advanced + required=False），App 的纯 HTTP 拿不到——
+/// 遇墙/403 直接报错，让播放页走内置浏览器（真浏览器带 JS 能过验证）。
+class SpankbangSource extends Source {
+  SpankbangSource({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
+  static const _base = 'https://spankbang.com';
+
+  @override
+  String get id => 'spankbang';
+  @override
+  String get name => 'SpankBang';
+
+  @override
+  bool get webViewOnly => false;
+
+  // 批 G-5：和 xvideos/pornhub 一样，旧代码里 spankbang 的 requiresProxy
+  // 是 false（基类只认 hanime1/hanimeone）；但 spankbang 在国内直连打不开，
+  // 必须走代理。
+  @override
+  bool get requiresProxy => true;
+
+  @override
+  String webSearchUrl(String query) =>
+      '$_base/s/${Uri.encodeComponent(query.toLowerCase())}/';
+
+  @override
+  String get webHomeUrl => '$_base/';
+
+  /// 供单元测试直接验：首页/搜索页 HTML -> 条目（照插件 cards()）。
+  /// 按 `[data-testid="video-item"]` 切块；块里取第一个 `a[href*="/video/"]`
+  ///（须是 `/<code>/video/<slug>`，code 1–12 位小写字母数字）；标题取锚点里
+  /// img 的 alt（没有就取锚点 title 属性）；封面取 img data-src（没有就取
+  /// src，须 https）；按 code 去重（插件按 code 去重，不是按整条 id）。
+  /// id 用 'spankbang-' + code + '/' + slug（插件 idValue 把 '/video/' 归一掉）。
+  /// 没图/没标题的块直接丢。
+  static List<VideoItem> parseCards(String html, String base) {
+    final out = <VideoItem>[];
+    final seen = <String>{};
+    final chunks = html.split('data-testid="video-item"');
+    for (var i = 1; i < chunks.length; i++) {
+      final block = chunks[i];
+      final anchor = RegExp(
+        r'''<a[^>]*href="([^"]*?/video/[^"]*)"[^>]*>([\s\S]*?)</a>''',
+      ).firstMatch(block);
+      if (anchor == null) continue;
+      final href = anchor.group(1)!;
+      final pathMatch = RegExp(
+        r'/([a-z0-9]{1,12})/video/([^/"?#]+)',
+      ).firstMatch(href);
+      if (pathMatch == null) continue;
+      final code = pathMatch.group(1)!;
+      final slug = pathMatch.group(2)!;
+      if (!seen.add(code)) continue;
+      final inner = anchor.group(2)!;
+      final img = RegExp(r'<img[^>]*>').firstMatch(inner);
+      if (img == null) continue;
+      final imgTag = img.group(0)!;
+      var title = _decodeEntities(
+        _first(RegExp(r'''alt="([^"]+)"'''), imgTag) ?? '',
+      );
+      if (title.isEmpty) {
+        title = _decodeEntities(
+          _first(RegExp(r'''title="([^"]+)"'''), anchor.group(0)!) ?? '',
+        );
+      }
+      title = _cleanTitle(title);
+      if (_isJunkTitle(title)) continue;
+      var poster =
+          _first(RegExp(r'''data-src="([^"]+)"'''), imgTag) ??
+          _first(RegExp(r'''src="([^"]+)"'''), imgTag) ??
+          '';
+      if (!_isRealPoster(poster) || !poster.startsWith('https://')) {
+        poster = '';
+      }
+      out.add(
+        VideoItem(
+          id: 'spankbang-$code/$slug',
+          title: title,
+          poster: poster,
+          source: 'spankbang',
+          pageUrl: href.startsWith('http') ? href : '$base/$code/video/$slug',
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// 供单元测试直接验：分页锚点 -> 第 page 页的地址。
+  /// 插件 listing() 的做法：页上找文字正好是页码的锚点（首页要求 href 以
+  /// /trending_videos/ 开头，搜索页要求 href 以 /s/{词}/ 开头）。
+  static String? parseCursor(String html, int page, String prefix) {
+    final re = RegExp('<a[^>]*href="([^"]+)"[^>]*>\\s*$page\\s*</a>');
+    for (final m in re.allMatches(html)) {
+      final href = m.group(1)!;
+      if (!href.startsWith(prefix)) continue;
+      if (href.startsWith('http')) return href;
+      return _base + href;
+    }
+    return null;
+  }
+
+  static String _errorText(Object e) {
+    final msg = e.toString();
+    if (msg.contains('AGE_WALL')) {
+      return 'SpankBang 要先过年龄确认，请在内置浏览器里打开一次';
+    }
+    final code = RegExp(r'HTTP (\d+)').firstMatch(msg)?.group(1);
+    if (code == '403') {
+      return 'SpankBang 被 Cloudflare 拦住了（HTTP 403），去内置浏览器里嗅探下载';
+    }
+    return 'SpankBang 暂不可用，请检查代理或在内置浏览器里打开';
+  }
+
+  Future<SourceResult> _fetch(String url) async {
+    final res = await _client
+        .get(Uri.parse(url), headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 25));
+    if (res.statusCode != 200) {
+      throw HttpException('HTTP ${res.statusCode}');
+    }
+    final body = _decodeBody(res);
+    if (body.contains('id="av-wrapper"') ||
+        body.contains("id='av-wrapper'")) {
+      throw HttpException('AGE_WALL');
+    }
+    return SourceResult(
+      sourceId: id,
+      sourceName: name,
+      items: parseCards(body, _base),
+    );
+  }
+
+  @override
+  Future<SourceResult> home({int page = 1}) async {
+    try {
+      if (page <= 1) return await _fetch('$_base/');
+      // 页 2 起先拉首页拿分页链接，再跟过去；没对应链接返回空列表、不编地址。
+      final first = await _client
+          .get(Uri.parse('$_base/'), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
+      if (first.statusCode != 200) {
+        throw HttpException('HTTP ${first.statusCode}');
+      }
+      final body = _decodeBody(first);
+      if (body.contains('id="av-wrapper"') ||
+          body.contains("id='av-wrapper'")) {
+        throw HttpException('AGE_WALL');
+      }
+      final cursor = parseCursor(body, page, '/trending_videos/');
+      if (cursor == null) {
+        return SourceResult(sourceId: id, sourceName: name);
+      }
+      return await _fetch(cursor);
+    } catch (e) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: _errorText(e),
+      );
+    }
+  }
+
+  @override
+  Future<SourceResult> search(String query) async {
+    // 沿用旧 HtmlSearchSource 的行为：前 3 页串行取，空页就停。
+    try {
+      final out = <VideoItem>[];
+      for (var p = 1; p <= 3; p++) {
+        final got = await searchPage(query, p);
+        out.addAll(got.items);
+        if (got.items.isEmpty) break;
+      }
+      return SourceResult(sourceId: id, sourceName: name, items: out);
+    } catch (e) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: _errorText(e),
+      );
+    }
+  }
+
+  @override
+  Future<SourceResult> searchPage(String query, int page) async {
+    final basePath =
+        '/s/${Uri.encodeComponent(query.toLowerCase()).replaceAll('%20', '+')}/';
+    try {
+      if (page <= 1) return await _fetch('$_base$basePath');
+      final first = await _client
+          .get(Uri.parse('$_base$basePath'), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 25));
+      if (first.statusCode != 200) {
+        throw HttpException('HTTP ${first.statusCode}');
+      }
+      final body = _decodeBody(first);
+      if (body.contains('id="av-wrapper"') ||
+          body.contains("id='av-wrapper'")) {
+        throw HttpException('AGE_WALL');
+      }
+      final cursor = parseCursor(body, page, basePath);
+      if (cursor == null) {
+        return SourceResult(sourceId: id, sourceName: name);
+      }
+      return await _fetch(cursor);
+    } catch (e) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: _errorText(e),
+      );
+    }
+  }
+}
+
 /// ---------- 6. XHamster：搜索页嵌着 JSON（videoThumbProps），直接解析它 ----------
 /// 静态 HTML 里大部分卡片是占位符（标题被打成 ***、没有 img），只有前十来张是真的；
 /// 但同一页嵌的 videoThumbProps JSON 里有全部 46 条的真实标题、时长（秒）、封面、
@@ -1333,6 +1980,106 @@ class RedGifsSource extends Source {
   }
 }
 
+/// Iwara（国外、需代理）：MMD/动画创作视频，公开 API 列表/搜索/详情全是 JSON，
+/// 播放是详情里的 fileUrl 拼 SHA-1 签名头 X-Version 再 GET 多清晰度 mp4。
+/// 实测（2026-11-29，本机代理）：API 和官网都回 403 Cloudflare，Dart 先走纯
+/// HTTP，403 就报“暂不可用”，手机实测为准；手机验不过再走 WebView 取 JSON。
+/// 详情见 lib/data/iwara_api.dart。
+class IwaraSource extends Source {
+  IwaraSource({IwaraApi? api}) : _api = api ?? IwaraApi.shared;
+
+  final IwaraApi _api;
+
+  @override
+  String get id => 'iwara';
+  @override
+  String get name => 'Iwara';
+  @override
+  bool get isDomestic => false;
+  @override
+  bool get requiresProxy => true;
+  @override
+  String get webHomeUrl => 'https://www.iwara.tv/';
+  // 站内搜索地址插件里没给、官网本机 403 验不了，不编：只给首页。
+  @override
+  Future<SourceResult> search(String query) => searchPage(query, 1);
+  @override
+  Future<SourceResult> searchPage(String query, int page) =>
+      _fetch(query: query, page: page);
+  @override
+  Future<SourceResult> home({int page = 1}) => _fetch(page: page);
+
+  Future<SourceResult> _fetch({String query = '', int page = 1}) async {
+    final watch = Stopwatch()..start();
+    try {
+      final items = await _api.listing(query: query, page: page);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: items,
+        elapsedMs: watch.elapsedMilliseconds,
+      );
+    } catch (_) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'Iwara 暂不可用，请检查代理或在内置浏览器里打开',
+        elapsedMs: watch.elapsedMilliseconds,
+      );
+    }
+  }
+}
+
+/// HentaiHaven（国外、需代理）：里番目录，公开 API 列表/搜索是 JSON，
+/// 详情页 HTML 抠 episode-N 章节，分集页 JSON-LD 拿 HLS。
+/// 实测（2026-11-29，本机代理）：API 和官网都回 403 Cloudflare，Dart 先走纯
+/// HTTP，403 就报“暂不可用”，手机实测为准；手机验不过再走 WebView 取 JSON。
+/// App 没有分集 UI，默认播第 1 集。详情见 lib/data/hentaihaven_api.dart。
+class HentaihavenSource extends Source {
+  HentaihavenSource({HentaihavenApi? api}) : _api = api ?? HentaihavenApi.shared;
+
+  final HentaihavenApi _api;
+
+  @override
+  String get id => 'hentaihaven';
+  @override
+  String get name => 'HentaiHaven';
+  @override
+  bool get isDomestic => false;
+  @override
+  bool get requiresProxy => true;
+  @override
+  String get webHomeUrl => 'https://hentaihaven.xxx/';
+  // 站内搜索地址插件里没给、官网本机 403 验不了，不编：只给首页。
+  @override
+  Future<SourceResult> search(String query) => searchPage(query, 1);
+  @override
+  Future<SourceResult> searchPage(String query, int page) =>
+      _fetch(query: query, page: page);
+  @override
+  Future<SourceResult> home({int page = 1}) => _fetch(page: page);
+
+  Future<SourceResult> _fetch({String query = '', int page = 1}) async {
+    final watch = Stopwatch()..start();
+    try {
+      final items = await _api.listing(query: query, page: page);
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        items: items,
+        elapsedMs: watch.elapsedMilliseconds,
+      );
+    } catch (_) {
+      return SourceResult(
+        sourceId: id,
+        sourceName: name,
+        error: 'HentaiHaven 暂不可用，请检查代理或在内置浏览器里打开',
+        elapsedMs: watch.elapsedMilliseconds,
+      );
+    }
+  }
+}
+
 /// kfan2 看番（国产、直连）：搜索/列表页是静态 HTML，Dart 直接抓解析。
 /// 实测（2026-11-28，curl 走代理）：
 /// - 首页 https://www.kfan2.com/ HTTP 200，视频卡片 `<a href="/v/<10位hex>">`，
@@ -1562,27 +2309,19 @@ List<Source> allSources() => [
   HanimeSource('hanime1.me'),
   HanimeSource('hanimeone.me'),
   // xvideos 链接收紧成 /video.xxx/…：/videos-i-like 这种导航链接不再混进来。
-  HtmlSearchSource(
-    'xvideos',
-    'XVideos',
-    (q, p) => 'https://www.xvideos.com/?k=${Uri.encodeComponent(q)}&p=$p',
-    r'\/video\.[^"]+',
-  ),
+  // 批 G-3：改成独立 XvideosSource（thumb-block 解析 + home() 接 /best）。
+  XvideosSource(),
   XhamsterSource(),
-  HtmlSearchSource(
-    'pornhub',
-    'Pornhub',
-    (q, p) =>
-        'https://www.pornhub.com/video/search?search=${Uri.encodeComponent(q)}&page=$p',
-    r'\/view_video\.php\?viewkey=[^"]+',
-  ),
-  HtmlSearchSource(
-    'spankbang',
-    'SpankBang',
-    (q, p) => 'https://spankbang.com/s/${Uri.encodeComponent(q)}/$p/?o=all',
-    r'\/video\/[^"]+',
-  ),
+  // 批 G-4：改成独立 PornhubSource（li[data-video-vkey] 解析 + home() 接 /recommended）。
+  PornhubSource(),
+  // 批 G-5：改成独立 SpankbangSource（[data-testid="video-item"] 解析 + home() 接 /）。
+  SpankbangSource(),
   RedGifsSource(),
+  // 批 G-1：Iwara（3D 区），公开 API；本机代理 403，手机实测为准。
+  IwaraSource(),
+  // 批 G-2：HentaiHaven（3D 区），公开 API + 详情页抠分集 + JSON-LD 拿 HLS；
+  // 本机代理 403，手机实测为准。
+  HentaihavenSource(),
   // 国产新源（批次 B）：kfan2 看番 + 91Hub，搜索/列表直连解析，
   // 详情页直链由 JS 加载，播放走内置浏览器兜底。
   Kfan2Source(),

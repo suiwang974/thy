@@ -91,7 +91,7 @@ void main() {
     expect(items[0].title, '恋足视频九');
   });
 
-  test('18 个在线源，没有本地目录源', () {
+  test('20 个在线源，没有本地目录源', () {
     final ids = allSources().map((s) => s.id).toList();
     expect(ids, [
       'eporner',
@@ -105,6 +105,10 @@ void main() {
       'pornhub',
       'spankbang',
       'redgifs',
+      // 批 G-1：iwara 新接。
+      'iwara',
+      // 批 G-2：hentaihaven 新接。
+      'hentaihaven',
       'kfan2',
       '91hub',
       'swag',
@@ -295,9 +299,9 @@ void main() {
       'https://hanime1.me/search?query=foot&page=1&genre=%E8%A3%8F%E7%95%AA',
     );
     expect(hone.webHomeUrl, 'https://hanimeone.me/');
-    // 新增三个短视频适配器后，共十八个源。
+    // 批 G-1：iwara 新接，批 G-2：hentaihaven 新接，共二十个源。
     final ids = allSources().map((s) => s.id).toList();
-    expect(ids.length, 18);
+    expect(ids.length, 20);
     expect(ids, containsAll(['hanime1', 'hanimeone']));
     // webViewOnly 的是 niacg、lianzu11、hanime1、hanimeone 四个
     // （niacg/lianzu11 2026-11-09 也标了 webViewOnly：WAF/Cloudflare 拦 Dart 请求）。

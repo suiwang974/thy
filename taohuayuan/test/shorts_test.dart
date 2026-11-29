@@ -139,6 +139,16 @@ void main() {
                 s.requiresProxy &&
                 !const {
                   'redgifs',
+                  // 批 G-1：iwara 和 redgifs 一样，是国外 API 源、需代理。
+                  'iwara',
+                  // 批 G-2：hentaihaven 同理，国外 API 源、需代理。
+                  'hentaihaven',
+                  // 批 G-3：xvideos 在国内直连打不开，requiresProxy=true。
+                  'xvideos',
+                  // 批 G-4：pornhub 同理，requiresProxy=true。
+                  'pornhub',
+                  // 批 G-5：spankbang 同理，requiresProxy=true。
+                  'spankbang',
                   'swag',
                   'shorties',
                   'popkontv',
