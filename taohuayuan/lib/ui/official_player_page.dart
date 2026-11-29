@@ -14,6 +14,8 @@ class OfficialPlayerPage extends StatelessWidget {
     required this.onReload,
     required this.onRetryDirect,
     required this.onToggleRotate,
+    required this.onToggleMute,
+    required this.isMuted,
     required this.isLandscape,
   });
   final Widget child;
@@ -21,6 +23,10 @@ class OfficialPlayerPage extends StatelessWidget {
   final VoidCallback onReload;
   final VoidCallback onRetryDirect;
   final VoidCallback onToggleRotate;
+  // 批 O-2：站默认静音播、站内静音键常被浮层盖住点不到，顶栏给一颗
+  // 一定能点的喇叭键（用户点的才改静音）。
+  final VoidCallback onToggleMute;
+  final bool isMuted;
   final bool isLandscape;
 
   @override
@@ -58,6 +64,15 @@ class OfficialPlayerPage extends StatelessWidget {
                       onPressed: onBack,
                     ),
                     const Spacer(),
+                    IconButton(
+                      key: const ValueKey('official-player-mute'),
+                      tooltip: isMuted ? '取消静音' : '静音',
+                      icon: Icon(
+                        isMuted ? Icons.volume_off : Icons.volume_up,
+                        color: Colors.white,
+                      ),
+                      onPressed: onToggleMute,
+                    ),
                     IconButton(
                       key: const ValueKey('official-player-reload'),
                       tooltip: '刷新',

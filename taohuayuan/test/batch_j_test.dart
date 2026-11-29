@@ -198,6 +198,8 @@ void main() {
             onReload: () {},
             onRetryDirect: () {},
             onToggleRotate: () => rotated = true,
+            onToggleMute: () {},
+            isMuted: true,
             isLandscape: false,
             child: const SizedBox.expand(key: ValueKey('official-child')),
           ),

@@ -2107,12 +2107,23 @@ class Kfan2Source extends Source {
   String get webHomeUrl => 'https://www.kfan2.com/';
 
   /// 供单元测试直接验：搜索/首页 HTML -> 条目（标题取 img alt 或卡片文字）。
+  ///
+  /// 批 O-1：卡片封面改走 w360 小图——列表页给的是 `/img/w1080/`（83KB）
+  /// 或 `/img/w720/`，他手机慢网（11–37 KB/s）下几十张并发，12 秒期限内
+  /// 下不完就转圈/重试；同一张图 w360 只有 17KB（2026-11-29 实测 200）。
+  /// 只改 poster，详情页/原图不受影响。
   static List<VideoItem> parse(String html) => HtmlSearchSource.parseHtml(
     html,
     'https://www.kfan2.com',
     'kfan2',
     r'/v/[A-Za-z0-9]+',
-  );
+  ).map((item) => item.copyWith(poster: _smallPoster(item.poster))).toList();
+
+  /// 批 O-1：kfan2 封面改小档（纯函数，供单测）。只认 mediacms 的
+  /// `/img/w1080/`、`/img/w720/` 前缀，其余地址原样返回。
+  static String _smallPoster(String poster) => poster
+      .replaceFirst('/img/w1080/', '/img/w360/')
+      .replaceFirst('/img/w720/', '/img/w360/');
 
   @override
   Future<SourceResult> search(String query) => searchPage(query, 1);

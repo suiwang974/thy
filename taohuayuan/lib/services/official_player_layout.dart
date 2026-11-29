@@ -95,7 +95,15 @@ const officialPlayerLayoutJs = r'''
     var videos = root.tagName === 'VIDEO' ? [root] :
       Array.from(root.querySelectorAll('video'));
     videos.forEach(function (video) {
-      video.setAttribute('controls', '');
+      // 批 O-2（2026-11-29 他真机验 v27）：kfan2 这类自绘播放器
+      //（div.player，data-controls="false"）自己有控制条（含倍速/静音），
+      // 再硬加原生 controls 会叠出两条进度条，原生静音键还会被站内浮层
+      //（poster-layer 等）盖住点不到。只给裸 video 加 controls；
+      // 在自绘播放器容器里的 video 只留站内自己的控制条。
+      // playsinline 照加；静音/点播一律不碰（K-5/I-6 的规矩）。
+      if (!video.closest(playerSelectors)) {
+        video.setAttribute('controls', '');
+      }
       video.setAttribute('playsinline', '');
     });
     // 批 N-6a 修正（2026-11-29）：这里不许替用户点播。K-5/I-6 的规矩是

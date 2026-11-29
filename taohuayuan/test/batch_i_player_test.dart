@@ -72,12 +72,13 @@ void main() {
       final rect = tester.getRect(find.byKey(const ValueKey('fake-web-view')));
       expect(rect.width, 390);
       expect(rect.height, greaterThan(800));
+      // 批 O-2：顶栏 4 颗 IconButton（返回 / 静音 / 刷新 / 旋转），原来 3 颗。
       expect(
         find.descendant(
           of: find.byType(OfficialPlayerPage),
           matching: find.byType(IconButton),
         ),
-        findsNWidgets(3),
+        findsNWidgets(4),
       );
       expect(
         find.descendant(

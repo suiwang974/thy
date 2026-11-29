@@ -103,6 +103,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// 批 J-5：官方播放器页当前是不是强制横屏（旋转按钮切出来的）。
   bool _webLandscape = false;
+  // 批 O-2：官方播放器页内视频是不是静音——站默认静音播，顶栏喇叭键
+  // 显示当前态；点一下才改（用户点的，不进布局脚本，不破 K-5/I-6）。
+  bool _webMuted = true;
   int _playGeneration = 0;
   String _loadingStep = '正在获取播放地址…';
   // 第 32 条：官方播放器页主框加载失败时的原因（不拿空白页充数）。
@@ -913,6 +916,36 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (mounted) setState(() => _webLandscape = landscape);
   }
 
+  /// 批 O-2：官方播放器顶栏的喇叭键——站默认静音播，站内静音键又常被
+  /// 浮层盖住点不到，这里给一条一定能点的路。只在用户点的时候跑这段
+  /// 内联 JS（读第一个 video 的实际 muted 状态翻转），不写进布局脚本，
+  /// 不破 K-5/I-6“布局脚本不改静音”的断言；页里没 video 时提示一句。
+  Future<void> _toggleWebMute() async {
+    final web = _webController;
+    if (web == null) return;
+    try {
+      final result = await web.runJavaScriptReturningResult(
+        "(function(){var vs=document.querySelectorAll('video');"
+        "if(!vs.length)return 'none';"
+        "var m=!vs[0].muted;"
+        "vs.forEach(function(v){v.muted=m;});"
+        "return m?'muted':'unmuted';})()",
+      );
+      if (!mounted) return;
+      if (result == 'muted') {
+        setState(() => _webMuted = true);
+      } else if (result == 'unmuted') {
+        setState(() => _webMuted = false);
+      } else {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('这个页面里还没找到视频')));
+      }
+    } catch (_) {
+      // WebView 刚关掉之类，静默失败，不弹错。
+    }
+  }
+
   /// 播放器报错的简短原因（PlatformException 的 message 太长，截到一行）。
   String _shortReason(Object e) {
     final s = e.toString().replaceAll(RegExp(r'\s+'), ' ');
@@ -1103,6 +1136,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
           },
           onRetryDirect: _retryDirect,
           onToggleRotate: _toggleWebOrientation,
+          onToggleMute: _toggleWebMute,
+          isMuted: _webMuted,
           isLandscape: _webLandscape,
           child: _buildVideoArea(null),
         ),

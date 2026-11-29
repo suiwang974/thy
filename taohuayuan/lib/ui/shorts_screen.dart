@@ -34,6 +34,13 @@ double clampShortsZoom(double value) => value.clamp(1.0, 3.0).toDouble();
 
 double toggleShortsZoom(double value) => value >= 1.5 ? 1.0 : 2.0;
 
+/// 批 O-3：横屏刷里横片是不是 cover 铺满（纯函数，供单测）——
+/// 只有横屏刷 + 横片才铺满；竖屏、竖片一律按比例居中。
+bool shortsCoverFill({
+  required bool feedLandscape,
+  required double aspectRatio,
+}) => feedLandscape && aspectRatio > 1.1;
+
 const _shortsTabLabels = {
   ShortsTab.rec: '推荐',
   ShortsTab.newest: '最新',
@@ -966,6 +973,8 @@ class _ShortPageState extends State<_ShortPage>
   bool _authorFailed = false;
   double _zoom = 1.0;
   double _scaleStartZoom = 1.0;
+  // 批 O-3：横屏刷时信息层默认藏着，点一下画面唤出、再点藏起。
+  bool _feedOverlaysVisible = false;
   // 第 64 条：上一次是不是当前这段——从当前变非当前时把进度存下来。
   bool _wasCurrent = false;
 
@@ -979,6 +988,10 @@ class _ShortPageState extends State<_ShortPage>
       (widget.currentPage.value - widget.index).abs() <= 2;
 
   bool get _isCurrent => widget.currentPage.value == widget.index;
+  // 批 O-3：横屏刷时信息层是不是可见——默认藏着，点画面才唤出；
+  // 非横屏刷时永远可见（沿用老逻辑）。
+  bool get _feedOverlaysShown =>
+      !widget.feedLandscape || _feedOverlaysVisible;
   bool get _shouldPlay =>
       widget.tabVisible && _isCurrent && !ShortsPlaybackGate.playerActive.value;
 
@@ -999,6 +1012,10 @@ class _ShortPageState extends State<_ShortPage>
     super.didUpdateWidget(oldWidget);
     // 切栏（推荐 <-> 短视频）时重判播不播：短视频栏不可见时一律暂停。
     if (oldWidget.tabVisible != widget.tabVisible) _applyPlayState();
+    // 批 O-3：刚进横屏刷时信息层复位为藏着。
+    if (!oldWidget.feedLandscape && widget.feedLandscape) {
+      _feedOverlaysVisible = false;
+    }
   }
 
   void _onPageChanged() {
@@ -1009,6 +1026,10 @@ class _ShortPageState extends State<_ShortPage>
     _wasCurrent = _isCurrent;
     if (!wasCurrent && _isCurrent && _zoom != 1.0) {
       setState(() => _zoom = 1.0);
+    }
+    // 批 O-3：滑到下一条时横屏刷的信息层复位为藏着。
+    if (!wasCurrent && _isCurrent && widget.feedLandscape && _feedOverlaysVisible) {
+      setState(() => _feedOverlaysVisible = false);
     }
     if (wasCurrent && !_isCurrent) _saveProgress();
     _applyPlayState();
@@ -1778,6 +1799,39 @@ class _ShortPageState extends State<_ShortPage>
     );
   }
 
+  /// 批 O-3：横屏刷里的视频布局——横片用 cover 铺满全屏（和 _FullscreenShorts
+  /// 同款、和放大观看一样），无黑边、无左镂空；竖片仍按比例居中。
+  /// cover 之上再套现有 _zoom，双击/双指放大照常用。
+  Widget _videoWidget(VideoPlayerController c) {
+    if (shortsCoverFill(
+      feedLandscape: widget.feedLandscape,
+      aspectRatio: c.value.aspectRatio,
+    )) {
+      return SizedBox.expand(
+        child: Transform.scale(
+          scale: _zoom,
+          child: FittedBox(
+            fit: BoxFit.cover,
+            child: SizedBox(
+              width: c.value.size.width,
+              height: c.value.size.height,
+              child: VideoPlayer(c),
+            ),
+          ),
+        ),
+      );
+    }
+    return Center(
+      child: Transform.scale(
+        scale: _zoom,
+        child: AspectRatio(
+          aspectRatio: c.value.aspectRatio,
+          child: VideoPlayer(c),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context); // AutomaticKeepAliveClientMixin 要求调 super.build。
@@ -1788,6 +1842,14 @@ class _ShortPageState extends State<_ShortPage>
         fit: StackFit.expand,
         children: [
           GestureDetector(
+            // 批 O-3：横屏刷时点一下画面唤出/藏起信息层；竖屏点画面什么都不做。
+            onTap: () {
+              if (widget.feedLandscape) {
+                setState(
+                  () => _feedOverlaysVisible = !_feedOverlaysVisible,
+                );
+              }
+            },
             // 双击在原尺寸与 2x 放大间切换；播放由独立控制按钮管理。
             onDoubleTap: () {
               setState(() => _zoom = toggleShortsZoom(_zoom));
@@ -1809,15 +1871,7 @@ class _ShortPageState extends State<_ShortPage>
                     ],
                   )
                 : c != null && c.value.isInitialized
-                ? Center(
-                    child: Transform.scale(
-                      scale: _zoom,
-                      child: AspectRatio(
-                        aspectRatio: c.value.aspectRatio,
-                        child: VideoPlayer(c),
-                      ),
-                    ),
-                  )
+                ? _videoWidget(c)
                 : _error != null
                 ? Center(
                     child: Padding(
@@ -1875,7 +1929,8 @@ class _ShortPageState extends State<_ShortPage>
                     child: CircularProgressIndicator(color: Colors.pinkAccent),
                   ),
           ),
-          if (_webController != null)
+          // 批 O-3：横屏刷时这条横幅也默认藏着（点画面唤出），别压画面。
+          if (_webController != null && _feedOverlaysShown)
             Positioned(
               left: 12,
               right: 12,
@@ -1942,7 +1997,11 @@ class _ShortPageState extends State<_ShortPage>
                 ),
               ),
             ),
-          if (c != null && !c.value.isPlaying && _webController == null)
+          // 批 O-3：横屏刷时暂停大图标也跟着信息层一起藏。
+          if (c != null &&
+              !c.value.isPlaying &&
+              _webController == null &&
+              _feedOverlaysShown)
             const Center(
               child: Icon(
                 Icons.play_circle_fill,
@@ -1954,7 +2013,11 @@ class _ShortPageState extends State<_ShortPage>
           // 之前只有全屏才有）：进度条可拖、时间、倍速、分辨率菜单。
           // 只在直链原生播时显示；官方播放器（WebView）时不显示（控不了站内播放器）。
           // AnimatedBuilder 跟着播放器状态重建，时间和播放/暂停图标才实时更新。
-          if (c != null && c.value.isInitialized && _webController == null)
+          // 批 O-3：横屏刷时底部控制条也默认藏着（点画面唤出），别压画面。
+          if (c != null &&
+              c.value.isInitialized &&
+              _webController == null &&
+              _feedOverlaysShown)
             Positioned(
               left: 12,
               right: 12,
@@ -2076,7 +2139,8 @@ class _ShortPageState extends State<_ShortPage>
                 ),
               ),
             ),
-          if (!_webLandscape)
+          // 批 O-3：横屏刷时标题/作者/计数信息层默认藏着（点画面唤出）。
+          if (!_webLandscape && _feedOverlaysShown)
             Positioned(
               left: 12,
               right: 70,
@@ -2183,7 +2247,8 @@ class _ShortPageState extends State<_ShortPage>
                 ),
               ),
             ),
-          if (!_webLandscape)
+          // 批 O-3：横屏刷时右侧按钮列也默认藏着（点画面唤出）。
+          if (!_webLandscape && _feedOverlaysShown)
             Positioned(
               right: 12,
               bottom: 76,

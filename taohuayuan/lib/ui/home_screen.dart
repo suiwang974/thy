@@ -309,7 +309,12 @@ class _HomeScreenState extends State<HomeScreen> {
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
               child: GestureDetector(
                 onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const GalleryHomeScreen()),
+                  // 批 O-4：把 Store 传进去，图库里的浏览器入口直接能用，
+                  // 不用等 GalleryHomeScreen 异步 Store.load()。
+                  MaterialPageRoute(
+                    builder: (_) =>
+                        GalleryHomeScreen(store: widget.store),
+                  ),
                 ),
                 child: Container(
                   padding: const EdgeInsets.symmetric(

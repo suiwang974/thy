@@ -2,14 +2,17 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
+import 'package:flutter/services.dart';
 
 import '../data/gallery_sources.dart';
 import '../models/gallery_item.dart';
+import '../services/external_browser.dart';
 import '../services/store.dart';
 import '../services/gallery_preview.dart';
 import 'widgets.dart';
 import 'content_categories.dart';
 import 'content_translation.dart';
+import 'web_source_browser.dart';
 
 const gallerySections = <(String, GalleryCategory, String)>[
   ('最新COS', GalleryCategory.photo, 'cosplay'),
@@ -195,9 +198,25 @@ class _GalleryHomeScreenState extends State<GalleryHomeScreen> {
                             item: item,
                             source: source,
                             store: _store,
-                            onTap: () => _openOriginal(context, source, item),
-                            onLongPress: () =>
-                                _openGalleryAuthor(context, source, item),
+                            onTap: () => _openOriginal(
+                              context,
+                              source,
+                              item,
+                              store: _store,
+                            ),
+                            onLongPress: () => _showGalleryItemMenu(
+                              context,
+                              item,
+                              store: _store,
+                              onSearchAuthor: item.author.isEmpty
+                                  ? null
+                                  : () => _openGalleryAuthor(
+                                      context,
+                                      source,
+                                      item,
+                                      store: _store,
+                                    ),
+                            ),
                           ),
                         ),
                       );
@@ -412,9 +431,25 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
                     item: item,
                     source: source,
                     store: widget.store,
-                    onTap: () => _openOriginal(context, source, item),
-                    onLongPress: () =>
-                        _openGalleryAuthor(context, source, item),
+                    onTap: () => _openOriginal(
+                      context,
+                      source,
+                      item,
+                      store: widget.store,
+                    ),
+                    onLongPress: () => _showGalleryItemMenu(
+                      context,
+                      item,
+                      store: widget.store,
+                      onSearchAuthor: item.author.isEmpty
+                          ? null
+                          : () => _openGalleryAuthor(
+                              context,
+                              source,
+                              item,
+                              store: widget.store,
+                            ),
+                    ),
                   );
                 },
               ),
@@ -477,13 +512,18 @@ class _GallerySectionScreenState extends State<GallerySectionScreen> {
 void _openGalleryAuthor(
   BuildContext context,
   GallerySource source,
-  GalleryItem item,
-) {
+  GalleryItem item, {
+  Store? store,
+}) {
   Navigator.of(context).push(
     MaterialPageRoute(
       builder: (_) => item.author.isEmpty
-          ? GalleryDetailScreen(source: source, item: item)
-          : GalleryAuthorScreen(source: source, item: item),
+          ? GalleryDetailScreen(source: source, item: item, store: store)
+          : GalleryAuthorScreen(
+              source: source,
+              item: item,
+              store: store,
+            ),
     ),
   );
 }
@@ -493,9 +533,12 @@ class GalleryAuthorScreen extends StatefulWidget {
     super.key,
     required this.source,
     required this.item,
+    this.store,
   });
   final GallerySource source;
   final GalleryItem item;
+  // 批 O-4：内置浏览器要 Store，往下传。
+  final Store? store;
   @override
   State<GalleryAuthorScreen> createState() => _GalleryAuthorScreenState();
 }
@@ -536,6 +579,7 @@ class _GalleryAuthorScreenState extends State<GalleryAuthorScreen> {
                         builder: (_) => GalleryDetailScreen(
                           source: widget.source,
                           item: widget.item,
+                          store: widget.store,
                         ),
                       ),
                     ),
@@ -579,8 +623,25 @@ class _GalleryAuthorScreenState extends State<GalleryAuthorScreen> {
                   itemBuilder: (context, index) => GalleryCard(
                     item: items[index],
                     source: widget.source,
-                    onTap: () =>
-                        _openOriginal(context, widget.source, items[index]),
+                    onTap: () => _openOriginal(
+                      context,
+                      widget.source,
+                      items[index],
+                      store: widget.store,
+                    ),
+                    onLongPress: () => _showGalleryItemMenu(
+                      context,
+                      items[index],
+                      store: widget.store,
+                      onSearchAuthor: items[index].author.isEmpty
+                          ? null
+                          : () => _openGalleryAuthor(
+                              context,
+                              widget.source,
+                              items[index],
+                              store: widget.store,
+                            ),
+                    ),
                   ),
                 ),
               );
@@ -646,10 +707,13 @@ class GallerySourceListScreen extends StatelessWidget {
 class GalleryListScreen extends StatefulWidget {
   final GallerySource source;
   final String initialQuery;
+  // 批 O-4：内置浏览器要 Store，往下传。
+  final Store? store;
   const GalleryListScreen({
     super.key,
     required this.source,
     this.initialQuery = '',
+    this.store,
   });
 
   @override
@@ -808,24 +872,170 @@ class _GalleryListScreenState extends State<GalleryListScreen> {
         return GalleryCard(
           source: widget.source,
           item: item,
-          onTap: () => _openOriginal(context, widget.source, item),
-          onLongPress: item.author.isEmpty ? null : () => _search(item.author),
+          onTap: () => _openOriginal(
+            context,
+            widget.source,
+            item,
+            store: widget.store,
+          ),
+          onLongPress: () => _showGalleryItemMenu(
+            context,
+            item,
+            store: widget.store,
+            onSearchAuthor: item.author.isEmpty
+                ? null
+                : () => _search(item.author),
+          ),
         );
       },
     );
   }
 }
 
+/// 批 O-4：图库浏览器动作（列表长按底部菜单 / 详情页 ⋮ / 看图页 ⋮ 共用）。
+/// url 为空时没有可打开的地址；store 为空时不提供内置浏览器
+///（WebSourceBrowser 必须传 Store）。
+Future<void> _openGalleryUrl(
+  BuildContext context,
+  GalleryItem item,
+  String action, {
+  Store? store,
+}) async {
+  final url = item.url;
+  if (action == 'browser') {
+    if (url.isEmpty || store == null) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => WebSourceBrowser(
+          title: item.title,
+          url: url,
+          sourceId: item.source,
+          store: store,
+        ),
+      ),
+    );
+  } else if (action == 'external') {
+    if (url.isEmpty) return;
+    try {
+      await openInDefaultBrowser(url);
+    } on ExternalBrowserFailure catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('打不开默认浏览器：${e.message}')),
+        );
+      }
+    }
+  } else if (action == 'copy') {
+    if (url.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: url));
+    if (context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已复制链接')));
+    }
+  }
+}
+
+/// 批 O-4：图库列表长按的底部菜单（照视频卡片长按菜单的样式）——
+/// 在内置浏览器打开 / 用默认浏览器打开 / 复制链接；作者非空时再加
+/// “搜这个作者”（保留长按搜作者的老行为）。
+void _showGalleryItemMenu(
+  BuildContext context,
+  GalleryItem item, {
+  Store? store,
+  VoidCallback? onSearchAuthor,
+}) {
+  final url = item.url;
+  // 什么都没有就别弹空菜单（没地址、没作者、没 Store 时）。
+  if (url.isEmpty && onSearchAuthor == null) return;
+  showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: const Color(0xFF1C1C22),
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+    ),
+    builder: (sheetContext) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (url.isNotEmpty && store != null)
+            ListTile(
+              leading: const Icon(Icons.open_in_browser, color: Colors.white),
+              title: const Text(
+                '在内置浏览器打开',
+                style: TextStyle(color: Colors.white),
+              ),
+              onTap: () {
+                Navigator.of(sheetContext).pop();
+                unawaited(
+                  _openGalleryUrl(context, item, 'browser', store: store),
+                );
+              },
+            ),
+          if (url.isNotEmpty)
+            ListTile(
+              leading: const Icon(Icons.open_in_new, color: Colors.white),
+              title: const Text(
+                '用默认浏览器打开',
+                style: TextStyle(color: Colors.white),
+              ),
+              onTap: () {
+                Navigator.of(sheetContext).pop();
+                unawaited(_openGalleryUrl(context, item, 'external'));
+              },
+            ),
+          if (url.isNotEmpty)
+            ListTile(
+              leading: const Icon(Icons.link, color: Colors.white),
+              title: const Text('复制链接', style: TextStyle(color: Colors.white)),
+              onTap: () {
+                Navigator.of(sheetContext).pop();
+                unawaited(_openGalleryUrl(context, item, 'copy'));
+              },
+            ),
+          if (onSearchAuthor != null)
+            ListTile(
+              leading: const Icon(Icons.person_search, color: Colors.white),
+              title: const Text(
+                '搜这个作者',
+                style: TextStyle(color: Colors.white),
+              ),
+              onTap: () {
+                Navigator.of(sheetContext).pop();
+                onSearchAuthor();
+              },
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// 批 O-4：详情页 / 看图页 AppBar ⋮ 菜单的项（和上面底部菜单同一套动作）。
+List<PopupMenuEntry<String>> galleryBrowserPopupItems(
+  GalleryItem item,
+  Store? store,
+) => [
+  if (item.url.isNotEmpty && store != null)
+    const PopupMenuItem(value: 'browser', child: Text('在内置浏览器打开')),
+  if (item.url.isNotEmpty)
+    const PopupMenuItem(value: 'external', child: Text('用默认浏览器打开')),
+  if (item.url.isNotEmpty)
+    const PopupMenuItem(value: 'copy', child: Text('复制链接')),
+];
+
 Future<void> _openOriginal(
   BuildContext context,
   GallerySource source,
-  GalleryItem item,
-) async {
+  GalleryItem item, {
+  Store? store,
+}) async {
   await Navigator.of(context).push(
     MaterialPageRoute(
       builder: (_) => GalleryViewerScreen(
         source: source,
         item: item,
+        store: store,
         chapter: GalleryChapter(id: '_', title: '原图', count: item.pageCount),
         // 批 J-8：点进本本默认竖向下拉连续翻页，像看漫画一样。
         vertical: true,
@@ -838,10 +1048,13 @@ Future<void> _openOriginal(
 class GalleryDetailScreen extends StatefulWidget {
   final GallerySource source;
   final GalleryItem item;
+  // 批 O-4：内置浏览器要 Store。
+  final Store? store;
   const GalleryDetailScreen({
     super.key,
     required this.source,
     required this.item,
+    this.store,
   });
 
   @override
@@ -916,6 +1129,7 @@ class _GalleryDetailScreenState extends State<GalleryDetailScreen> {
           item: item,
           chapter: chapter,
           vertical: vertical,
+          store: widget.store,
         ),
       ),
     );
@@ -928,7 +1142,26 @@ class _GalleryDetailScreenState extends State<GalleryDetailScreen> {
       child: Scaffold(
         appBar: AppBar(
           title: const Text('图集详情'),
-          actions: const [TranslationControls()],
+          // 批 O-4：详情页 ⋮ 菜单——内置浏览器 / 默认浏览器 / 复制链接。
+          actions: [
+            if (item.url.isNotEmpty)
+              PopupMenuButton<String>(
+                key: const ValueKey('gallery-detail-browser-menu'),
+                icon: const Icon(Icons.more_vert),
+                tooltip: '在浏览器中打开',
+                itemBuilder: (_) =>
+                    galleryBrowserPopupItems(item, widget.store),
+                onSelected: (value) => unawaited(
+                  _openGalleryUrl(
+                    context,
+                    item,
+                    value,
+                    store: widget.store,
+                  ),
+                ),
+              ),
+            const TranslationControls(),
+          ],
         ),
         body: ListView(
           padding: const EdgeInsets.all(12),
@@ -986,6 +1219,7 @@ class _GalleryDetailScreenState extends State<GalleryDetailScreen> {
                                         ),
                                     initialIndex: index,
                                     vertical: true,
+                                    store: widget.store,
                                   ),
                                 ),
                               ),
@@ -1007,7 +1241,12 @@ class _GalleryDetailScreenState extends State<GalleryDetailScreen> {
             if (item.subtitle.isNotEmpty) TranslatedText(item.subtitle),
             if (_error != null) Text(_error!),
             TextButton(
-              onPressed: () => _openGalleryAuthor(context, widget.source, item),
+              onPressed: () => _openGalleryAuthor(
+                context,
+                widget.source,
+                item,
+                store: widget.store,
+              ),
               child: Text('作者：${item.author.isEmpty ? '未知' : item.author}'),
             ),
             Text('图集编号：${item.id}'),
@@ -1053,6 +1292,8 @@ class GalleryViewerScreen extends StatefulWidget {
   final GalleryChapter chapter;
   final int initialIndex;
   final bool vertical;
+  // 批 O-4：内置浏览器要 Store。
+  final Store? store;
   const GalleryViewerScreen({
     super.key,
     required this.source,
@@ -1060,6 +1301,7 @@ class GalleryViewerScreen extends StatefulWidget {
     required this.chapter,
     this.initialIndex = 0,
     this.vertical = false,
+    this.store,
   });
 
   @override
@@ -1157,8 +1399,12 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
           IconButton(
             tooltip: '作者与图集详情',
             icon: const Icon(Icons.person),
-            onPressed: () =>
-                _openGalleryAuthor(context, widget.source, widget.item),
+            onPressed: () => _openGalleryAuthor(
+              context,
+              widget.source,
+              widget.item,
+              store: widget.store,
+            ),
           ),
           IconButton(
             tooltip: '图集信息',
@@ -1168,10 +1414,28 @@ class _GalleryViewerScreenState extends State<GalleryViewerScreen> {
                 builder: (_) => GalleryDetailScreen(
                   source: widget.source,
                   item: widget.item,
+                  store: widget.store,
                 ),
               ),
             ),
           ),
+          // 批 O-4：看图页 ⋮ 菜单——内置浏览器 / 默认浏览器 / 复制链接。
+          if (widget.item.url.isNotEmpty)
+            PopupMenuButton<String>(
+              key: const ValueKey('gallery-viewer-browser-menu'),
+              icon: const Icon(Icons.more_vert),
+              tooltip: '在浏览器中打开',
+              itemBuilder: (_) =>
+                  galleryBrowserPopupItems(widget.item, widget.store),
+              onSelected: (value) => unawaited(
+                _openGalleryUrl(
+                  context,
+                  widget.item,
+                  value,
+                  store: widget.store,
+                ),
+              ),
+            ),
         ],
         title: Text(
           _vertical || pages == null || pages.isEmpty
