@@ -122,17 +122,20 @@ class OfficialPlayerPage extends StatelessWidget {
                             ),
                             onPressed: onReload,
                           ),
-                          IconButton(
-                            key: const ValueKey('official-player-rotate'),
-                            tooltip: isLandscape ? '切回竖屏' : '横屏',
-                            icon: Icon(
-                              isLandscape
-                                  ? Icons.stay_current_portrait
-                                  : Icons.screen_rotation,
-                              color: Colors.white,
+                          // v32：顶栏藏了以后这颗键改由右上角悬浮键接替，
+                          // 同一时刻树里只有一颗转屏键（key 不重复）。
+                          if (controlsVisible)
+                            IconButton(
+                              key: const ValueKey('official-player-rotate'),
+                              tooltip: isLandscape ? '切回竖屏' : '横屏',
+                              icon: Icon(
+                                isLandscape
+                                    ? Icons.stay_current_portrait
+                                    : Icons.screen_rotation,
+                                color: Colors.white,
+                              ),
+                              onPressed: onToggleRotate,
                             ),
-                            onPressed: onToggleRotate,
-                          ),
                           TextButton(
                             key: const ValueKey('official-player-retry-direct'),
                             onPressed: onRetryDirect,
@@ -148,6 +151,40 @@ class OfficialPlayerPage extends StatelessWidget {
                 ),
               ),
             ),
+            // v32：顶栏 3 秒自藏后，转屏键常显在右上角、可点。
+            // 之前整条顶栏一起淡出 + IgnorePointer，播起来 3 秒后按钮
+            // 看不见也点不到，第一下点只够把顶栏唤出来，转不了屏。
+            // 点它会同时触发 Listener 的唤出（祖先 Listener 照常收点），
+            // 即一点就转屏、顶栏也跟着回来。
+            if (!controlsVisible)
+              Positioned(
+                top: 0,
+                right: 0,
+                child: SafeArea(
+                  bottom: false,
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.only(
+                        bottomLeft: Radius.circular(8),
+                      ),
+                    ),
+                    height: 44,
+                    width: 44,
+                    child: IconButton(
+                      key: const ValueKey('official-player-rotate'),
+                      tooltip: isLandscape ? '切回竖屏' : '横屏',
+                      icon: Icon(
+                        isLandscape
+                            ? Icons.stay_current_portrait
+                            : Icons.screen_rotation,
+                        color: Colors.white,
+                      ),
+                      onPressed: onToggleRotate,
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),

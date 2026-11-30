@@ -13,6 +13,7 @@ import '../models/video_item.dart';
 import '../playback/playback_context.dart';
 import '../services/adblock_service.dart';
 import '../services/browser_page_translator.dart';
+import '../services/content_translation.dart';
 import '../services/external_browser.dart';
 import '../services/fullscreen_controls.dart';
 import '../services/page_translator.dart';
@@ -87,6 +88,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // 任务 10：官方播放器内嵌 WebView 的页内翻译（和内置浏览器共用 PageTranslator）。
   bool _webTranslateOn = true;
   bool _webTranslating = false;
+  ContentTranslationQueue? _webTranslationQueue;
+  String? _webQueueProvider;
   final TranslationAttemptTracker _webTranslationTracker =
       TranslationAttemptTracker();
   WebSelectionMenu? _webSelectionMenu;
@@ -806,11 +809,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   /// 批 Q-3：把当前横/竖屏状态同步给布局 JS（横屏才拉满 100vh）。
+  /// v32：同步完再跑一次 focus()——布局 JS 的拉满（祖先宽度、root 宽）
+  /// 只在 focus 里按横竖屏开关算，横屏后不等下一秒轮询、45 秒窗口过了
+  /// 也能立刻生效；竖屏同理立刻还原自然尺寸。
   Future<void> _syncWebLandscape(WebViewController wc) async {
     try {
       await wc.runJavaScript(
         'window.__thyOfficialLayout && window.__thyOfficialLayout.setLandscape '
         '? window.__thyOfficialLayout.setLandscape(${_webLandscape ? 'true' : 'false'}) : 0',
+      );
+      await wc.runJavaScript(
+        'window.__thyOfficialLayout && window.__thyOfficialLayout.focus '
+        '? window.__thyOfficialLayout.focus() : 0',
       );
     } catch (_) {}
   }
@@ -902,6 +912,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// 批 Q-4：我们的条激活时藏站内控制条（防“两个进度条”）——
   /// 已知播放器的控制条用 CSS 藏，裸 video 摘 controls（记标记以便还原）。
+  /// v32：名单从 4 种扩到常见播放器 + 通用 control-bar 子串——
+  /// 自绘播放器的控制条 class 五花八门，只认 4 种不够，那个健身视频的
+  /// 站内条（带倍速）就是这么漏网的。具体是哪种还得等链接对页确认，
+  /// 先把常见的兜进来；通用子串只认带 control-bar/controlbar 的
+  /// （名字本身就是“控制条”，不至于误伤包 video 的外层容器）。
+  /// v32 逐源确认（2026-11-30，20 个源全过一遍，见 impl-batch-v32-report.md）：
+  /// 13 个已有名单盖住（eporner vjs、rule34videos plyr、91hub xg、pornhub/shorties
+  /// controlBar、niacg dplayer、lianzu11/hentaihaven art、hanime1/one plyr、
+  /// iwara/kfan2 vjs、xhamster 的 control-bar——浏览器报的 player-controls 是它
+  /// 猜的，实查 xplayer.js 里控制条 class 就是 "control-bar"，通用子串已盖）；
+  /// xvideos 自研播放器控制条是 .buttons-bar（左/右两组）+ .progress-bar-container
+  ///（播放器 JS 里 createElt 的原文，player-controls 在 JS 里 0 处、是浏览器猜错的），
+  /// 这两条新加进名单。redgifs/tikporn/swag 直播没有底部控制条、不用藏；
+  /// soop 的小底条 class 在播放器 JS/CSS 里找不到、spankbang 被拦、popkontv 要登录，
+  /// 这 3 个未确认、没补猜测选择器。
   static const _webOwnControlsJs =
       r'''(function(){
     if(!document.getElementById('thy-own-controls-style')){
@@ -910,7 +935,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
       s.textContent = '[data-thy-own-controls="1"] .vjs-control-bar,' +
         '[data-thy-own-controls="1"] .plyr__controls,' +
         '[data-thy-own-controls="1"] .dplayer-controller,' +
-        '[data-thy-own-controls="1"] .jw-controls{display:none!important}';
+        '[data-thy-own-controls="1"] .jw-controls,' +
+        '[data-thy-own-controls="1"] .shaka-controls-container,' +
+        '[data-thy-own-controls="1"] .mejs-controls,' +
+        '[data-thy-own-controls="1"] .fluid_controls,' +
+        '[data-thy-own-controls="1"] .clappr-controls,' +
+        '[data-thy-own-controls="1"] .art-controls,' +
+        '[data-thy-own-controls="1"] .xgplayer-controls,' +
+        '[data-thy-own-controls="1"] .buttons-bar,' +
+        '[data-thy-own-controls="1"] .progress-bar-container,' +
+        '[data-thy-own-controls="1"] [class*="control-bar" i],' +
+        '[data-thy-own-controls="1"] [class*="controls-bar" i],' +
+        '[data-thy-own-controls="1"] [class*="controlbar" i]{display:none!important}';
       (document.head||document.documentElement).appendChild(s);
     }
     document.documentElement.setAttribute('data-thy-own-controls','1');
@@ -918,7 +954,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     for(var i=0;i<vs.length;i++){
       var v = vs[i];
       if(v.hasAttribute('controls') &&
-          !v.closest('.video-js,.plyr,.dplayer,.jwplayer')){
+          !v.closest('.video-js,.plyr,.dplayer,.jwplayer,' +
+            '.shaka-video-container,.mejs-container,.fluid_video_wrapper,' +
+            '.clappr,.art-video-player,.xgplayer')){
         v.setAttribute('data-thy-had-controls','1');
         v.removeAttribute('controls');
       }
@@ -1362,37 +1400,52 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   /// 任务 10：官方播放器内嵌 WebView 页内翻译——复用内置浏览器的
-  /// BrowserPageTranslator（googleapis 优先 + 6 接口兜底链），不开第二套。
+  /// BrowserPageTranslator（现成队列 + 6 接口兜底链），不开第二套。
   /// 失败要在提示条写明“翻译失败，已保留原文”+原因，不一声不吭留英文。
   Future<void> _translateEmbed(WebViewController wc) async {
     if (!_webTranslateOn || _webTranslating) return;
     final url = (await wc.currentUrl()).toString();
     if (url.isEmpty || !RegExp(r'^https?://').hasMatch(url)) return;
     if (!_webTranslationTracker.shouldAttempt(url)) return;
+    if (!mounted || !identical(_webController, wc)) return;
     _webTranslating = true;
+    setState(() => _webTranslationNote = '正在翻译…');
     try {
+      final provider = widget.store.preferredTranslationProvider;
+      if (_webTranslationQueue == null || _webQueueProvider != provider) {
+        _webTranslationQueue = BrowserPageTranslator.createQueue(
+          onlyProvider: provider,
+        );
+        _webQueueProvider = provider;
+      }
       final translator = BrowserPageTranslator(
         runJs: (js) => wc.runJavaScriptReturningResult(js),
         applyJs: (js) => wc.runJavaScript(js),
-        // 批 Q-7：长按换源选的源（null = 自动整条链），全 App 共用。
-        onlyProvider: widget.store.preferredTranslationProvider,
+        onlyProvider: provider,
+        queue: _webTranslationQueue,
+        onProgress: (done, total) {
+          if (mounted && identical(_webController, wc)) {
+            setState(() => _webTranslationNote = '正在翻译… $done/$total');
+          }
+        },
       );
       final written = await translator.translatePage();
-      if (!mounted) return;
+      if (!mounted || !identical(_webController, wc)) return;
       setState(() {
         _webTranslationNote = written == 0
-            ? '本页没找到可翻译文字，已保留原文'
-            : '已翻译 $written 处文字';
+            ? '本页没有找到可翻译的文字，已保留原文'
+            : '已翻译 $written 处文字'
+              '${translator.truncated ? '；仅翻译了前 2000 段' : ''}';
       });
-      _webTranslationTracker.markDone(url);
+      if (written > 0) _webTranslationTracker.markDone(url);
     } on BrowserTranslationFailure catch (e) {
       _webTranslationTracker.markFailed(url);
-      if (mounted) {
+      if (mounted && identical(_webController, wc)) {
         setState(() => _webTranslationNote = '翻译失败：${e.message}，已保留原文');
       }
     } catch (e) {
       _webTranslationTracker.markFailed(url);
-      if (mounted) {
+      if (mounted && identical(_webController, wc)) {
         setState(() => _webTranslationNote = '翻译失败：$e，已保留原文');
       }
     } finally {

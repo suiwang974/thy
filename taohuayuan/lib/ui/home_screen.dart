@@ -450,17 +450,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    // 批 Q-6：单开的选源功能——推荐可选全部源，其他分区只列该分区的源。
-                    TextButton(
-                      key: ValueKey('home-pick-sources-$title'),
-                      onPressed: () => _pickSources(title),
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(0, 30),
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      child: const Text('选源'),
-                    ),
                     TextButton(
                       key: ValueKey('home-more-$title'),
                       onPressed: () => Navigator.of(context).push(
@@ -508,109 +497,6 @@ class _HomeScreenState extends State<HomeScreen> {
             // 批 N-8：主页分区之间太松垮，底留白 24 → 12。
             const SizedBox(height: 12),
           ],
-        ),
-      ),
-    );
-  }
-
-  /// 批 Q-6：单开的选源功能——推荐可选全部源，其他分区只列该分区的源。
-  /// 选中的源立刻过滤当页列表（存在 Store，跨页保留）；全选/全不选 = 不过滤。
-  Future<void> _pickSources(String title) async {
-    final byId = {for (final s in allSources()) s.id: s.name};
-    // 候选条目：(显示名, 源 id 集合)。推荐按名字合并重复镜像
-    //（hanime1/hanimeone 同名 Hanime，只出一行）；其他分区按分区名单。
-    final entries = <({String label, Set<String> ids})>[];
-    if (title == '推荐') {
-      final byName = <String, Set<String>>{};
-      for (final s in allSources()) {
-        (byName[s.name] ??= {}).add(s.id);
-      }
-      for (final e in byName.entries) {
-        entries.add((label: e.key, ids: e.value));
-      }
-    } else {
-      for (final id in homeSectionSources[title] ?? <String>{}) {
-        entries.add((label: byId[id] ?? id, ids: {id}));
-      }
-    }
-    final allIds = entries.expand((e) => e.ids).toSet();
-    var selected = widget.store.sectionSourcesFor(title);
-    if (selected.isEmpty) selected = allIds;
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: const Color(0xFF1C1C1E),
-      builder: (sheetContext) => StatefulBuilder(
-        builder: (context, setSheetState) => SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                title: Text(
-                  '$title · 选择源',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                subtitle: Text(
-                  selected.length >= allIds.length
-                      ? '当前：全部源'
-                      : '当前：${selected.length} 个源',
-                  style: const TextStyle(
-                    color: Colors.white54,
-                    fontSize: 12,
-                  ),
-                ),
-                trailing: TextButton(
-                  onPressed: () async {
-                    await widget.store.setSectionSources(title, {});
-                    setState(() {});
-                    if (sheetContext.mounted) {
-                      Navigator.of(sheetContext).pop();
-                    }
-                  },
-                  child: const Text(
-                    '全部',
-                    style: TextStyle(color: Colors.pinkAccent),
-                  ),
-                ),
-              ),
-              Flexible(
-                child: ListView(
-                  shrinkWrap: true,
-                  children: [
-                    for (final entry in entries)
-                      CheckboxListTile(
-                        title: Text(
-                          entry.label,
-                          style: const TextStyle(color: Colors.white),
-                        ),
-                        value: entry.ids.every(selected.contains),
-                        activeColor: Colors.pinkAccent,
-                        onChanged: (checked) async {
-                          final next = Set<String>.from(selected);
-                          if (checked == true) {
-                            next.addAll(entry.ids);
-                          } else {
-                            next.removeAll(entry.ids);
-                          }
-                          final toSave =
-                              next.length >= allIds.length || next.isEmpty
-                              ? <String>{}
-                              : next;
-                          await widget.store.setSectionSources(title, toSave);
-                          setSheetState(() {
-                            selected = toSave.isEmpty ? allIds : toSave;
-                          });
-                          setState(() {});
-                        },
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 8),
-            ],
-          ),
         ),
       ),
     );
@@ -719,6 +605,8 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
       _fetchError = null;
     });
     final ids = homeSectionSources[widget.title];
+    // v32：列表页内选源——只从选中的源拉（空 = 不过滤，全部）。
+    final selected = widget.store.sectionSourcesFor(widget.title);
     final active =
         SearchService.networkAllowedSources(
               allSources(),
@@ -727,6 +615,7 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
             .where(
               (source) =>
                   !widget.store.disabledSources.contains(source.id) &&
+                  (selected.isEmpty || selected.contains(source.id)) &&
                   (widget.title == '推荐' ||
                       ids == null ||
                       ids.contains(source.id)),
@@ -783,10 +672,12 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
       );
     }
     if (!mounted || generation != _fetchGeneration) return;
+    // v32：新拉到的条也按列表页内选中的源过滤。
     final visible = homeSectionItems(
       widget.title,
       found,
       widget.store.disabledSources,
+      onlySources: selected,
     );
     final seen = reset
         ? <String>{}
@@ -818,10 +709,132 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
     if (_page < newKnown) setState(() => _page++);
   }
 
+  /// v32：列表页内选源——选完立刻过滤当前列表并按新选择重拉。
+  /// 注意 _items 不能在这里按选择删条目：删掉的条在改回“全部”时就回不来了
+  ///（_fetchNext 不跑时没人会重新补）。显示过滤只靠 _filtered，
+  /// 这里只翻回第 1 页、重拉时由 _fetchNext 按新选择取数。
+  void _applySourceSelection() {
+    setState(() {
+      _page = 1;
+    });
+    if (widget.fetchPages) unawaited(_fetchNext(reset: true));
+  }
+
+  /// v32：选源弹窗（从首页分区标题旁挪进来，逻辑照旧）——
+  /// 推荐可选全部源，其他分区只列该分区的源；全选/全不选 = 不过滤。
+  Future<void> _pickSources() async {
+    final title = widget.title;
+    final byId = {for (final s in allSources()) s.id: s.name};
+    // 候选条目：(显示名, 源 id 集合)。推荐按名字合并重复镜像
+    //（hanime1/hanimeone 同名 Hanime，只出一行）；其他分区按分区名单。
+    final entries = <({String label, Set<String> ids})>[];
+    if (title == '推荐') {
+      final byName = <String, Set<String>>{};
+      for (final s in allSources()) {
+        (byName[s.name] ??= {}).add(s.id);
+      }
+      for (final e in byName.entries) {
+        entries.add((label: e.key, ids: e.value));
+      }
+    } else {
+      for (final id in homeSectionSources[title] ?? <String>{}) {
+        entries.add((label: byId[id] ?? id, ids: {id}));
+      }
+    }
+    final allIds = entries.expand((e) => e.ids).toSet();
+    var selected = widget.store.sectionSourcesFor(title);
+    if (selected.isEmpty) selected = allIds;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1C1C1E),
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                title: Text(
+                  '$title · 选择源',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                subtitle: Text(
+                  selected.length >= allIds.length
+                      ? '当前：全部源'
+                      : '当前：${selected.length} 个源',
+                  style: const TextStyle(
+                    color: Colors.white54,
+                    fontSize: 12,
+                  ),
+                ),
+                trailing: TextButton(
+                  onPressed: () async {
+                    await widget.store.setSectionSources(title, {});
+                    _applySourceSelection();
+                    if (sheetContext.mounted) {
+                      Navigator.of(sheetContext).pop();
+                    }
+                  },
+                  child: const Text(
+                    '全部',
+                    style: TextStyle(color: Colors.pinkAccent),
+                  ),
+                ),
+              ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final entry in entries)
+                      CheckboxListTile(
+                        title: Text(
+                          entry.label,
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                        value: entry.ids.every(selected.contains),
+                        activeColor: Colors.pinkAccent,
+                        onChanged: (checked) async {
+                          final next = Set<String>.from(selected);
+                          if (checked == true) {
+                            next.addAll(entry.ids);
+                          } else {
+                            next.removeAll(entry.ids);
+                          }
+                          final toSave =
+                              next.length >= allIds.length || next.isEmpty
+                              ? <String>{}
+                              : next;
+                          await widget.store.setSectionSources(title, toSave);
+                          setSheetState(() {
+                            selected = toSave.isEmpty ? allIds : toSave;
+                          });
+                          _applySourceSelection();
+                        },
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   List<ScoredItem> get _filtered {
+    // v32：列表页内选源——显示层也按选中的源过滤（空 = 不过滤，全部），
+    // 这样选完立刻见效，不用等重拉。
+    final selected = widget.store.sectionSourcesFor(widget.title);
     final values = _items
         .where(
           (entry) => !widget.store.disabledSources.contains(entry.item.source),
+        )
+        .where(
+          (entry) =>
+              selected.isEmpty || selected.contains(entry.item.source),
         )
         .where(
           (entry) =>
@@ -844,6 +857,8 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
   @override
   Widget build(BuildContext context) {
     final values = _filtered;
+    // v32：列表页顶部的选源入口——选中几个源就在按钮上显示个数。
+    final selectedSources = widget.store.sectionSourcesFor(widget.title);
     final pageCount = (values.length / _pageSize).ceil().clamp(1, 9999);
     final page = _page.clamp(1, pageCount);
     final visible = values
@@ -889,6 +904,29 @@ class _HomeCategoryScreenState extends State<HomeCategoryScreen> {
                       value: _sort,
                       options: const ['推荐', '最新', '最多观看'],
                       onChanged: (value) => setState(() => _sort = value),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  // v32：选源入口挪进列表页——点开底部弹窗选源，选完直接过滤当前列表。
+                  OutlinedButton(
+                    key: const ValueKey('category-pick-sources'),
+                    onPressed: _pickSources,
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      backgroundColor: const Color(0xFF24242D),
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white24),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: Text(
+                      selectedSources.isEmpty
+                          ? '选源'
+                          : '选源 ${selectedSources.length}',
+                      style: const TextStyle(fontSize: 13),
                     ),
                   ),
                 ],

@@ -62,24 +62,30 @@ const officialPlayerLayoutJs = r'''
         '[data-thy-chrome="hidden"]{display:none!important}' +
         'html,body{margin:0!important;padding:0!important;background:#000!important;' +
           'width:100%!important;max-width:none!important}' +
-        '[data-thy-player="root"]{width:100%!important;max-width:none!important;' +
+        // v32：竖屏默认自然尺寸——root/video 不强制拉满，只封顶不超屏宽；
+        // 拉满（宽 100% + 100vh）只在横屏（html 带 data-thy-landscape）
+        // 时生效。批 Q-3 只管了 100vh，宽 100% 还在默认生效，竖屏下
+        // 播放器仍被拉满屏宽，看着就是强制放大。
+        '[data-thy-player="root"]{max-width:100%!important;' +
           'margin:0!important;padding:0!important;background:#000!important}' +
-        // 批 Q-3：竖屏不拉满——100vh 只在横屏（html 带 data-thy-landscape）
-        // 时生效；竖屏下 video 按自然尺寸，站自己的控制条不被拉变形。
         'html[data-thy-landscape="1"] [data-thy-player="root"]{' +
+          'width:100%!important;max-width:none!important;' +
           'min-height:100vh!important;min-height:100dvh!important}' +
         '[data-thy-player="root"] video,[data-thy-player="root"] iframe,' +
         'video[data-thy-player="root"],iframe[data-thy-player="root"]{' +
-          'width:100%!important;' +
+          'max-width:100%!important;' +
           'max-height:none!important;object-fit:contain!important;border:0!important}' +
         'html[data-thy-landscape="1"] [data-thy-player="root"] video,' +
         'html[data-thy-landscape="1"] [data-thy-player="root"] iframe,' +
         'html[data-thy-landscape="1"] video[data-thy-player="root"],' +
         'html[data-thy-landscape="1"] iframe[data-thy-player="root"]{' +
-          'height:100vh!important;height:100dvh!important}';
+          'width:100%!important;height:100vh!important;height:100dvh!important}';
       (document.head || document.documentElement).appendChild(style);
     }
     root.setAttribute('data-thy-player', 'root');
+    // v32：竖屏不强制拉满祖先宽度（自然尺寸）；横屏才拉满。
+    // focus 每秒重跑，竖屏下反复把祖先改成宽 100% 就是强制放大的一半。
+    var landscape = document.documentElement.hasAttribute('data-thy-landscape');
     var path = root;
     while (path && path !== document.body && path.parentElement) {
       Array.from(path.parentElement.children).forEach(function (sibling) {
@@ -87,10 +93,12 @@ const officialPlayerLayoutJs = r'''
           sibling.setAttribute('data-thy-chrome', 'hidden');
         }
       });
-      path.parentElement.style.setProperty('max-width', 'none', 'important');
-      path.parentElement.style.setProperty('width', '100%', 'important');
-      path.parentElement.style.setProperty('margin', '0', 'important');
-      path.parentElement.style.setProperty('padding', '0', 'important');
+      if (landscape) {
+        path.parentElement.style.setProperty('max-width', 'none', 'important');
+        path.parentElement.style.setProperty('width', '100%', 'important');
+        path.parentElement.style.setProperty('margin', '0', 'important');
+        path.parentElement.style.setProperty('padding', '0', 'important');
+      }
       path = path.parentElement;
     }
     var frames = root.tagName === 'IFRAME' ? [root] :
@@ -112,7 +120,11 @@ const officialPlayerLayoutJs = r'''
       //（poster-layer 等）盖住点不到。只给裸 video 加 controls；
       // 在自绘播放器容器里的 video 只留站内自己的控制条。
       // playsinline 照加；静音/点播一律不碰（K-5/I-6 的规矩）。
-      if (!video.closest(playerSelectors)) {
+      // v32：Q-4 摘掉的原生 controls 别再加回来——带 data-thy-had-controls
+      // 标记的 video 是 Q-4 判定“裸 video 也有站内条”才摘的；focus 每秒重跑，
+      // 不跳过就会和 Q-4 打架、叠出两条进度条。
+      if (!video.closest(playerSelectors) &&
+          !video.hasAttribute('data-thy-had-controls')) {
         video.setAttribute('controls', '');
       }
       video.setAttribute('playsinline', '');

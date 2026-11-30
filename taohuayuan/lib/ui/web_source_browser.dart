@@ -20,6 +20,7 @@ import '../services/shorts_preload.dart';
 import '../services/translator.dart';
 import '../services/page_translator.dart';
 import '../services/browser_page_translator.dart';
+import '../services/content_translation.dart';
 import '../services/external_browser.dart';
 import 'web_selection_menu.dart';
 import 'translation_source_sheet.dart';
@@ -70,6 +71,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   late final WebViewController _controller;
   String _currentUrl = '';
   String _pageTitle = '';
+  String? _translatedPageTitle;
   String _pagePoster = '';
   // 第 34 条：嗅到的媒体清单（DOM + performance + HTML 三路），
   // 不再是只认 mp4 的单个地址。
@@ -82,6 +84,9 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   final _translationTracker = TranslationAttemptTracker();
   // 正在翻页中（防 onPageFinished 重复触发并发翻译）。
   bool _translating = false;
+  ContentTranslationQueue? _browserTranslationQueue;
+  String? _browserQueueProvider;
+  int _translationGeneration = 0;
   // 任务 11：中文长按菜单（替代系统 WebView 的英文菜单）。
   late final WebSelectionMenu _selectionMenu;
   // 退出按钮按下的标记：PopScope 平时拦住所有返回（让系统返回键走 WebView 历史），
@@ -193,13 +198,14 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
       onExternal: (url) => _openExternal(url),
       onTranslate: () async {
         // 手动点翻译：清掉尝试记录再翻（按钮就是重试入口）。
-        _translationTracker.clear(_currentUrl);
+        _clearPageTranslation();
         await _maybeTranslate();
       },
     );
     _controller.setNavigationDelegate(
       NavigationDelegate(
-        onPageStarted: (_) {
+        onPageStarted: (url) {
+          _clearPageTranslation(url);
           if (mounted) setState(() => _loading = true);
           // 尽早注入拦截 JS（fetch/XHR 覆盖越早越好；页面还没准备好时会抛错，
           // 忽略，等 onPageFinished 再注一次）。
@@ -268,6 +274,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
         onUrlChange: (change) {
           final u = change.url;
           if (u != null && u.isNotEmpty) {
+            if (u != _currentUrl) _clearPageTranslation(u);
             _currentUrl = u;
             _sniffed = [];
             _pagePoster = '';
@@ -1049,41 +1056,79 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     }
   }
 
+  void _clearPageTranslation([String? url]) {
+    _translationTracker.clear(url ?? _currentUrl);
+    _translationGeneration++;
+    if (mounted && _translatedPageTitle != null) {
+      setState(() => _translatedPageTitle = null);
+    }
+  }
+
   /// 第 35 条 + 批次 D 任务 10：页内翻译——开关开着、当前页还没翻过，
   /// 就把可见文字翻成中文，不经过 translate.goog 整页代理。
   /// 用共享 [BrowserPageTranslator]：国内网络优先的 6 接口兜底链
   ///（Bilibili 首选，批 L-8）。
   /// 同一地址翻成功或失败后都不再自动重翻，手动点翻译按钮才重试。
   Future<void> _maybeTranslate() async {
-    if (!_translateOn) return;
-    if (_translating) return;
+    if (!_translateOn || _translating) return;
     final url = _currentUrl;
     if (url.isEmpty || !Translator.isTranslatableUrl(url)) return;
     if (!_translationTracker.shouldAttempt(url)) return;
-    void snack(String m) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+    final generation = _translationGeneration;
+    bool active() => mounted && _translateOn && _currentUrl == url &&
+        _translationGeneration == generation;
+    void snack(String message) {
+      if (!active()) return;
+      ScaffoldMessenger.of(context)
+        ..removeCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(message)));
     }
 
     _translating = true;
+    snack('正在翻译…');
     try {
+      final provider = widget.store.preferredTranslationProvider;
+      if (_browserTranslationQueue == null || _browserQueueProvider != provider) {
+        _browserTranslationQueue = BrowserPageTranslator.createQueue(
+          onlyProvider: provider,
+        );
+        _browserQueueProvider = provider;
+      }
       final translator = BrowserPageTranslator(
         runJs: (js) => _controller.runJavaScriptReturningResult(js),
-        applyJs: (js) => _controller.runJavaScript(js),
-        // 批 Q-7：长按换源选的源（null = 自动整条链），全 App 共用。
-        onlyProvider: widget.store.preferredTranslationProvider,
+        applyJs: (js) async {
+          if (!active()) throw StateError('页面已切换');
+          await _controller.runJavaScript(js);
+        },
+        onlyProvider: provider,
+        queue: _browserTranslationQueue,
+        onProgress: (done, total) => snack('正在翻译… $done/$total'),
       );
       final written = await translator.translatePage();
+      if (!active()) return;
       if (written == 0) {
-        _translationTracker.markDone(url);
         snack('本页没有找到可翻译的文字，已保留原文');
         return;
       }
       _translationTracker.markDone(url);
+      snack('已翻译 $written 处文字'
+          '${translator.truncated ? '；仅翻译了前 2000 段' : ''}');
+      // document.title 与 Flutter AppBar 各自写回，共用队列/缓存。
+      final title = _cleanPageTitle;
+      final chinese = RegExp(r'[\u4e00-\u9fff]').allMatches(title).length;
+      if (RegExp(r'[A-Za-z]').hasMatch(title) &&
+          isTranslatableContent(title) && chinese / title.length < 0.3) {
+        final translated = await translator.translateTitle(title);
+        if (active() && translated != null) {
+          setState(() => _translatedPageTitle = translated);
+        }
+      }
     } on BrowserTranslationFailure catch (e) {
+      if (!active()) return;
       _translationTracker.markFailed(url);
       snack('翻译失败：${e.message}，已保留原文');
     } catch (e) {
+      if (!active()) return;
       _translationTracker.markFailed(url);
       snack('翻译失败：$e，已保留原文');
     } finally {
@@ -1098,7 +1143,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
     setState(() => _translateOn = on);
     await widget.store.setTranslateEnabled(on);
     if (!mounted) return;
-    _translationTracker.clear(_currentUrl);
+    _clearPageTranslation();
     if (on) {
       await _maybeTranslate();
     } else {
@@ -1111,7 +1156,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
   Future<void> _showTranslationSourceSheet() async {
     final picked = await TranslationSourceSheet.show(context, widget.store);
     if (!picked || !mounted) return;
-    _translationTracker.clear(_currentUrl);
+    _clearPageTranslation();
     await _maybeTranslate();
   }
 
@@ -1196,7 +1241,7 @@ class _WebSourceBrowserState extends State<WebSourceBrowser> {
             },
           ),
           title: Text(
-            widget.title,
+            _translatedPageTitle ?? _cleanPageTitle,
             style: const TextStyle(color: Colors.white, fontSize: 15),
           ),
           actions: [
