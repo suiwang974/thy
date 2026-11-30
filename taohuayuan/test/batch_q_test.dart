@@ -128,7 +128,9 @@ void main() {
     expect(officialPlayerLayoutJs, isNot(contains('.play()')));
   });
 
-  testWidgets('Q-4 摸到 video 才出我们的底栏，位置/时长对得上', (tester) async {
+  testWidgets('V33 Q-4 已拆：摸到 video 也不出自家底栏，站内条不受影响', (tester) async {
+    // v33：Q-4 自家底栏 + 藏条 CSS 全拆。探到 video 也不出我们的条，
+    // 更不许再跑藏站内条的 JS（thy-own-controls-style）。
     harness.phone(tester);
     await harness.openOfficial(tester, await harness.store());
     web.controllers.single.evaluate = (js) {
@@ -143,8 +145,11 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
-    expect(find.byKey(const ValueKey('official-bottom-bar')), findsOneWidget);
-    expect(find.text('0:30 / 2:00'), findsOneWidget);
+    expect(find.byKey(const ValueKey('official-bottom-bar')), findsNothing);
+    expect(
+      controller.scripts.any((s) => s.contains('thy-own-controls-style')),
+      isFalse,
+    );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
     // onPageFinished 排了 20 秒 hasPlayer 检查 + 4 秒二次嗅探（Future.delayed），
@@ -153,7 +158,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('Q-4 没 video 就不出底栏，不做假条', (tester) async {
+  testWidgets('V33 Q-4 已拆：没 video 更不出自家底栏', (tester) async {
     harness.phone(tester);
     await harness.openOfficial(tester, await harness.store());
     web.controllers.single.evaluate =
@@ -164,48 +169,6 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     expect(find.byKey(const ValueKey('official-bottom-bar')), findsNothing);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox());
-    // onPageFinished 排了 20 秒 hasPlayer 检查 + 4 秒二次嗅探（Future.delayed），
-    // dispose 拦不住它们，测完要把假时间推过去，别留挂起的 Timer（批 I 同款）。
-    await tester.pump(const Duration(seconds: 25));
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('Q-4 点播放键跑切换 JS，拖 Slider 跑 seek JS', (tester) async {
-    harness.phone(tester);
-    await harness.openOfficial(tester, await harness.store());
-    // runJavaScriptReturningResult 不进 fake 的 scripts 列表，
-    // 用 evaluated 另外记下所有求值过的 JS 再断言。
-    final evaluated = <String>[];
-    web.controllers.single.evaluate = (js) {
-      evaluated.add(js);
-      if (js.contains('hasPlayer')) return 'true';
-      if (js.contains('shadowRoot')) {
-        return '{"found":true,"duration":120,"currentTime":30,"paused":false}';
-      }
-      return '{}';
-    };
-    final controller = web.controllers.single;
-    controller.delegate!.finished!(controller.url!);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('official-web-play-pause')));
-    await tester.pump();
-    expect(
-      evaluated.any((s) => s.contains('v.pause()')),
-      isTrue,
-    );
-    await tester.drag(
-      find.byKey(const ValueKey('official-web-seek')),
-      const Offset(100, 0),
-    );
-    await tester.pump();
-    expect(
-      controller.scripts.any((s) => s.contains('currentTime =')),
-      isTrue,
-    );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
     // onPageFinished 排了 20 秒 hasPlayer 检查 + 4 秒二次嗅探（Future.delayed），

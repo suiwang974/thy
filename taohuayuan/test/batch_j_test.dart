@@ -196,7 +196,6 @@ void main() {
           home: OfficialPlayerPage(
             onBack: () {},
             onReload: () {},
-            onRetryDirect: () {},
             onToggleRotate: () => rotated = true,
             onToggleMute: () {},
             isMuted: true,

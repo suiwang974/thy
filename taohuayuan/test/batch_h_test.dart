@@ -960,6 +960,13 @@ void main() {
         expect(positions[index], greaterThan(positions[index - 1]));
       }
       await tester.ensureVisible(find.byKey(const ValueKey('player-favorite')));
+      // v33：原生顶栏改成浮层（09:51 新规矩，播时自藏），ensureVisible
+      // 会把按钮顶到屏幕最上方、正好被浮层盖住点不到；往下拖一点再点。
+      await tester.drag(
+        find.byKey(const PageStorageKey('player-page-scroll')),
+        const Offset(0, 120),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('player-favorite')));
       await tester.pumpAndSettle();
       expect((await Store.load()).likedIds, contains('main'));
@@ -981,6 +988,12 @@ void main() {
         lessThan(originalTop),
       );
       await tester.ensureVisible(find.text('评论'));
+      // v33：同上，浮层顶栏会盖住顶到最上方的“评论”页签，往下拖一点再点。
+      await tester.drag(
+        find.byKey(const PageStorageKey('player-page-scroll')),
+        const Offset(0, 120),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.text('评论'));
       await tester.pumpAndSettle();
       expect(find.text('暂无评论'), findsOneWidget);

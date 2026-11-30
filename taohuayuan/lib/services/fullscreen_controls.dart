@@ -48,6 +48,27 @@ class FullscreenControls {
     visible = true;
   }
 
+  /// v33（09:51 新规矩）：点一下屏幕立刻藏条（不用等 3 秒）。
+  /// 暂停时不自动藏（poke(isPlaying: false) 不起计时），但用户
+  /// 点一下手动藏条是他明确要的动作，照办；再点一下就 poke 回来。
+  void hide() {
+    _gen++;
+    _timer?.cancel();
+    _timer = null;
+    visible = false;
+    onChanged?.call();
+  }
+
+  /// v33：点视频区切换显隐——在就藏起来，不在就出现并重新计时
+  /// （播的时候 3 秒后又藏；暂停时出现后不计时，常显）。
+  void toggle({required bool isPlaying}) {
+    if (visible) {
+      hide();
+    } else {
+      poke(isPlaying: isPlaying);
+    }
+  }
+
   void dispose() {
     _gen++;
     _timer?.cancel();

@@ -24,11 +24,36 @@ const officialPlayerLayoutJs = r'''
         'iframe[src*="player"],iframe[src*="/play/"]')));
     return candidates.find(function (el) {
       var rect = el.getBoundingClientRect();
-      return rect.width >= 120 && rect.height >= 60 &&
+      // v33：裸 video 只要在页面里露出来就算有播放器——Plyr 这类异步
+      // 初始化的播放器，包层出来之前页里只有一个裸 video，尺寸可能
+      // 还没到 120x60（元数据没回来），按旧阈值报 false，Q-2 黑盖
+      // 就一直不揭。容器/iframe 仍按 120x60 认，别把小广告框当播放器。
+      var minW = el.tagName === 'VIDEO' ? 0 : 120;
+      var minH = el.tagName === 'VIDEO' ? 0 : 60;
+      return rect.width > minW && rect.height > minH &&
         getComputedStyle(el).visibility !== 'hidden' &&
         !el.closest('[data-ad],.advertisement,.ad-banner,.adsbygoogle');
     });
   }
+  // v33：用户没碰页面之前，页面里的视频一律先停住、不预加载——
+  // 官方页黑屏时视频还在后台下流（200MB 的主因）。用户手指一碰
+  // 页面（点播/点任意处）就停手，之后播不播全由用户和站播放器定。
+  // 注意：这里只调 pause，不点播、不改静音（K-5/I-6 的规矩）。
+  function pauseAutoplay() {
+    if (window.__thyUserTouched) return;
+    Array.from(document.querySelectorAll('video,audio')).forEach(function (v) {
+      try { v.pause(); } catch (e) {}
+      if (v.tagName === 'VIDEO') {
+        try { v.preload = 'none'; } catch (e) {}
+      }
+    });
+  }
+  document.addEventListener('pointerdown', function () {
+    window.__thyUserTouched = true;
+  }, true);
+  document.addEventListener('touchstart', function () {
+    window.__thyUserTouched = true;
+  }, true);
   function fitViewport() {
     // 批 J-4：站页常带固定宽度 viewport 或干脆没有，手机上缩成桌面版、
     // 两边留白——强制按设备宽度铺满。
@@ -44,6 +69,11 @@ const officialPlayerLayoutJs = r'''
   function focus() {
     scheduled = false;
     fitViewport();
+    // v33：用户没碰页面之前，先把页面里已有的视频停住、不预加载
+    // （黑屏下流是 200MB 的主因）；focus 每秒重跑，没碰就一直停，
+    // 碰过一次就停手。放 fullscreen 检查前面——全屏也是用户碰过
+    // 才进的，标记已置，不会误停。
+    pauseAutoplay();
     if (document.fullscreenElement || document.webkitFullscreenElement) return;
     var media = player();
     if (!media) return;
@@ -62,18 +92,19 @@ const officialPlayerLayoutJs = r'''
         '[data-thy-chrome="hidden"]{display:none!important}' +
         'html,body{margin:0!important;padding:0!important;background:#000!important;' +
           'width:100%!important;max-width:none!important}' +
-        // v32：竖屏默认自然尺寸——root/video 不强制拉满，只封顶不超屏宽；
-        // 拉满（宽 100% + 100vh）只在横屏（html 带 data-thy-landscape）
-        // 时生效。批 Q-3 只管了 100vh，宽 100% 还在默认生效，竖屏下
-        // 播放器仍被拉满屏宽，看着就是强制放大。
-        '[data-thy-player="root"]{max-width:100%!important;' +
+        // v33：竖屏恢复满宽——root/video 宽 100% + 自然高（不拉满屏高）。
+        // v32 把“自然尺寸”理解错了：他 11-29 要的是“别强制放大到满屏”
+        // （别拉满屏高），不是“连满宽都不要”。正常手机视频就该满宽 +
+        // 自然高；竖屏不给宽 100%，Video.js 这类非 fluid 播放器就缩成
+        // 一小块贴顶部、下面 60% 空黑（iwara 40/60 的根因）。
+        '[data-thy-player="root"]{width:100%!important;max-width:100%!important;' +
           'margin:0!important;padding:0!important;background:#000!important}' +
         'html[data-thy-landscape="1"] [data-thy-player="root"]{' +
           'width:100%!important;max-width:none!important;' +
           'min-height:100vh!important;min-height:100dvh!important}' +
         '[data-thy-player="root"] video,[data-thy-player="root"] iframe,' +
         'video[data-thy-player="root"],iframe[data-thy-player="root"]{' +
-          'max-width:100%!important;' +
+          'width:100%!important;max-width:100%!important;' +
           'max-height:none!important;object-fit:contain!important;border:0!important}' +
         'html[data-thy-landscape="1"] [data-thy-player="root"] video,' +
         'html[data-thy-landscape="1"] [data-thy-player="root"] iframe,' +
@@ -83,9 +114,9 @@ const officialPlayerLayoutJs = r'''
       (document.head || document.documentElement).appendChild(style);
     }
     root.setAttribute('data-thy-player', 'root');
-    // v32：竖屏不强制拉满祖先宽度（自然尺寸）；横屏才拉满。
-    // focus 每秒重跑，竖屏下反复把祖先改成宽 100% 就是强制放大的一半。
-    var landscape = document.documentElement.hasAttribute('data-thy-landscape');
+    // v33：祖先宽度竖屏横屏都拉满（root 的宽 100% 是相对祖先的，
+    // 祖先窄、root 再宽 100% 也窄，40/60 照样回来）；只拉宽不拉高，
+    // 满屏高仍只在横屏生效，竖屏是满宽 + 自然高。
     var path = root;
     while (path && path !== document.body && path.parentElement) {
       Array.from(path.parentElement.children).forEach(function (sibling) {
@@ -93,12 +124,10 @@ const officialPlayerLayoutJs = r'''
           sibling.setAttribute('data-thy-chrome', 'hidden');
         }
       });
-      if (landscape) {
-        path.parentElement.style.setProperty('max-width', 'none', 'important');
-        path.parentElement.style.setProperty('width', '100%', 'important');
-        path.parentElement.style.setProperty('margin', '0', 'important');
-        path.parentElement.style.setProperty('padding', '0', 'important');
-      }
+      path.parentElement.style.setProperty('max-width', 'none', 'important');
+      path.parentElement.style.setProperty('width', '100%', 'important');
+      path.parentElement.style.setProperty('margin', '0', 'important');
+      path.parentElement.style.setProperty('padding', '0', 'important');
       path = path.parentElement;
     }
     var frames = root.tagName === 'IFRAME' ? [root] :
@@ -120,11 +149,9 @@ const officialPlayerLayoutJs = r'''
       //（poster-layer 等）盖住点不到。只给裸 video 加 controls；
       // 在自绘播放器容器里的 video 只留站内自己的控制条。
       // playsinline 照加；静音/点播一律不碰（K-5/I-6 的规矩）。
-      // v32：Q-4 摘掉的原生 controls 别再加回来——带 data-thy-had-controls
-      // 标记的 video 是 Q-4 判定“裸 video 也有站内条”才摘的；focus 每秒重跑，
-      // 不跳过就会和 Q-4 打架、叠出两条进度条。
-      if (!video.closest(playerSelectors) &&
-          !video.hasAttribute('data-thy-had-controls')) {
+      // v33：Q-4 已拆，不再有任何代码给 video 打 data-thy-had-controls
+      // 标记，这里的跳过判断跟着去掉——裸 video 一律补 controls。
+      if (!video.closest(playerSelectors)) {
         video.setAttribute('controls', '');
       }
       video.setAttribute('playsinline', '');
@@ -148,7 +175,7 @@ const officialPlayerLayoutJs = r'''
     // 对着黑框干等，显示“没找到视频播放器”提示条。
     hasPlayer: function () { return !!player(); },
     // 批 Q-3：横屏才满屏。Dart 侧在注入后和每次旋转后调一次；
-    // 竖屏下 root/video 不拉 100vh（自然尺寸）。
+    // 竖屏下 root/video 不拉满屏高（自然尺寸）。
     setLandscape: function (on) {
       if (on) document.documentElement.setAttribute('data-thy-landscape', '1');
       else document.documentElement.removeAttribute('data-thy-landscape');

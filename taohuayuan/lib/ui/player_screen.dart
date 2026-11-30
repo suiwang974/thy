@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:clock/clock.dart';
@@ -24,6 +23,7 @@ import '../services/shorts_preload.dart';
 import '../services/video_controller_disposal.dart';
 import '../services/playback_fallback.dart';
 import '../services/official_player_layout.dart';
+import '../services/traffic_stats.dart';
 import '../sniffer/native_sniffer_bridge.dart';
 import '../source/source_registry.dart';
 import 'author_screen.dart';
@@ -136,14 +136,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // 批 Q-2：黑屏加载盖——WebView 盖住直到布局 JS 报 hasPlayer 真；10 秒兜底必揭盖。
   bool _webPlayerFound = false;
   Timer? _webPlayerPoll;
-  // 批 Q-4：我们自己的底部 seek 条——只在 JS 摸到 video 时出现。
-  Timer? _webPosPoll;
-  bool _webVideoFound = false;
-  bool _webVideoPaused = true;
-  double _webVideoDuration = 0;
-  double _webVideoPosition = 0;
-  bool _webSeeking = false;
-  bool _webOwnControlsOn = false;
+  // v33：Q-4 已拆——自家底栏（_webBottomBar）、藏站内条的 CSS
+  //（_webOwnControlsJs）、位置轮询（_webPosPoll/_pollWebVideo）、
+  // 播放/跳转 JS 全删；站原生控制条自己管自己。这里不再留字段。
   int _playGeneration = 0;
   String _loadingStep = '正在获取播放地址…';
   // 第 32 条：官方播放器页主框加载失败时的原因（不拿空白页充数）。
@@ -251,11 +246,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _fallback?.cancel();
     _watchdog?.cancel();
     _webDeadline?.cancel();
-    // 离开官方播放器就停轮询（轮询只在官方页里跑；切线路/重试直链
-    // 也是离开，漏了会每 3 秒空转一次）。批 Q-2/Q-4 的两个轮询也停。
+    // 离开官方播放器就停轮询（轮询只在官方页里跑；切线路/重试
+    // 也是离开，漏了会每 3 秒空转一次）。v33：Q-4 的位置轮询已拆，
+    // 只剩 Q-2 的播放器轮询。
     _embedPoll?.cancel();
     _webPlayerPoll?.cancel();
-    _webPosPoll?.cancel();
     _webControls.reset();
     _recordProgress();
     item = StreamResolver.enrich(item);
@@ -310,6 +305,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _extras = null;
     });
     unawaited(_loadExtras(item));
+    // v33（09:58 他定：官方播放器是唯一正路，直链拿不到是常态）：
+    // 新开一条不再让直链（8 秒 × 两轮）和隐藏嗅探（25 秒）在前面
+    // 白耗时间，直接开官方页。直链只当后台升级——官方页里的
+    // _pollEmbed 嗅到可播 mp4/webm 就 _play 带直链的条目走原生
+    // （下面 playable 那条路，直链解析直接返回、不走网络）。
+    if (!item.playable) {
+      _fallback?.cancel();
+      setState(() => _loadingStep = '正在打开官方播放器…');
+      _embedOfficial('正在打开官方播放器');
+      return;
+    }
     final flow = _fallback = PlaybackFallback();
     await flow.run(
       direct: (refresh, lease) async {
@@ -575,6 +581,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 第 32 条：embedUrl 只嵌视频播放器本身（embed 播放页），不嵌整个网站——
   /// 见 VideoItem.embedUrl（pornhub/xhamster/xvideos 各走官方 embed 页）。
   void _embedOfficial(String reason) {
+    // v33：流量统计——官方播放器打开次数。
+    TrafficStats.instance.countOfficialOpen();
     if (!_loading && _preparationClock.elapsed >= const Duration(seconds: 20)) {
       _preparationClock
         ..reset()
@@ -701,7 +709,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
           // 批 Q-3：注入后先按当前方向同步一次（开局竖屏，不拉满）。
           await _syncWebLandscape(wc);
           _startWebPlayerPoll(wc);
-          _startWebPosPoll(wc);
           await _sniffEmbed(wc);
           // 批 K-5：20 秒后查一次有没有播放器——一直没出现就别让用户
           // 对着黑框干等，显示“没找到视频播放器”提示条。
@@ -800,11 +807,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  /// 批 Q-1：点屏/点底栏键都算一次操作——控制条重新出现并重新计时 3 秒。
-  /// 注意 FullscreenControls.poke 只改 flag、不回调 onChanged，
-  /// 这里必须自己 setState，否则顶栏/底栏重建不了（批 Q 回归教训）。
-  void _pokeWebControls() {
-    _webControls.poke(isPlaying: true);
+  /// v33（09:51 新规矩）：点视频区切换顶栏显隐——在就立刻藏起，
+  /// 不在就出现并重新计时 3 秒。顶栏/悬浮键已挪出 Listener，
+  /// 点它们不走这里、不重开计时。
+  void _toggleWebControls() {
+    _webControls.toggle(isPlaying: true);
     if (mounted) setState(() {});
   }
 
@@ -861,282 +868,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
-  /// 批 Q-4：找页面里的 video（三级：document → #mse → 递归穿 open shadow root），
-  /// 返回 JSON：{found, duration, currentTime, paused}。
-  /// 注意：这是 Dart 侧内联 JS（用户点的才跑），不是布局脚本——
-  /// 布局脚本的 .play()/.muted = 禁字面量约束不管这里。
-  static const _webVideoProbeJs =
-      r'''(function(){
-    function findVideo(root){
-      if(!root || !root.querySelector) return null;
-      var v = root.querySelector('video');
-      if(v) return v;
-      var mse = root.querySelector('#mse');
-      if(mse){ var mv = mse.querySelector('video'); if(mv) return mv; }
-      var els = root.querySelectorAll('*');
-      for(var i=0;i<els.length;i++){
-        var sr = els[i].shadowRoot;
-        if(sr){ var sv = findVideo(sr); if(sv) return sv; }
-      }
-      return null;
-    }
-    var v = findVideo(document);
-    if(!v) return '{"found":false}';
-    return JSON.stringify({found:true,
-      duration: isFinite(v.duration)?v.duration:0,
-      currentTime: isFinite(v.currentTime)?v.currentTime:0,
-      paused: v.paused});
-  })()''';
-
-  /// 批 Q-4：用户点的播放/暂停（只在用户点我们底栏的键时跑）。
-  static const _webVideoToggleJs =
-      r'''(function(){
-    function findVideo(root){
-      if(!root || !root.querySelector) return null;
-      var v = root.querySelector('video');
-      if(v) return v;
-      var mse = root.querySelector('#mse');
-      if(mse){ var mv = mse.querySelector('video'); if(mv) return mv; }
-      var els = root.querySelectorAll('*');
-      for(var i=0;i<els.length;i++){
-        var sr = els[i].shadowRoot;
-        if(sr){ var sv = findVideo(sr); if(sv) return sv; }
-      }
-      return null;
-    }
-    var v = findVideo(document);
-    if(!v) return 'none';
-    if(v.paused){ v.play(); } else { v.pause(); }
-    return v.paused ? 'paused' : 'playing';
-  })()''';
-
-  /// 批 Q-4：我们的条激活时藏站内控制条（防“两个进度条”）——
-  /// 已知播放器的控制条用 CSS 藏，裸 video 摘 controls（记标记以便还原）。
-  /// v32：名单从 4 种扩到常见播放器 + 通用 control-bar 子串——
-  /// 自绘播放器的控制条 class 五花八门，只认 4 种不够，那个健身视频的
-  /// 站内条（带倍速）就是这么漏网的。具体是哪种还得等链接对页确认，
-  /// 先把常见的兜进来；通用子串只认带 control-bar/controlbar 的
-  /// （名字本身就是“控制条”，不至于误伤包 video 的外层容器）。
-  /// v32 逐源确认（2026-11-30，20 个源全过一遍，见 impl-batch-v32-report.md）：
-  /// 13 个已有名单盖住（eporner vjs、rule34videos plyr、91hub xg、pornhub/shorties
-  /// controlBar、niacg dplayer、lianzu11/hentaihaven art、hanime1/one plyr、
-  /// iwara/kfan2 vjs、xhamster 的 control-bar——浏览器报的 player-controls 是它
-  /// 猜的，实查 xplayer.js 里控制条 class 就是 "control-bar"，通用子串已盖）；
-  /// xvideos 自研播放器控制条是 .buttons-bar（左/右两组）+ .progress-bar-container
-  ///（播放器 JS 里 createElt 的原文，player-controls 在 JS 里 0 处、是浏览器猜错的），
-  /// 这两条新加进名单。redgifs/tikporn/swag 直播没有底部控制条、不用藏；
-  /// soop 的小底条 class 在播放器 JS/CSS 里找不到、spankbang 被拦、popkontv 要登录，
-  /// 这 3 个未确认、没补猜测选择器。
-  static const _webOwnControlsJs =
-      r'''(function(){
-    if(!document.getElementById('thy-own-controls-style')){
-      var s = document.createElement('style');
-      s.id = 'thy-own-controls-style';
-      s.textContent = '[data-thy-own-controls="1"] .vjs-control-bar,' +
-        '[data-thy-own-controls="1"] .plyr__controls,' +
-        '[data-thy-own-controls="1"] .dplayer-controller,' +
-        '[data-thy-own-controls="1"] .jw-controls,' +
-        '[data-thy-own-controls="1"] .shaka-controls-container,' +
-        '[data-thy-own-controls="1"] .mejs-controls,' +
-        '[data-thy-own-controls="1"] .fluid_controls,' +
-        '[data-thy-own-controls="1"] .clappr-controls,' +
-        '[data-thy-own-controls="1"] .art-controls,' +
-        '[data-thy-own-controls="1"] .xgplayer-controls,' +
-        '[data-thy-own-controls="1"] .buttons-bar,' +
-        '[data-thy-own-controls="1"] .progress-bar-container,' +
-        '[data-thy-own-controls="1"] [class*="control-bar" i],' +
-        '[data-thy-own-controls="1"] [class*="controls-bar" i],' +
-        '[data-thy-own-controls="1"] [class*="controlbar" i]{display:none!important}';
-      (document.head||document.documentElement).appendChild(s);
-    }
-    document.documentElement.setAttribute('data-thy-own-controls','1');
-    var vs = document.querySelectorAll('video');
-    for(var i=0;i<vs.length;i++){
-      var v = vs[i];
-      if(v.hasAttribute('controls') &&
-          !v.closest('.video-js,.plyr,.dplayer,.jwplayer,' +
-            '.shaka-video-container,.mejs-container,.fluid_video_wrapper,' +
-            '.clappr,.art-video-player,.xgplayer')){
-        v.setAttribute('data-thy-had-controls','1');
-        v.removeAttribute('controls');
-      }
-    }
-  })()''';
-
-  /// 批 Q-4：还回站内控制条（离开官方页 / video 丢了时）。
-  static const _webRestoreControlsJs =
-      r'''(function(){
-    document.documentElement.removeAttribute('data-thy-own-controls');
-    var vs = document.querySelectorAll('video[data-thy-had-controls]');
-    for(var i=0;i<vs.length;i++){
-      vs[i].setAttribute('controls','');
-      vs[i].removeAttribute('data-thy-had-controls');
-    }
-  })()''';
-
-  /// 批 Q-4：500ms 位置轮询。video 出现了才出我们的底栏；拖动 Slider 时
-  /// 暂停轮询，别跟拇指打架。setState 只在值真的变了时触发（半秒一格），
-  /// 别每 500ms 无脑重建整个播放页。
-  void _startWebPosPoll(WebViewController wc) {
-    _webPosPoll?.cancel();
-    _webPosPoll = Timer.periodic(
-      const Duration(milliseconds: 500),
-      (_) => _pollWebVideo(wc),
-    );
-  }
-
-  Future<void> _pollWebVideo(WebViewController wc) async {
-    if (!mounted || !identical(_webController, wc) || _webSeeking) return;
-    try {
-      final raw = await wc
-          .runJavaScriptReturningResult(_webVideoProbeJs)
-          .timeout(const Duration(seconds: 2));
-      if (!mounted || !identical(_webController, wc) || _webSeeking) return;
-      final parsed = _parseWebVideoProbe(raw);
-      if (parsed == null) return;
-      final found = parsed['found'] as bool? ?? false;
-      if (!found) {
-        if (_webVideoFound || _webOwnControlsOn) {
-          _webOwnControlsOn = false;
-          unawaited(
-            wc.runJavaScript(_webRestoreControlsJs).catchError((Object _) {}),
-          );
-          setState(() => _webVideoFound = false);
-        }
-        return;
-      }
-      final duration = (parsed['duration'] as num?)?.toDouble() ?? 0;
-      final position = (parsed['currentTime'] as num?)?.toDouble() ?? 0;
-      final paused = parsed['paused'] as bool? ?? true;
-      if (!_webOwnControlsOn) {
-        _webOwnControlsOn = true;
-        unawaited(
-          wc.runJavaScript(_webOwnControlsJs).catchError((Object _) {}),
-        );
-      }
-      final positionChanged =
-          (_webVideoPosition - position).abs() >= 0.5 ||
-          (_webVideoDuration - duration).abs() >= 0.5;
-      if (!_webVideoFound ||
-          _webVideoPaused != paused ||
-          positionChanged) {
-        setState(() {
-          _webVideoFound = true;
-          _webVideoPaused = paused;
-          _webVideoDuration = duration;
-          _webVideoPosition = position;
-        });
-      } else {
-        _webVideoFound = true;
-      }
-    } catch (_) {
-      // WebView 刚关掉之类，静默失败，下轮再试。
-    }
-  }
-
-  /// 批 Q-4：解析 probe 返回（webview_flutter 可能套 1–2 层 JSON 字符串）。
-  static Map<String, Object?>? _parseWebVideoProbe(Object? raw) {
-    try {
-      Object? data = raw;
-      if (data is String) {
-        data = jsonDecode(data);
-        if (data is String) data = jsonDecode(data);
-      }
-      if (data is! Map) return null;
-      return Map<String, Object?>.from(data);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// 批 Q-4：用户拖 Slider 松手后跳进度（只在用户松手时跑）。
-  Future<void> _seekWebVideo(double seconds) async {
-    final web = _webController;
-    if (web == null) return;
-    try {
-      await web.runJavaScript(
-        '(function(){'
-        'var v=document.querySelector("#mse video")||document.querySelector("video");'
-        'if(!v) return; v.currentTime = $seconds;'
-        '})()',
-      );
-    } catch (_) {}
-  }
-
-  /// 批 Q-4：用户点我们底栏的播放/暂停键。
-  Future<void> _toggleWebVideo() async {
-    final web = _webController;
-    if (web == null) return;
-    try {
-      final result = await web.runJavaScriptReturningResult(_webVideoToggleJs);
-      if (!mounted) return;
-      if (result == 'paused') {
-        setState(() => _webVideoPaused = true);
-      } else if (result == 'playing') {
-        setState(() => _webVideoPaused = false);
-      }
-    } catch (_) {}
-  }
-
-  String _fmtWebTime(double seconds) {
-    if (!seconds.isFinite || seconds < 0) seconds = 0;
-    final total = seconds.round();
-    final m = total ~/ 60;
-    final s = total % 60;
-    return '$m:${s.toString().padLeft(2, '0')}';
-  }
-
-  /// 批 Q-4：我们自己的底部控制条（播放/暂停 + 可拖 Slider + 当前/总时长）。
-  Widget _webBottomBar() {
-    final max = _webVideoDuration > 0 ? _webVideoDuration : 1.0;
-    final value = _webVideoPosition.clamp(0.0, max);
-    return Container(
-      key: const ValueKey('official-bottom-bar'),
-      color: Colors.black54,
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-      child: Row(
-        children: [
-          IconButton(
-            key: const ValueKey('official-web-play-pause'),
-            tooltip: _webVideoPaused ? '播放' : '暂停',
-            icon: Icon(
-              _webVideoPaused ? Icons.play_arrow : Icons.pause,
-              color: Colors.white,
-            ),
-            onPressed: () {
-              _pokeWebControls();
-              unawaited(_toggleWebVideo());
-            },
-          ),
-          Expanded(
-            child: Slider(
-              key: const ValueKey('official-web-seek'),
-              value: value,
-              max: max,
-              activeColor: Colors.pinkAccent,
-              inactiveColor: Colors.white24,
-              onChanged: (v) {
-                _pokeWebControls();
-                setState(() {
-                  _webSeeking = true;
-                  _webVideoPosition = v;
-                });
-              },
-              onChangeEnd: (v) {
-                setState(() => _webSeeking = false);
-                unawaited(_seekWebVideo(v));
-              },
-            ),
-          ),
-          Text(
-            '${_fmtWebTime(_webVideoPosition)} / ${_fmtWebTime(_webVideoDuration)}',
-            style: const TextStyle(color: Colors.white, fontSize: 12),
-          ),
-          const SizedBox(width: 8),
-        ],
-      ),
-    );
-  }
 
   Future<void> _pollEmbed(WebViewController web) async {
     if (!mounted ||
@@ -1503,14 +1234,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
     } catch (_) {}
   }
 
-  /// 重试直链：清掉解析缓存（直链地址可能已过期），关掉官方播放器，重新解析播。
-  Future<void> _retryDirect() async {
+  /// v33：重试 = 重嵌官方播放器（唯一正路，不再拿重试直链当兜底）。
+  /// 本地文件没有官方页，走本地重播。
+  Future<void> _retryPlayback() async {
     if (widget.localFilePath != null) {
       await _playLocal();
       return;
     }
-    StreamResolver.clearCacheFor(_current.id);
-    await _play(_current);
+    _preparationClock
+      ..reset()
+      ..start();
+    _embedOfficial('正在重试官方播放器');
   }
 
   Future<void> _showOfficialSelection() async {
@@ -1556,22 +1290,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
-  /// 关掉官方播放器，回到报错界面（可以再重试直链或重新嵌官方）。
+  /// 关掉官方播放器，回到报错界面（可以再重嵌官方）。
   void _closeWeb() {
     final web = _webController;
     _embedPoll?.cancel();
     _webPlayerPoll?.cancel();
-    _webPosPoll?.cancel();
     _webDeadline?.cancel();
     _webControls.reset();
     _webPlayerFound = false;
-    _webVideoFound = false;
-    if (_webOwnControlsOn && web != null) {
-      _webOwnControlsOn = false;
-      unawaited(
-        web.runJavaScript(_webRestoreControlsJs).catchError((Object _) {}),
-      );
-    }
     if (web != null) {
       unawaited(
         web.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}),
@@ -1803,7 +1529,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _playGeneration++;
     _embedPoll?.cancel();
     _webPlayerPoll?.cancel();
-    _webPosPoll?.cancel();
     _fallback?.cancel();
     _webDeadline?.cancel();
     // 批 L-3：播中升级轮在跑的话停掉它用的原生会话（轮里自己的
@@ -1838,16 +1563,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ..start();
             _embedOfficial('正在刷新官方播放器');
           },
-          onRetryDirect: _retryDirect,
           onToggleRotate: _toggleWebOrientation,
           onToggleMute: _toggleWebMute,
           isMuted: _webMuted,
           isLandscape: _webLandscape,
-          // 批 Q-1：顶栏 3 秒无操作自藏，点屏任意处再出现。
+          // 批 Q-1：顶栏 3 秒无操作自藏，点视频区再出现/藏起。
+          // v33：点视频区是切换（_toggleWebControls），不是只唤出。
           controlsVisible: _webControls.visible,
-          onPointerDown: _pokeWebControls,
-          // 批 Q-4：摸到 video 才给底栏，没摸到传 null（不做假条）。
-          bottomBar: _webVideoFound ? _webBottomBar() : null,
+          onPointerDown: _toggleWebControls,
           child: _buildVideoArea(null),
         ),
       );
@@ -1864,86 +1587,129 @@ class _PlayerScreenState extends State<PlayerScreen> {
         },
         child: Scaffold(
           backgroundColor: Colors.black,
-          appBar: _isFullscreen
-              ? null
-              : AppBar(
-                  backgroundColor: Colors.black,
-                  iconTheme: const IconThemeData(color: Colors.white),
-                  title: Text(
+          // v33（09:51 新规矩）：原生顶栏不再用真 AppBar——竖屏常显
+          // 等于没改。改成浮层（见 _nativeTopBar），3 秒自藏、点视频区
+          // 切换显隐，和官方播放器同一套做法。
+          appBar: null,
+          // 第 43 条：全屏时视频区直接占满屏幕——之前套的 16:9 外框在横屏下
+          // 比屏幕高，底部控制条被裁到屏外（截图里只有大播放键、没有控制条
+          // 就是这么来的），视频本身也被裁成放大裁切的样子。
+          body: Stack(
+            children: [
+              _isFullscreen
+                  ? _buildVideoArea(c)
+                  : SingleChildScrollView(
+                      key: const PageStorageKey('player-page-scroll'),
+                      child: Column(
+                        children: [
+                          AspectRatio(
+                            key: const ValueKey('player-video'),
+                            aspectRatio: 16 / 9,
+                            child: ColoredBox(
+                              color: Colors.black,
+                              child: _buildVideoArea(c),
+                            ),
+                          ),
+                          _buildInfo(),
+                        ],
+                      ),
+                    ),
+              _nativeTopBar(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// v33（09:51 新规矩）：原生顶栏浮层——竖屏横屏都 3 秒自藏，点视频区
+  /// 切换显隐。内容就是原来 AppBar 那套（返回/标题/下载/菜单），全屏时
+  /// 返回键改成退全屏。藏了以后 IgnorePointer，点不到也不挡手势。
+  Widget _nativeTopBar() => Positioned(
+    top: 0,
+    left: 0,
+    right: 0,
+    child: SafeArea(
+      bottom: false,
+      child: AnimatedOpacity(
+        opacity: _fsControls.visible ? 1.0 : 0.0,
+        duration: const Duration(milliseconds: 200),
+        child: IgnorePointer(
+          ignoring: !_fsControls.visible,
+          child: Container(
+            color: Colors.black54,
+            height: 56,
+            child: Row(
+              children: [
+                IconButton(
+                  key: const ValueKey('native-player-back'),
+                  tooltip: _isFullscreen ? '退出全屏' : '返回',
+                  icon: const Icon(Icons.arrow_back, color: Colors.white),
+                  onPressed: () {
+                    if (_isFullscreen) {
+                      _toggleFullscreen();
+                    } else {
+                      Navigator.of(context).maybePop();
+                    }
+                  },
+                ),
+                Expanded(
+                  child: Text(
                     _current.title,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(color: Colors.white, fontSize: 15),
                   ),
-                  actions: [
-                    if (widget.localFilePath == null)
-                      DownloadButton(item: _current),
-                    PopupMenuButton<String>(
-                      onSelected: (action) async {
-                        if (action == 'browser') {
-                          await Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => WebSourceBrowser(
-                                title: _current.title,
-                                url: _current.pageUrl ?? '',
-                                sourceId: _current.source,
-                                store: widget.store,
-                              ),
-                            ),
-                          );
-                        } else if (action == 'external') {
-                          await _openExternal(_current.pageUrl ?? '');
-                        } else if (action == 'dislike') {
-                          final value = await widget.store.toggleDislike(
-                            _current,
-                          );
-                          if (mounted) setState(() => _disliked = value);
-                        }
-                      },
-                      itemBuilder: (_) => [
-                        if ((_current.pageUrl ?? '').isNotEmpty)
-                          const PopupMenuItem(
-                            value: 'browser',
-                            child: Text('在内置浏览器打开'),
+                ),
+                if (widget.localFilePath == null)
+                  DownloadButton(item: _current),
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_vert, color: Colors.white),
+                  onSelected: (action) async {
+                    if (action == 'browser') {
+                      await Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => WebSourceBrowser(
+                            title: _current.title,
+                            url: _current.pageUrl ?? '',
+                            sourceId: _current.source,
+                            store: widget.store,
                           ),
-                        if ((_current.pageUrl ?? '').isNotEmpty)
-                          const PopupMenuItem(
-                            value: 'external',
-                            child: Text('用默认浏览器打开'),
-                          ),
-                        PopupMenuItem(
-                          value: 'dislike',
-                          child: Text(_disliked ? '取消不喜欢' : '不喜欢这类推荐'),
                         ),
-                      ],
+                      );
+                    } else if (action == 'external') {
+                      await _openExternal(_current.pageUrl ?? '');
+                    } else if (action == 'dislike') {
+                      final value = await widget.store.toggleDislike(
+                        _current,
+                      );
+                      if (mounted) setState(() => _disliked = value);
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    if ((_current.pageUrl ?? '').isNotEmpty)
+                      const PopupMenuItem(
+                        value: 'browser',
+                        child: Text('在内置浏览器打开'),
+                      ),
+                    if ((_current.pageUrl ?? '').isNotEmpty)
+                      const PopupMenuItem(
+                        value: 'external',
+                        child: Text('用默认浏览器打开'),
+                      ),
+                    PopupMenuItem(
+                      value: 'dislike',
+                      child: Text(_disliked ? '取消不喜欢' : '不喜欢这类推荐'),
                     ),
                   ],
                 ),
-          // 第 43 条：全屏时视频区直接占满屏幕——之前套的 16:9 外框在横屏下
-          // 比屏幕高，底部控制条被裁到屏外（截图里只有大播放键、没有控制条
-          // 就是这么来的），视频本身也被裁成放大裁切的样子。
-          body: _isFullscreen
-              ? _buildVideoArea(c)
-              : SingleChildScrollView(
-                  key: const PageStorageKey('player-page-scroll'),
-                  child: Column(
-                    children: [
-                      AspectRatio(
-                        key: const ValueKey('player-video'),
-                        aspectRatio: 16 / 9,
-                        child: ColoredBox(
-                          color: Colors.black,
-                          child: _buildVideoArea(c),
-                        ),
-                      ),
-                      _buildInfo(),
-                    ],
-                  ),
-                ),
+              ],
+            ),
+          ),
         ),
       ),
-    );
-  }
+    ),
+  );
 
   /// 批 Q-2：黑屏加载盖可见——官方页在，但播放器还没确认出来、也没报错。
   bool get _webCoverVisible =>
@@ -2007,10 +1773,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               _embedOfficial('正在重试官方播放器');
                             },
                             child: const Text('重试官方播放器'),
-                          ),
-                          TextButton(
-                            onPressed: _retryDirect,
-                            child: const Text('重试直链'),
                           ),
                         ],
                       ),
@@ -2094,9 +1856,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
         // 控制条是 Stack 的直接子项，钉在 16:9 框底部。
         AspectRatio(aspectRatio: safeAr, child: VideoPlayer(c)),
         GestureDetector(
-          // 双击切换暂停/继续；单击只唤出控制条（播的时候重新计时 3 秒），绝不触发放大/全屏切换。
+          // v33（09:51 新规矩）：单击切换控制条显隐（在就藏、不在就出现
+          // 并重新计时 3 秒）；双击切换暂停/继续，绝不触发放大/全屏切换。
           onTap: () {
-            setState(() => _fsControls.poke(isPlaying: c.value.isPlaying));
+            setState(() => _fsControls.toggle(isPlaying: c.value.isPlaying));
           },
           onDoubleTap: () {
             final wasPlaying = c.value.isPlaying;
@@ -2120,11 +1883,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
           right: 0,
           bottom: 0,
           child: AnimatedOpacity(
-            // 第 44 条：全屏播的时候 3 秒无操作自动藏控制条；竖屏常显。
-            opacity: (!_isFullscreen || _fsControls.visible) ? 1.0 : 0.0,
+            // v33（09:51 新规矩）：竖屏横屏都 3 秒无操作自动藏控制条，
+            // 点视频区再出现/藏起；竖屏常显那条作废。
+            opacity: _fsControls.visible ? 1.0 : 0.0,
             duration: const Duration(milliseconds: 200),
             child: IgnorePointer(
-              ignoring: _isFullscreen && !_fsControls.visible,
+              ignoring: !_fsControls.visible,
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: const BoxDecoration(
@@ -2224,7 +1988,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
               alignment: WrapAlignment.center,
               spacing: 6,
               children: [
-                TextButton(onPressed: _retryDirect, child: const Text('重试直链')),
+                // v33：重试 = 重嵌官方播放器（唯一正路）；本地文件没有
+                // 官方页，按钮只叫“重试”（_retryPlayback 里走本地重播）。
+                TextButton(
+                  onPressed: _retryPlayback,
+                  child: Text(
+                    widget.localFilePath != null ? '重试' : '重试官方播放器',
+                  ),
+                ),
                 TextButton(
                   onPressed: () => Navigator.of(context).maybePop(),
                   child: const Text('返回'),
@@ -2237,11 +2008,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   onPressed: () => _playNext(1),
                   child: const Text('下一条'),
                 ),
-                if (_webError != null)
-                  TextButton(
-                    onPressed: () => _embedOfficial('正在重试官方播放器'),
-                    child: const Text('重试官方播放器'),
-                  ),
               ],
             ),
           ],
@@ -2450,11 +2216,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
             Wrap(
               spacing: 8,
               children: [
+                // v33：官方播放器是唯一正路，“重试直链”按钮已拿掉；
+                // 官方页出问题点这个重嵌就行。
                 OutlinedButton(
                   onPressed: () => _embedOfficial('已切换到官方播放器'),
                   child: const Text('没画面？用官方播放器'),
                 ),
-                TextButton(onPressed: _retryDirect, child: const Text('重试直链')),
               ],
             ),
           const SizedBox(height: 16),

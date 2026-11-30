@@ -91,6 +91,24 @@ void main() {
     expect(items[0].title, '恋足视频九');
   });
 
+  test('V33：Lianzu11 导航卡（我的账号/收藏夹/登录/注册）不再成视频', () {
+    const html = '''
+<a href="https://lianzu11.com/my-account/">我的账号</a>
+<a href="https://lianzu11.com/favorites/">收藏夹</a>
+<a href="https://lianzu11.com/wp-login.php">登录</a>
+<a href="https://lianzu11.com/register/">注册</a>
+<a href="https://lianzu11.com/user/123/"><img src="https://lianzu11.com/avatar.jpg">某用户</a>
+<a href="https://lianzu11.com/post-2"><img src="https://lianzu11.com/t2.jpg">白丝足交视频 10:23</a>
+<a href="https://lianzu11.com/post-3"><img src="https://lianzu11.com/t3.jpg">恋足视频三</a>
+''';
+    final items = Lianzu11Source.parseSearchHtml(html);
+    // 导航卡全挡掉（没图的靠 <img> 挡，有头像图的靠 URL 段挡）；
+    // 真视频卡都留着——锚点文本里没带时长的 post-3 也留（时长不强制）。
+    expect(items.map((v) => v.title).toList(), ['白丝足交视频 10:23', '恋足视频三']);
+    expect(items[0].durationSec, 10 * 60 + 23);
+    expect(items[0].poster, 'https://lianzu11.com/t2.jpg');
+  });
+
   test('20 个在线源，没有本地目录源', () {
     final ids = allSources().map((s) => s.id).toList();
     expect(ids, [

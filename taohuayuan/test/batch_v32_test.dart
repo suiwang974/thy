@@ -4,7 +4,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'package:taohuayuan/models/video_item.dart';
-import 'package:taohuayuan/services/official_player_layout.dart';
 import 'package:taohuayuan/services/page_translator.dart';
 import 'package:taohuayuan/services/recommend.dart';
 import 'package:taohuayuan/services/shorts_preload.dart';
@@ -12,7 +11,6 @@ import 'package:taohuayuan/services/store.dart';
 import 'package:taohuayuan/ui/home_screen.dart';
 import 'package:taohuayuan/ui/official_player_page.dart';
 
-import 'batch_i_player_test.dart' as harness;
 import 'support/fake_webview.dart';
 
 VideoItem _video(String id, {String source = 'redgifs'}) =>
@@ -191,7 +189,6 @@ void main() {
         home: OfficialPlayerPage(
           onBack: () {},
           onReload: () {},
-          onRetryDirect: () {},
           onToggleRotate: () => rotated++,
           onToggleMute: () {},
           isMuted: false,
@@ -214,74 +211,4 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  test('V32 layout JS keeps natural size in portrait, fills in landscape', () {
-    // 拉满（宽 100% + 100vh）只在横屏选择器下出现。
-    expect(
-      officialPlayerLayoutJs,
-      contains('html[data-thy-landscape="1"] [data-thy-player="root"]'),
-    );
-    expect(officialPlayerLayoutJs, contains('min-height:100vh'));
-    // 竖屏默认自然尺寸：只封顶不超屏宽，不强制拉满。
-    expect(officialPlayerLayoutJs, contains('max-width:100%!important'));
-    // 祖先宽度强制只在横屏时做。
-    expect(
-      officialPlayerLayoutJs,
-      contains("hasAttribute('data-thy-landscape')"),
-    );
-  });
-
-  test('V32 layout JS does not re-add controls Q-4 stripped', () {
-    // focus 每秒重跑，裸 video 的 controls 摘了又加会叠出两条进度条；
-    // 带 Q-4 标记的 video 必须跳过。
-    expect(officialPlayerLayoutJs, contains('data-thy-had-controls'));
-    expect(officialPlayerLayoutJs, contains("setAttribute('controls'"));
-  });
-
-  testWidgets('V32 hide JS covers common players and control-bar classes', (
-    tester,
-  ) async {
-    // 健身视频的站内条（带倍速）不在 Q-4 原来的 4 种名单里。
-    // 链接还没到，先把常见播放器 + 通用 control-bar 子串兜进来，
-    // 探到 video 出我们底栏时这段 JS 必须真的跑下去。
-    // 2026-11-30 逐源确认（20 个源）：xvideos 自研播放器控制条是
-    // .buttons-bar + .progress-bar-container（播放器 JS 里 createElt 的原文）；
-    // xhamster 控制条 class 是 "control-bar"（xplayer.js 原文），通用子串已盖。
-    final web = FakeWebViewPlatform();
-    WebViewPlatform.instance = web;
-    harness.phone(tester);
-    await harness.openOfficial(tester, await harness.store());
-    web.controllers.single.evaluate = (js) {
-      if (js.contains('hasPlayer')) return 'true';
-      if (js.contains('shadowRoot')) {
-        return '{"found":true,"duration":120,"currentTime":30,"paused":false}';
-      }
-      return '{}';
-    };
-    final controller = web.controllers.single;
-    controller.delegate!.finished!(controller.url!);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    await tester.pump();
-    expect(find.byKey(const ValueKey('official-bottom-bar')), findsOneWidget);
-    final hideJs = controller.scripts.firstWhere(
-      (s) => s.contains('thy-own-controls-style'),
-      orElse: () => '',
-    );
-    expect(hideJs, isNotEmpty);
-    expect(hideJs, contains('.shaka-controls-container'));
-    expect(hideJs, contains('.mejs-controls'));
-    expect(hideJs, contains('.fluid_controls'));
-    expect(hideJs, contains('.clappr-controls'));
-    expect(hideJs, contains('.art-controls'));
-    expect(hideJs, contains('.xgplayer-controls'));
-    expect(hideJs, contains('.buttons-bar'));
-    expect(hideJs, contains('.progress-bar-container'));
-    expect(hideJs, contains('[class*="control-bar" i]'));
-    expect(hideJs, contains('[class*="controls-bar" i]'));
-    expect(hideJs, contains('[class*="controlbar" i]'));
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox());
-    await tester.pump(const Duration(seconds: 25));
-    expect(tester.takeException(), isNull);
-  });
 }

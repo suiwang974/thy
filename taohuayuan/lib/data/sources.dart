@@ -9,6 +9,7 @@ import 'iwara_api.dart';
 import 'redgifs_api.dart';
 import 'short_video_sources.dart';
 import 'additional_short_sources.dart';
+import '../services/traffic_stats.dart';
 
 /// 全部 10 个在线源：直接照 JS 插件（~/workspace/super-library/plugins/）逐条搬成 Dart，
 /// 规则（用户 2026-11-07 定下的，一直沿用）：
@@ -211,6 +212,9 @@ String _absUrl(String url, String base) {
 /// 不给 charset 时默认按 latin1 解，中文/全角标点标题会变成乱码，
 /// 比如 eporner 标题里的 ’ 会变成 â€™）。
 String _decodeBody(http.Response res) {
+  // v33：流量统计——列表/搜索走 Dart http 的正文的字节数（解压后的
+  // 数据量；WebView 里下的东西 Dart 侧看不到，不混进来）。
+  TrafficStats.instance.addHomeBytes(res.bodyBytes.length);
   try {
     return utf8.decode(res.bodyBytes);
   } catch (_) {
@@ -696,10 +700,26 @@ class Lianzu11Source extends Source {
       final href = m.group(1)!;
       if (seen.contains(href) ||
           href == 'https://lianzu11.com/' ||
-          RegExp(r'page\/|category|tag\/').hasMatch(href)) {
+          RegExp(r'page\/|category|tag\/').hasMatch(href) ||
+          // v33：导航/账号类链接按 URL 段再挡一层（我的账号/收藏夹/
+          // 登录/注册）——第 45 条只排了首页一个导航，其他导航没排，
+          // 全成了“视频”。按整段匹配，别用子串（/post-user-1 这类
+          // 真视频链接里带 user 也不误伤）。
+          RegExp(
+            r'/(account|login|register|favorites|my-account|wp-login|user|member)(/|$|\?|#|\.)',
+          ).hasMatch(href)) {
         continue;
       }
       final inner = m.group(2) ?? '';
+      // v33：只认真视频卡——锚点里必须有 <img>（有缩略图）。导航链接
+      // （我的账号/收藏夹/登录/注册）没有图，之前全成了标题是导航文字、
+      // 封面是坏图占位、时长未知的假视频。
+      // 时长不强制：真视频卡的锚点文本里也未必带时长（现有测试的
+      // post-1/post-9 就没有），硬要时长会把真视频也丢了；导航卡
+      // 靠“没图 + URL 段”这两层已经挡干净了。
+      if (!inner.contains('<img')) {
+        continue;
+      }
       final text = _stripTags(inner);
       if (text.isEmpty) {
         continue;

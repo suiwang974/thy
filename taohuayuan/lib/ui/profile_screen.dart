@@ -7,6 +7,7 @@ import '../services/downloader.dart';
 import '../services/search_service.dart';
 import '../services/store.dart';
 import '../services/stream_resolver.dart';
+import '../services/traffic_stats.dart';
 import 'app_update_ui.dart';
 import 'downloads_screen.dart';
 import 'player_screen.dart';
@@ -926,6 +927,41 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ),
           // 版本更新（第 50 条）：不用删了重装，App 里直接查新版、下载、安装。
           AppUpdateCard(store: widget.store),
+          // v33：流量统计——下次他报流量直接看数，不用猜。只记能量到的：
+          // 列表/搜索走 Dart http 的正文（解压后的数据量）；视频流走
+          // WebView/原生播放器，字节数 Dart 侧量不到，只记打开/嗅探次数。
+          _sectionCard(
+            title: '流量统计',
+            subtitle: '只记能量到的数；视频流的字节数 Dart 侧量不到，只记次数',
+            child: FutureBuilder<void>(
+              future: TrafficStats.instance.load(),
+              builder: (context, snapshot) {
+                final stats = TrafficStats.instance;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '列表/搜索数据（解压后）：${TrafficStats.formatBytes(stats.homeBytes)}',
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '官方播放器打开：${stats.officialOpens} 次　隐藏嗅探：${stats.hiddenSniffs} 次',
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton(
+                      onPressed: () async {
+                        await stats.reset();
+                        if (mounted) setState(() {});
+                      },
+                      child: const Text('清零'),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
           _sectionCard(
             title: '关于',
             subtitle: '桃花源 2.9.0 · 从零重写版',

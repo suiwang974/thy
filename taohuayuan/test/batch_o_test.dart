@@ -63,7 +63,6 @@ void main() {
           home: OfficialPlayerPage(
             onBack: () {},
             onReload: () {},
-            onRetryDirect: () {},
             onToggleRotate: () {},
             onToggleMute: () => mutedTaps++,
             isMuted: true,
@@ -89,7 +88,6 @@ void main() {
           home: OfficialPlayerPage(
             onBack: () {},
             onReload: () {},
-            onRetryDirect: () {},
             onToggleRotate: () {},
             onToggleMute: () {},
             isMuted: false,

@@ -7,6 +7,7 @@ import '../data/sources.dart';
 import '../models/video_item.dart';
 import 'adblock_service.dart';
 import 'sniffer.dart';
+import 'traffic_stats.dart';
 
 /// WebView 内搜索用的回调接口：SearchService 通过它查 webViewOnly 的源，
 /// 单元测试可以传假实现，不用真的起 WebView。
@@ -279,6 +280,8 @@ class WebSearchRunner implements WebSearchHandler {
     VideoItem item,
   ) {
     if (_paused || _closed) return Future.value(null);
+    // v33：流量统计——隐藏嗅探次数。
+    TrafficStats.instance.countHiddenSniff();
     final generation = _pauseGeneration;
     final deadline = DateTime.now().add(const Duration(seconds: 25));
     final f = _tail.then((_) async {
@@ -294,6 +297,17 @@ class WebSearchRunner implements WebSearchHandler {
       if (session is! HiddenMediaWebView) return null;
       try {
         await _fetchHtml(session, page, loadTimeout);
+        // v33：页加载完先把视频停住、不预加载，再嗅——隐藏页 25 秒里
+        // 视频静音自动播/预加载是 200MB 的嫌疑之一。嗅探不靠播：DOM、
+        // HTML、已发出的 performance 请求都还在，停了照样嗅得到。
+        // 晚初始化的播放器（加载完才建 video）这一下停不住，嗅完
+        // release() 还会再停一次，残余窗口就是嗅的这几秒。
+        try {
+          await session.evaluate(
+            'window.stop(); document.querySelectorAll("video,audio").forEach(function(v){v.pause();});'
+            ' document.querySelectorAll("video").forEach(function(v){v.preload="none";});',
+          );
+        } catch (_) {}
         final result = await session.sniff(page).timeout(loadTimeout);
         for (final media in result.items) {
           if (!media.playableOnly &&

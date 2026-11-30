@@ -80,12 +80,14 @@ void main() {
         ),
         findsNWidgets(4),
       );
+      // v33：“重试直链” TextButton 已拿掉（官方播放器是唯一正路，
+      // 不再拿重试直链当兜底），顶栏只剩 4 颗 IconButton。
       expect(
         find.descendant(
           of: find.byType(OfficialPlayerPage),
           matching: find.byType(TextButton),
         ),
-        findsOneWidget,
+        findsNothing,
       );
       expect(
         find.byKey(const ValueKey('official-player-rotate')),
@@ -137,8 +139,10 @@ void main() {
       await openOfficial(tester, await store());
       await tester.pump(const Duration(seconds: 15));
       expect(find.text('官方播放器网络加载超时'), findsOneWidget);
+      // v33：顶栏“重试直链”已拿掉；超时后重试走报错卡片里的
+      // “重试官方播放器”（唯一正路）。
       expect(
-        find.byKey(const ValueKey('official-player-retry-direct')),
+        find.byKey(const ValueKey('official-web-retry')),
         findsOneWidget,
       );
       // 批 Q-1：顶栏 3 秒无操作自藏——先点一下屏幕唤出控制条，再点刷新。
